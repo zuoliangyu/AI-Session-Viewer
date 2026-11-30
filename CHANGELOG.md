@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 新增「应用」页（工具 → 应用）：列出各来源在当前机器上的会话目录与是否检测到，并在此选择侧栏显示哪些来源（取代设置里的勾选列表）。
 - Skills 按来源区分：每个来源读取各自的目录（`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.grok/skills`、`~/.omp/agent/skills`，与 cc-switch 一致），均支持查看、导入 zip 与删除；`~/.agents/skills` 共享目录作为只读一组显示。插件 Skills、项目级 Skills 与跨机同步仍只适用于 Claude；会话页的 Skills 面板只在 Claude 下显示（此前在其他来源下也会显示 Claude 的 skills）。
 - 来源图标改用 cc-switch 收录的 lobe-icons 官方图形（`src/icons/extracted/`），带渐变或滤镜的图标以图片方式加载，避免同页多个图标的 id 冲突。
+- 会话迁移支持 Gemini CLI 与 Antigravity。Gemini CLI 可完整导出导入：会话放回 `~/.gemini/tmp/<项目>/chats/`，补登记 `.project_root` 与 `~/.gemini/projects.json`，改到其他本机目录时按新路径重算会话的 `projectHash`，`gemini --resume` 可直接找到；别名与标签随包迁移。Antigravity 仅可导出备份：它的会话还登记在自己正在使用的数据库和 `conversations/` 目录中，外部写入可能损坏它的数据，只放回转录文件 `agy` 和 IDE 也找不到，因此导出页标注「仅导出备份」，导入预览显示「不可导入」并说明原因。新增依赖 `sha2`（已在依赖树中）。
 
 ---
 

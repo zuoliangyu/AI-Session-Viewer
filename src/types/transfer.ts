@@ -44,6 +44,8 @@ export interface TransferPreviewSource {
   source: string;
   sessionCount: number;
   projects: TransferPreviewProject[];
+  /** Why this source cannot be imported (Antigravity); null when it can. */
+  importBlockedReason: string | null;
 }
 
 export interface TransferPreview {

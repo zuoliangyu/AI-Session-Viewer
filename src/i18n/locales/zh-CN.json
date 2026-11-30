@@ -1112,5 +1112,8 @@
   "全局（{{path}}）": "全局（{{path}}）",
   "共 {{count}} 个": "共 {{count}} 个",
   "共享": "共享",
-  "共享 Skills（{{path}}，只读）": "共享 Skills（{{path}}，只读）"
+  "共享 Skills（{{path}}，只读）": "共享 Skills（{{path}}，只读）",
+  "Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。": "Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。",
+  "不可导入": "不可导入",
+  "仅导出备份": "仅导出备份"
 }

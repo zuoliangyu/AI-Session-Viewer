@@ -30,6 +30,12 @@ pub enum SessionSourceKind {
     Codex,
     Grok,
     Omp,
+    /// Known only to session transfer (`transfer::archive::transfer_kind`);
+    /// [`SessionSourceKind::parse`], used by fork and the write paths, never
+    /// returns it.
+    Gemini,
+    /// Transfer only, and export only — see `transfer::archive`.
+    Antigravity,
 }
 
 impl SessionSourceKind {
@@ -46,6 +52,8 @@ impl SessionSourceKind {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::Omp => "omp",
+            Self::Gemini => gemini::SOURCE,
+            Self::Antigravity => antigravity::SOURCE,
         }
     }
 }
@@ -324,6 +332,10 @@ pub fn validate_session_file(source: &str, file_path: &str) -> Result<PathBuf, S
         SessionSourceKind::Omp => {
             let base = canonical_omp_root()?;
             validate_omp_layout(&canonical, &base)?;
+        }
+        // `parse` never yields these; they are validated above.
+        SessionSourceKind::Gemini | SessionSourceKind::Antigravity => {
+            return Err(format!("Unknown source: {source}"));
         }
     }
 

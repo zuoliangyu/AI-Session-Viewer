@@ -1112,5 +1112,8 @@
   "全局（{{path}}）": "Global ({{path}})",
   "共 {{count}} 个": "{{count}} in total",
   "共享": "Shared",
-  "共享 Skills（{{path}}，只读）": "Shared skills ({{path}}, read-only)"
+  "共享 Skills（{{path}}，只读）": "Shared skills ({{path}}, read-only)",
+  "Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。": "Antigravity sessions can be exported as a backup but not imported. Besides the transcript, each session is registered in the database Antigravity itself has open (conversation_summaries.db) and in its conversations folder. Those are internal formats, and writing to them from outside could corrupt its data; putting back only the transcripts would leave the sessions invisible to agy --resume and the IDE. Use the backup for archiving, or unzip it to read the transcripts.",
+  "不可导入": "Not importable",
+  "仅导出备份": "Backup only"
 }

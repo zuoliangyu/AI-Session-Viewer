@@ -98,6 +98,9 @@ pub struct PreviewSource {
     pub source: String,
     pub session_count: usize,
     pub projects: Vec<PreviewProject>,
+    /// Why this source's sessions cannot be imported (Antigravity); `None`
+    /// when they can.
+    pub import_blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +274,34 @@ pub(crate) struct JobHandle {
 }
 
 impl JobHandle {
+    fn new(id: String, kind: JobKind) -> Self {
+        Self {
+            status: Mutex::new(TransferJob {
+                id,
+                kind,
+                state: JobState::Running,
+                phase: "scanning".to_string(),
+                processed_files: 0,
+                total_files: 0,
+                processed_bytes: 0,
+                total_bytes: 0,
+                current_item: None,
+                error: None,
+                export_summary: None,
+                import_report: None,
+                relocate_report: None,
+                started_at: chrono::Utc::now().to_rfc3339(),
+                finished_at: None,
+            }),
+            cancel: AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self::new("test".to_string(), JobKind::Import)
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -355,26 +386,7 @@ fn spawn_job(
     run: impl FnOnce(&JobHandle) -> Result<(), String> + Send + 'static,
 ) -> Result<String, String> {
     let id = uuid::Uuid::new_v4().to_string();
-    let handle = Arc::new(JobHandle {
-        status: Mutex::new(TransferJob {
-            id: id.clone(),
-            kind,
-            state: JobState::Running,
-            phase: "scanning".to_string(),
-            processed_files: 0,
-            total_files: 0,
-            processed_bytes: 0,
-            total_bytes: 0,
-            current_item: None,
-            error: None,
-            export_summary: None,
-            import_report: None,
-            relocate_report: None,
-            started_at: chrono::Utc::now().to_rfc3339(),
-            finished_at: None,
-        }),
-        cancel: AtomicBool::new(false),
-    });
+    let handle = Arc::new(JobHandle::new(id.clone(), kind));
     {
         let mut all = jobs().lock();
         if all
@@ -446,7 +458,7 @@ pub fn start_export(request: ExportRequest, output_path: Option<PathBuf>) -> Res
         return Err("请至少选择一个数据源".to_string());
     }
     for selection in &request.sources {
-        crate::paths::SessionSourceKind::parse(&selection.source)?;
+        archive::transfer_kind(&selection.source)?;
     }
     let output = match output_path {
         Some(path) => {
@@ -484,7 +496,7 @@ pub fn start_import(
         return Err(format!("归档不存在：{}", archive.display()));
     }
     for mapping in &options.path_mappings {
-        crate::paths::SessionSourceKind::parse(&mapping.source)?;
+        archive::transfer_kind(&mapping.source)?;
         if !Path::new(mapping.target_path.trim()).is_absolute() {
             return Err(format!(
                 "项目路径必须是本机绝对路径：{}",

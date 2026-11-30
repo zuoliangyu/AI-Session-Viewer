@@ -17,7 +17,7 @@
 | **Gemini** | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/<项目>/chats/` | 思考摘要、工具调用、工具结果 |
 | **Antigravity** | Antigravity IDE / CLI（`agy`） | `~/.gemini/antigravity*/brain/` | Thinking、工具调用、工具结果 |
 
-Gemini 与 Antigravity 为只读来源：支持浏览、搜索、导出、标签 / 别名、使用统计与终端续聊，不支持应用内对话、分叉和会话迁移；Antigravity 另不支持删除，续聊仅限 CLI 会话。
+Gemini 与 Antigravity 为只读来源：支持浏览、搜索、导出、标签 / 别名、使用统计与终端续聊，不支持应用内对话和分叉。会话迁移中 Gemini CLI 可完整导出导入，Antigravity 仅可导出备份；Antigravity 另不支持删除，续聊仅限 CLI 会话。
 
 ## 界面与导航
 
@@ -255,10 +255,12 @@ Skills 页面中的「MCP / 插件」支持比较两个 `session-web` 节点的�
 
 ## 会话迁移（跨机导出 / 导入）
 
-侧栏「工具与管理 → 会话迁移」，用于把一台电脑上的会话整体搬到另一台：
+侧栏「工具 → 会话迁移」，用于把一台电脑上的会话整体搬到另一台：
 
-- **导出**：勾选数据源（Claude / Codex / Grok / Oh My Pi；Gemini 与 Antigravity 为只读来源，不参与迁移），每个数据源可选「全部项目」或指定项目，打包成一个 `.zip`。包内是原始会话文件（Claude 的子代理 / 工具结果目录、项目 memory、`sessions-index.json`；Codex 的 rollout、归档会话、`state_5.sqlite` 中对应的 `threads` 记录、`session_index.jsonl` 会话名），以及本应用的别名、标签和收藏。边读边写，GB 级数据也不会占满内存，可随时取消
+- **导出**：勾选数据源（六种来源都可导出），每个数据源可选「全部项目」或指定项目，打包成一个 `.zip`。包内是原始会话文件（Claude 的子代理 / 工具结果目录、项目 memory、`sessions-index.json`；Codex 的 rollout、归档会话、`state_5.sqlite` 中对应的 `threads` 记录、`session_index.jsonl` 会话名；Gemini CLI 的 `chats/` 会话；Antigravity 的 `brain/<会话ID>/` 目录与 annotations），以及本应用的别名、标签和收藏。边读边写，GB 级数据也不会占满内存，可随时取消
 - **导入**：选中 `.zip` 后先预览每个项目的会话数、本机是否已存在同名会话、原项目路径在本机是否存在。路径不同时可填写本机目录，会话中记录的工作目录（`cwd`）随之改写，Claude 项目目录名也按新路径重新编码，以便在本机续聊；消息正文不改动
+- **Gemini CLI**：会话放回 `~/.gemini/tmp/<项目>/chats/`，并补登记 `.project_root` 与 `~/.gemini/projects.json`（已登记的不改动），`gemini --resume` 可直接找到；改到其他本机目录时，会话头部的 `projectHash` 随新路径重新计算。目标目录名已被其他项目占用时改用 `<名称>-2` 等
+- **Antigravity 仅导出备份**：它的会话还登记在 Antigravity 自己正在使用的数据库（`conversation_summaries.db`）和 `conversations/` 目录中，这些是内部格式，外部写入可能损坏它的数据；只放回转录文件的话，`agy --resume` 和 IDE 都找不到这些会话。因此导入预览中 Antigravity 显示为「不可导入」并说明原因，导入时跳过；备份可用于存档，或解压后查看转录内容
 - **冲突**：同一会话已存在时默认跳过；选择覆盖时，本机原文件先移入应用目录的 `transfer/backups/<时间戳>/`
 - **安全**：导入前校验清单中的每个路径，拒绝绝对路径、`..` 与链接，写入位置限定在各数据源目录内；逐文件校验大小，单个会话写入失败会回滚，不影响其他会话
 

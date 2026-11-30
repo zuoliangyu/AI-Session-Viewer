@@ -15,7 +15,7 @@ Detailed description of every feature. For an overview see the [README](../READM
 | **Gemini** | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/<project>/chats/` | Thought summaries, tool calls and results |
 | **Antigravity** | Antigravity IDE / CLI (`agy`) | `~/.gemini/antigravity*/brain/` | Thinking, tool calls and results |
 
-Gemini and Antigravity are read-only sources: browsing, search, export, aliases and tags, statistics, and terminal resume work; in-app chat, fork, and session transfer do not. Antigravity sessions also cannot be deleted, and only sessions created by the CLI can be resumed.
+Gemini and Antigravity are read-only sources: browsing, search, export, aliases and tags, statistics, and terminal resume work; in-app chat and fork do not. In session transfer, Gemini CLI sessions can be exported and imported, while Antigravity sessions can only be exported as a backup. Antigravity sessions also cannot be deleted, and only sessions created by the CLI can be resumed.
 
 ## Navigation and display
 
@@ -144,9 +144,13 @@ Changes are backed up to `~/.codex/backups_state/provider-sync/`; restoration ca
 
 ## Session transfer
 
-Tools → Session transfer moves sessions between computers. Export selected sources (Claude, Codex, Grok, Oh My Pi; the read-only Gemini and Antigravity sources are not transferred), all projects or chosen ones, into one `.zip` containing the original session files, sub-agent and tool-result directories, Claude project memory and index, Codex `threads` rows and thread names, plus Viewer aliases, tags, and bookmarks. Files are streamed, so multi-gigabyte exports do not need much memory.
+Tools → Session transfer moves sessions between computers. Export selected sources (all six), all projects or chosen ones, into one `.zip` containing the original session files, sub-agent and tool-result directories, Claude project memory and index, Codex `threads` rows and thread names, Gemini CLI `chats/` sessions, Antigravity `brain/<id>/` directories and annotations, plus Viewer aliases, tags, and bookmarks. Files are streamed, so multi-gigabyte exports do not need much memory.
 
 Importing first shows a preview: sessions per project, sessions that already exist here, and whether the original project path exists. A project can be mapped to a different local directory; recorded working directories (`cwd`) are rewritten so sessions can be continued locally, while message text is left untouched. Existing sessions are skipped by default; overwriting moves the local copy to `transfer/backups/` in the app directory first. Archive paths are validated before anything is written, and a failed session is rolled back.
+
+Gemini CLI sessions go back to `~/.gemini/tmp/<project>/chats/`, and the project is registered in `.project_root` and `~/.gemini/projects.json` (existing entries are left alone), so `gemini --resume` finds them. When a project is mapped to another directory, each session's `projectHash` is recomputed for the new path; if the directory name belongs to another project, `<name>-2` and so on is used instead.
+
+Antigravity sessions can be exported as a backup but not imported. Besides the transcript, each session is registered in the database Antigravity itself has open (`conversation_summaries.db`) and in its `conversations/` folder. Those are internal formats, and writing to them from outside could corrupt its data; putting back only the transcripts would leave the sessions invisible to `agy --resume` and the IDE. The import preview therefore marks Antigravity as not importable, explains why, and skips it. Use the backup for archiving, or unzip it to read the transcripts.
 
 Sessions may contain code, command output, and secrets, so keep exports safe. Encrypted Codex history may fail to resume under a different account or provider.
 

@@ -31,10 +31,12 @@ export const SOURCE_OPTIONS = SOURCE_IDS.map((id) => ({
   ...SOURCE_ICONS[id],
 }));
 
-/** Sources that take part in cross-source transfer (migration / import / export). */
-export const TRANSFER_SOURCE_OPTIONS = SOURCE_OPTIONS.filter(
-  (option) => !VIEW_ONLY_SOURCES.includes(option.id),
-);
+/** Sources that can be exported by session transfer — all of them. */
+export const TRANSFER_SOURCE_OPTIONS = SOURCE_OPTIONS;
+
+/** Exported as a backup only: importing would need writes to the source's
+ *  own database (see `ANTIGRAVITY_IMPORT_REASON` in session-core). */
+export const EXPORT_ONLY_SOURCES: readonly string[] = ["antigravity"];
 
 const HIDDEN_SOURCES_KEY = "hiddenSessionSources";
 /** Fired on `window` when the hidden-source preference changes, so the sidebar

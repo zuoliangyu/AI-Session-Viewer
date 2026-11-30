@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeftRight,
   CheckCircle2,
   ChevronDown,
@@ -17,7 +18,7 @@ import {
 import { api } from "../../services/api";
 import { isRemoteNodeActive } from "../../services/nodeConfig";
 import { useAppStore } from "../../stores/appStore";
-import { SOURCE_OPTIONS, TRANSFER_SOURCE_OPTIONS, getSourceLabel } from "../layout/sourceOptions";
+import { EXPORT_ONLY_SOURCES, SOURCE_OPTIONS, TRANSFER_SOURCE_OPTIONS, getSourceLabel } from "../layout/sourceOptions";
 import { errorText } from "../../utils/errors";
 import type { ProjectEntry } from "../../types";
 import type {
@@ -48,6 +49,12 @@ function formatBytes(bytes: number): string {
 /** Desktop app on this machine: real file paths and native dialogs. */
 function usesLocalFiles(): boolean {
   return __IS_TAURI__ && !isRemoteNodeActive();
+}
+
+/** Why Antigravity sessions are exported as a backup only (the backend
+ *  reports the same text in the import preview and report). */
+function antigravityImportReason(): string {
+  return t("Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。");
 }
 
 function defaultArchiveName(): string {
@@ -271,6 +278,14 @@ function ExportSection() {
                   <option.icon className={`w-4 h-4 ${option.iconClass}`} />
                   {option.label}
                 </label>
+                {EXPORT_ONLY_SOURCES.includes(option.id) && (
+                  <span
+                    className="rounded bg-warning/15 px-1.5 py-0.5 text-[11px] text-warning"
+                    title={antigravityImportReason()}
+                  >
+                    {t("仅导出备份")}
+                  </span>
+                )}
                 {choice.enabled && (
                   <>
                     <label className="flex items-center gap-1.5 text-xs">
@@ -312,6 +327,11 @@ function ExportSection() {
                   </>
                 )}
               </div>
+              {choice.enabled && EXPORT_ONLY_SOURCES.includes(option.id) && (
+                <p className="border-t border-border px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                  {antigravityImportReason()}
+                </p>
+              )}
               {choice.enabled && !choice.all && isOpen && (
                 <div className="border-t border-border max-h-64 overflow-y-auto px-3 py-2 space-y-1">
                   {list === "loading" || list === undefined ? (
@@ -485,9 +505,9 @@ function ImportSection() {
       setPreview(nextPreview);
       setSelected(
         new Set(
-          nextPreview.sources.flatMap((source) =>
-            source.projects.map((project) => projectKey(source.source, project.id)),
-          ),
+          nextPreview.sources
+            .filter((source) => !source.importBlockedReason)
+            .flatMap((source) => source.projects.map((project) => projectKey(source.source, project.id))),
         ),
       );
     } catch (e) {
@@ -528,9 +548,9 @@ function ImportSection() {
 
   const allProjects = useMemo(
     () =>
-      preview?.sources.flatMap((source) =>
-        source.projects.map((project) => ({ source: source.source, project })),
-      ) ?? [],
+      preview?.sources
+        .filter((source) => !source.importBlockedReason)
+        .flatMap((source) => source.projects.map((project) => ({ source: source.source, project }))) ?? [],
     [preview],
   );
   const chosen = allProjects.filter(({ source, project }) => selected.has(projectKey(source, project.id)));
@@ -694,7 +714,14 @@ function ImportSection() {
             {preview.sources.map((source) => (
               <div key={source.source} className="rounded-md border border-border">
                 <div className="flex items-center justify-between px-3 py-2 border-b border-border text-sm">
-                  <span className="font-medium">{getSourceLabel(source.source)}</span>
+                  <span className="flex items-center gap-2 font-medium">
+                    {getSourceLabel(source.source)}
+                    {source.importBlockedReason && (
+                      <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[11px] font-normal text-warning">
+                        {t("不可导入")}
+                      </span>
+                    )}
+                  </span>
                   <span className="text-xs text-muted-foreground">
                     {t("{{projects}} 个项目，{{sessions}} 个会话", {
                       projects: source.projects.length,
@@ -702,9 +729,16 @@ function ImportSection() {
                     })}
                   </span>
                 </div>
-                <div className="max-h-80 overflow-y-auto divide-y divide-border">
-                  {source.projects.map((project) => renderProject(source.source, project))}
-                </div>
+                {source.importBlockedReason ? (
+                  <div className="flex gap-2 px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+                    <span>{antigravityImportReason()}</span>
+                  </div>
+                ) : (
+                  <div className="max-h-80 overflow-y-auto divide-y divide-border">
+                    {source.projects.map((project) => renderProject(source.source, project))}
+                  </div>
+                )}
               </div>
             ))}
           </div>

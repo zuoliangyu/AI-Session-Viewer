@@ -25,4 +25,7 @@ uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 # Pure-Rust zstd decoder for Codex's compressed `.jsonl.zst` rollouts.
 ruzstd = "0.9.1"
+# Gemini CLI's `projectHash` (SHA-256 of the project path), rewritten when an
+# imported session moves to another directory. Already in the lockfile.
+sha2 = "0.10"
 filetime = "0.2"

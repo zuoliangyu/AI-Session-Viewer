@@ -93,6 +93,8 @@ fn is_user(kind: SessionSourceKind, row: &Value) -> bool {
             string(row, "type") == Some("message")
                 && row.pointer("/message/role").and_then(Value::as_str) == Some("user")
         }
+        // Not forkable: `SessionSourceKind::parse` never yields them.
+        SessionSourceKind::Gemini | SessionSourceKind::Antigravity => false,
     }
 }
 
@@ -405,6 +407,9 @@ fn fork_files(
             });
         }
         SessionSourceKind::Codex => return Err("Codex 分叉必须通过原生协议创建".to_string()),
+        SessionSourceKind::Gemini | SessionSourceKind::Antigravity => {
+            return Err("该来源不支持分叉".to_string())
+        }
     };
     let staging = new_path.with_extension("fork-tmp");
     let artifacts = new_path.with_extension("");
@@ -475,6 +480,7 @@ pub async fn fork_session(request: ForkRequest) -> Result<ForkResult, String> {
             SessionSourceKind::Codex => codex::invalidate_paths(&changed),
             SessionSourceKind::Grok => grok::invalidate_paths(&changed),
             SessionSourceKind::Omp => omp::invalidate_paths(&changed),
+            SessionSourceKind::Gemini | SessionSourceKind::Antigravity => {}
         }
         result
     })

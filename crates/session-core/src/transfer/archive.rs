@@ -5,12 +5,15 @@
 //! files/<source>/<relative path>    – raw files, relative to the source root
 //! extras/codex/threads.jsonl        – Codex `threads` rows (state_5.sqlite)
 //! extras/codex/session_index.jsonl  – Codex Desktop thread names
-//! extras/codex/viewer-meta.json     – Viewer aliases/tags for Codex sessions
+//! extras/<source>/viewer-meta.json  – Viewer aliases/tags (Codex, Gemini CLI)
 //! extras/bookmarks.json             – Viewer bookmarks of exported sessions
 //! ```
 //!
 //! Source roots: Claude `~/.claude/projects`, Codex `$CODEX_HOME`, Grok
-//! `~/.grok/sessions`, OMP sessions dir. Relative paths always use `/`.
+//! `~/.grok/sessions`, OMP sessions dir, Gemini CLI `~/.gemini/tmp`,
+//! Antigravity `~/.gemini`. Relative paths always use `/`.
+//!
+//! Antigravity is export-only: see [`ANTIGRAVITY_IMPORT_REASON`].
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +22,7 @@ use serde_json::Value;
 
 use crate::bookmarks::Bookmark;
 use crate::paths::SessionSourceKind;
-use crate::provider::{codex, grok, omp};
+use crate::provider::{codex, gemini, grok, omp};
 
 pub const FORMAT: &str = "ai-session-viewer-archive";
 pub const VERSION: u32 = 1;
@@ -27,7 +30,26 @@ pub const MANIFEST: &str = "manifest.json";
 pub const CODEX_THREADS: &str = "extras/codex/threads.jsonl";
 pub const CODEX_SESSION_INDEX: &str = "extras/codex/session_index.jsonl";
 pub const CODEX_VIEWER_META: &str = "extras/codex/viewer-meta.json";
+pub const GEMINI_VIEWER_META: &str = "extras/gemini/viewer-meta.json";
 pub const BOOKMARKS: &str = "extras/bookmarks.json";
+
+/// Shown wherever an Antigravity archive could be imported.
+pub const ANTIGRAVITY_IMPORT_REASON: &str = "Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。";
+
+/// Parse a source of the archive format. Unlike [`SessionSourceKind::parse`]
+/// this also accepts Gemini CLI and Antigravity.
+pub fn transfer_kind(source: &str) -> Result<SessionSourceKind, String> {
+    match source {
+        gemini::SOURCE => Ok(SessionSourceKind::Gemini),
+        crate::provider::antigravity::SOURCE => Ok(SessionSourceKind::Antigravity),
+        other => SessionSourceKind::parse(other),
+    }
+}
+
+/// Whether sessions of `kind` can be imported.
+pub fn importable(kind: SessionSourceKind) -> bool {
+    kind != SessionSourceKind::Antigravity
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,6 +132,8 @@ pub fn source_root(kind: SessionSourceKind) -> Option<PathBuf> {
         SessionSourceKind::Codex => codex::get_sessions_dir()?.parent().map(Path::to_path_buf),
         SessionSourceKind::Grok => grok::get_sessions_dir(),
         SessionSourceKind::Omp => omp::get_sessions_dir(),
+        SessionSourceKind::Gemini => gemini::get_sessions_dir(),
+        SessionSourceKind::Antigravity => gemini::gemini_home(),
     }
 }
 
@@ -163,6 +187,16 @@ pub fn validate_layout(kind: SessionSourceKind, rel: &str) -> Result<(), String>
         }
         SessionSourceKind::Grok => parts.len() >= 3,
         SessionSourceKind::Omp => !parts.is_empty(),
+        // `<project>/chats/session-*.jsonl` (or a legacy `.json`).
+        SessionSourceKind::Gemini => {
+            parts.len() == 3 && parts[1] == "chats" && gemini::is_session_file_name(parts[2])
+        }
+        // `antigravity*/brain/<id>/…` or `antigravity*/annotations/<id>.pbtxt`.
+        SessionSourceKind::Antigravity => {
+            parts.len() >= 3
+                && parts[0].starts_with("antigravity")
+                && matches!(parts[1], "brain" | "annotations")
+        }
     };
     if ok {
         Ok(())
@@ -366,6 +400,34 @@ pub fn rewrite_cwd_fields(value: &mut Value, remap: &Remap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_kinds_include_read_only_sources() {
+        assert_eq!(transfer_kind("gemini"), Ok(SessionSourceKind::Gemini));
+        assert_eq!(transfer_kind("antigravity"), Ok(SessionSourceKind::Antigravity));
+        assert_eq!(transfer_kind("claude"), Ok(SessionSourceKind::Claude));
+        assert!(transfer_kind("nope").is_err());
+        // Fork and the write paths still reject them.
+        assert!(SessionSourceKind::parse("gemini").is_err());
+        assert!(importable(SessionSourceKind::Gemini));
+        assert!(!importable(SessionSourceKind::Antigravity));
+    }
+
+    #[test]
+    fn gemini_and_antigravity_layouts() {
+        let gemini = SessionSourceKind::Gemini;
+        assert!(validate_layout(gemini, "proj/chats/session-2026-11-29T09-44-abcd.jsonl").is_ok());
+        assert!(validate_layout(gemini, "proj/chats/session-old.json").is_ok());
+        assert!(validate_layout(gemini, "proj/logs.json").is_err());
+        assert!(validate_layout(gemini, "proj/chats/nested/session-x.jsonl").is_err());
+        assert!(validate_layout(gemini, "../chats/session-x.jsonl").is_err());
+
+        let agy = SessionSourceKind::Antigravity;
+        assert!(validate_layout(agy, "antigravity-cli/brain/id/.system_generated/logs/transcript_full.jsonl").is_ok());
+        assert!(validate_layout(agy, "antigravity/annotations/id.pbtxt").is_ok());
+        assert!(validate_layout(agy, "antigravity/conversation_summaries.db").is_err());
+        assert!(validate_layout(agy, "settings.json").is_err());
+    }
 
     #[test]
     fn remap_matches_whole_components_and_converts_separators() {

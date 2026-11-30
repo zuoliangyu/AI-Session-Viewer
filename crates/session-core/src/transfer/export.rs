@@ -17,7 +17,7 @@ use super::archive::{
 use super::{copy_with_progress, walk_files, ExportRequest, ExportSummary, JobHandle, SourceSelection};
 use crate::models::project::ProjectEntry;
 use crate::paths::SessionSourceKind;
-use crate::provider::{claude, codex, grok, omp};
+use crate::provider::{antigravity, claude, codex, gemini, grok, omp};
 
 struct PlannedFile {
     abs: PathBuf,
@@ -380,6 +380,101 @@ fn plan_omp(selection: &SourceSelection) -> Result<PlannedSource, String> {
     ))
 }
 
+// ── Gemini CLI / Antigravity: the provider's own project and session lists ──
+
+fn plan_listed(
+    kind: SessionSourceKind,
+    root: PathBuf,
+    selection: &SourceSelection,
+    projects: Vec<ProjectEntry>,
+    sessions_of: impl Fn(&str) -> Vec<crate::models::session::SessionIndexEntry>,
+    files_of: impl Fn(&crate::models::session::SessionIndexEntry) -> Vec<PathBuf>,
+) -> PlannedSource {
+    let mut planned = Vec::new();
+    for project in projects {
+        if !is_selected(selection, &project.id) {
+            continue;
+        }
+        let mut sessions: Vec<PlannedSession> = sessions_of(&project.id)
+            .iter()
+            .filter_map(|session| {
+                let primary = planned_file(&root, Path::new(&session.file_path))?;
+                let mut files = planned_files(&root, files_of(session));
+                if !files.iter().any(|file| file.rel == primary.rel) {
+                    files.push(planned_file(&root, Path::new(&session.file_path))?);
+                }
+                Some(PlannedSession {
+                    id: session.session_id.clone(),
+                    primary: primary.rel,
+                    files,
+                })
+            })
+            .collect();
+        if sessions.is_empty() {
+            continue;
+        }
+        sessions.sort_by(|a, b| a.primary.cmp(&b.primary));
+        let path = (!project.is_virtual).then(|| project.display_path.clone());
+        planned.push(PlannedProject {
+            name: project_name(Some(&project), path.as_deref(), &project.id),
+            id: project.id,
+            path,
+            sessions,
+            files: Vec::new(),
+        });
+    }
+    PlannedSource {
+        kind,
+        root,
+        projects: planned,
+    }
+}
+
+/// `<project>/chats/session-*.jsonl`; the project directory and its
+/// `projects.json` entry are recreated on import.
+fn plan_gemini(selection: &SourceSelection) -> Result<PlannedSource, String> {
+    let root = archive::source_root(SessionSourceKind::Gemini).ok_or("找不到 Gemini CLI 会话目录")?;
+    Ok(plan_listed(
+        SessionSourceKind::Gemini,
+        root,
+        selection,
+        gemini::get_projects()?,
+        |id| gemini::get_sessions(id).unwrap_or_default(),
+        |session| vec![PathBuf::from(&session.file_path)],
+    ))
+}
+
+/// The whole `brain/<id>/` directory plus `annotations/<id>.pbtxt` — a
+/// backup only (see `archive::ANTIGRAVITY_IMPORT_REASON`).
+fn plan_antigravity(selection: &SourceSelection) -> Result<PlannedSource, String> {
+    let root = archive::source_root(SessionSourceKind::Antigravity).ok_or("找不到 Antigravity 数据目录")?;
+    Ok(plan_listed(
+        SessionSourceKind::Antigravity,
+        root,
+        selection,
+        antigravity::get_projects()?,
+        |id| antigravity::get_sessions(id).unwrap_or_default(),
+        |session| {
+            // brain/<id>/.system_generated/logs/transcript_full.jsonl
+            let transcript = Path::new(&session.file_path);
+            let Some(brain_dir) = transcript.ancestors().nth(3) else {
+                return Vec::new();
+            };
+            let mut files = walk_files(brain_dir);
+            if let (Some(app_root), Some(id)) = (
+                brain_dir.parent().and_then(Path::parent),
+                brain_dir.file_name().and_then(|name| name.to_str()),
+            ) {
+                let annotation = app_root.join("annotations").join(format!("{id}.pbtxt"));
+                if annotation.is_file() {
+                    files.push(annotation);
+                }
+            }
+            files
+        },
+    ))
+}
+
 // ── Writing ──
 
 struct Writer<'a> {
@@ -464,11 +559,16 @@ fn write_codex_extras(writer: &mut Writer, root: &Path, ids: &HashSet<String>) -
         }
     }
 
-    let mut meta = crate::metadata::try_load_metadata("codex", "")?;
+    write_viewer_meta(writer, "codex", archive::CODEX_VIEWER_META, ids)
+}
+
+/// Viewer aliases/tags of the exported sessions of a single-file source.
+fn write_viewer_meta(writer: &mut Writer, source: &str, entry: &str, ids: &HashSet<String>) -> Result<(), String> {
+    let mut meta = crate::metadata::try_load_metadata(source, "")?;
     meta.sessions.retain(|id, _| ids.contains(id));
     if !meta.sessions.is_empty() {
         let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-        writer.add_bytes(archive::CODEX_VIEWER_META, &bytes)?;
+        writer.add_bytes(entry, &bytes)?;
     }
     Ok(())
 }
@@ -477,13 +577,15 @@ pub(super) fn run(job: &JobHandle, request: &ExportRequest, output: &Path) -> Re
     job.set_phase("scanning");
     let mut plans = Vec::new();
     for selection in &request.sources {
-        let kind = SessionSourceKind::parse(&selection.source)?;
+        let kind = archive::transfer_kind(&selection.source)?;
         job.update(|job| job.current_item = Some(selection.source.clone()));
         let plan = match kind {
             SessionSourceKind::Claude => plan_claude(selection),
             SessionSourceKind::Codex => plan_codex(selection),
             SessionSourceKind::Grok => plan_grok(selection),
             SessionSourceKind::Omp => plan_omp(selection),
+            SessionSourceKind::Gemini => plan_gemini(selection),
+            SessionSourceKind::Antigravity => plan_antigravity(selection),
         };
         // A source that is not installed here simply has nothing to export.
         if let Ok(plan) = plan {
@@ -577,7 +679,7 @@ fn write_archive(job: &JobHandle, plans: &[PlannedSource], partial: &Path) -> Re
             source: source.to_string(),
             projects: Vec::new(),
         };
-        let mut codex_ids = HashSet::new();
+        let mut session_ids = HashSet::new();
         for project in &plan.projects {
             let mut sessions = Vec::new();
             for session in &project.sessions {
@@ -596,9 +698,7 @@ fn write_archive(job: &JobHandle, plans: &[PlannedSource], partial: &Path) -> Re
                         session.primary.clone(),
                     );
                 }
-                if plan.kind == SessionSourceKind::Codex {
-                    codex_ids.insert(session.id.clone());
-                }
+                session_ids.insert(session.id.clone());
                 sessions.push(ManifestSession {
                     id: session.id.clone(),
                     primary: session.primary.clone(),
@@ -624,9 +724,12 @@ fn write_archive(job: &JobHandle, plans: &[PlannedSource], partial: &Path) -> Re
                 files,
             });
         }
-        if plan.kind == SessionSourceKind::Codex && !codex_ids.is_empty() {
+        if plan.kind == SessionSourceKind::Codex && !session_ids.is_empty() {
             job.update(|job| job.current_item = Some("codex state".to_string()));
-            write_codex_extras(&mut writer, &plan.root, &codex_ids)?;
+            write_codex_extras(&mut writer, &plan.root, &session_ids)?;
+        }
+        if plan.kind == SessionSourceKind::Gemini && !session_ids.is_empty() {
+            write_viewer_meta(&mut writer, "gemini", archive::GEMINI_VIEWER_META, &session_ids)?;
         }
         if !manifest_source.projects.is_empty() {
             manifest.sources.push(manifest_source);

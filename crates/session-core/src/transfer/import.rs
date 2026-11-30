@@ -15,7 +15,7 @@ use super::{
 };
 use crate::metadata::{self, MetadataFile};
 use crate::paths::SessionSourceKind;
-use crate::provider::{claude, codex, grok, omp};
+use crate::provider::{claude, codex, gemini, grok, omp};
 use crate::provider_sync::sqlite_state::{self, ImportedThread};
 
 type Archive = ZipArchive<BufReader<File>>;
@@ -63,18 +63,18 @@ fn open_archive(path: &Path) -> Result<(Archive, Manifest), String> {
 /// providers, before touching the file system.
 fn validate_manifest(manifest: &Manifest) -> Result<(), String> {
     for source in &manifest.sources {
-        let kind = SessionSourceKind::parse(&source.source)?;
+        let kind = archive::transfer_kind(&source.source)?;
+        // Claude and Gemini CLI keep each project in one directory.
+        let per_project_dir = matches!(kind, SessionSourceKind::Claude | SessionSourceKind::Gemini);
         for project in &source.projects {
-            if kind == SessionSourceKind::Claude {
+            if per_project_dir {
                 archive::split_rel(&project.id)
                     .ok()
                     .filter(|parts| parts.len() == 1)
                     .ok_or_else(|| format!("归档包含非法项目目录：{}", project.id))?;
             }
             let check = |file: &ManifestFile| -> Result<(), String> {
-                if kind == SessionSourceKind::Claude
-                    && !file.path.starts_with(&format!("{}/", project.id))
-                {
+                if per_project_dir && !file.path.starts_with(&format!("{}/", project.id)) {
                     return Err(format!("归档文件不在所属项目目录内：{}", file.path));
                 }
                 archive::validate_layout(kind, &file.path)
@@ -112,14 +112,20 @@ fn join_rel(root: &Path, rel: &str) -> Result<PathBuf, String> {
 struct ProjectTarget {
     kind: SessionSourceKind,
     remap: Option<Remap>,
-    /// Claude only: project directory name under `~/.claude/projects`.
-    claude_dir: Option<String>,
+    /// Claude / Gemini CLI: the project's directory under the source root
+    /// (`~/.claude/projects/<dir>`, `~/.gemini/tmp/<dir>`).
+    project_dir: Option<String>,
     project_id: String,
     project_path: Option<String>,
 }
 
 impl ProjectTarget {
-    fn new(kind: SessionSourceKind, project: &ManifestProject, options: Option<&ImportOptions>) -> Self {
+    fn new(
+        kind: SessionSourceKind,
+        project: &ManifestProject,
+        options: Option<&ImportOptions>,
+        root: Option<&Path>,
+    ) -> Self {
         let source = archive::source_name(kind);
         let mapped = options
             .and_then(|options| {
@@ -137,29 +143,34 @@ impl ProjectTarget {
             }),
             _ => None,
         };
-        let claude_dir = (kind == SessionSourceKind::Claude).then(|| match &remap {
-            Some(remap) => crate::parser::path_encoder::encode_project_path(&remap.to),
-            None => project.id.clone(),
-        });
-        let project_id = match (&claude_dir, &remap) {
+        let project_path = remap
+            .as_ref()
+            .map(|remap| remap.to.clone())
+            .or_else(|| project.path.clone());
+        let project_dir = match kind {
+            SessionSourceKind::Claude => Some(match &remap {
+                Some(remap) => crate::parser::path_encoder::encode_project_path(&remap.to),
+                None => project.id.clone(),
+            }),
+            SessionSourceKind::Gemini => Some(gemini_project_dir(root, &project.id, project_path.as_deref())),
+            _ => None,
+        };
+        let project_id = match (&project_dir, &remap) {
             (Some(dir), _) => dir.clone(),
             (None, Some(remap)) => remap.to.clone(),
             (None, None) => project.id.clone(),
         };
         Self {
             kind,
-            project_path: remap
-                .as_ref()
-                .map(|remap| remap.to.clone())
-                .or_else(|| project.path.clone()),
+            project_path,
             remap,
-            claude_dir,
+            project_dir,
             project_id,
         }
     }
 
     fn rel(&self, rel: &str) -> String {
-        match &self.claude_dir {
+        match &self.project_dir {
             Some(dir) => match rel.split_once('/') {
                 Some((_, rest)) => format!("{dir}/{rest}"),
                 None => dir.clone(),
@@ -175,7 +186,9 @@ impl ProjectTarget {
             SessionSourceKind::Claude | SessionSourceKind::Omp => {
                 vec![primary.to_path_buf(), primary.with_extension("")]
             }
-            SessionSourceKind::Codex => vec![primary.to_path_buf()],
+            SessionSourceKind::Codex | SessionSourceKind::Gemini | SessionSourceKind::Antigravity => {
+                vec![primary.to_path_buf()]
+            }
             SessionSourceKind::Grok => vec![primary
                 .parent()
                 .filter(|dir| *dir != root)
@@ -183,6 +196,152 @@ impl ProjectTarget {
                 .to_path_buf()],
         }
     }
+}
+
+// ── Gemini CLI project registration ──
+
+/// How Gemini CLI keys a project: the path, lower-cased on Windows. Both
+/// `<dir>/.project_root` and `~/.gemini/projects.json` use this form.
+fn gemini_project_key(path: &str) -> String {
+    if cfg!(windows) {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// SHA-256 of the project path as typed — what Gemini CLI writes to a
+/// session's `projectHash`.
+fn gemini_project_hash(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(path.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn gemini_registry_path() -> Option<PathBuf> {
+    gemini::gemini_home().map(|home| home.join("projects.json"))
+}
+
+/// The directory `~/.gemini/projects.json` already assigns to `path`.
+fn gemini_registered_dir(path: &str) -> Option<String> {
+    let registry: Value = serde_json::from_slice(&fs::read(gemini_registry_path()?).ok()?).ok()?;
+    let key = gemini_project_key(path);
+    registry
+        .get("projects")?
+        .as_object()?
+        .iter()
+        .find(|(root, _)| gemini_project_key(root) == key)
+        .and_then(|(_, name)| name.as_str().map(str::to_owned))
+        .filter(|name| archive::split_rel(name).is_ok_and(|parts| parts.len() == 1))
+}
+
+/// Directory under `~/.gemini/tmp` that receives an archived project: the one
+/// Gemini CLI already uses for the target path, else the archived name unless
+/// another project owns it (then `<name>-2`, `-3`, …).
+fn gemini_project_dir(root: Option<&Path>, archived: &str, project_path: Option<&str>) -> String {
+    let Some(path) = project_path else {
+        return archived.to_string();
+    };
+    if let Some(name) = gemini_registered_dir(path) {
+        return name;
+    }
+    let Some(root) = root else {
+        return archived.to_string();
+    };
+    let key = gemini_project_key(path);
+    let usable = |name: &str| {
+        let dir = root.join(name);
+        match fs::read_to_string(dir.join(".project_root")) {
+            Ok(owner) => gemini_project_key(owner.trim()) == key,
+            Err(_) => !dir.exists(),
+        }
+    };
+    if usable(archived) {
+        return archived.to_string();
+    }
+    (2..)
+        .map(|n| format!("{archived}-{n}"))
+        .find(|name| usable(name))
+        .unwrap_or_else(|| archived.to_string())
+}
+
+/// Make Gemini CLI find the project: `<dir>/.project_root` and the
+/// `projects.json` entry, each only when missing.
+fn register_gemini_project(root: &Path, dir: &str, project_path: &str) -> Result<(), String> {
+    let key = gemini_project_key(project_path);
+    let marker = root.join(dir).join(".project_root");
+    if !marker.exists() {
+        fs::write(&marker, &key).map_err(|e| format!("写入 {} 失败：{e}", marker.display()))?;
+    }
+    let Some(registry_path) = gemini_registry_path() else {
+        return Ok(());
+    };
+    let mut registry: Value = match fs::read(&registry_path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("Gemini CLI 的 projects.json 已损坏，未登记项目：{e}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({ "projects": {} }),
+        Err(error) => return Err(format!("读取 {} 失败：{error}", registry_path.display())),
+    };
+    if !registry.get("projects").is_some_and(Value::is_object) {
+        registry["projects"] = json!({});
+    }
+    let Some(projects) = registry.get_mut("projects").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    if projects.keys().any(|root| gemini_project_key(root) == key) {
+        return Ok(());
+    }
+    projects.insert(key, json!(dir));
+    write_json_atomic(&registry_path, &registry)
+}
+
+/// Copy a Gemini CLI session, pointing its `projectHash` at the new project
+/// path. Everything else is copied byte for byte. Returns the bytes read.
+fn rewrite_gemini_session(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    hash: &str,
+    jsonl: bool,
+    job: &JobHandle,
+) -> std::io::Result<u64> {
+    let set_hash = |value: &mut Value| match value.as_object_mut() {
+        Some(object) if object.contains_key("projectHash") => {
+            object.insert("projectHash".to_string(), json!(hash));
+            true
+        }
+        _ => false,
+    };
+    if !jsonl {
+        // Legacy single-object `session-*.json`.
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes)?;
+        job.add_bytes(bytes.len() as u64);
+        let rewritten = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|mut session| set_hash(&mut session).then(|| session.to_string()));
+        match rewritten {
+            Some(session) => output.write_all(session.as_bytes())?,
+            None => output.write_all(&bytes)?,
+        }
+        return Ok(bytes.len() as u64);
+    }
+    // The header (first line) carries `projectHash`.
+    let mut reader = BufReader::new(input);
+    let mut header = Vec::new();
+    let read = reader.read_until(b'\n', &mut header)? as u64;
+    job.add_bytes(read);
+    let rewritten = std::str::from_utf8(&header).ok().and_then(|text| {
+        let body = text.trim_end_matches(['\r', '\n']);
+        let mut row: Value = serde_json::from_str(body).ok()?;
+        set_hash(&mut row).then(|| format!("{row}{}", &text[body.len()..]))
+    });
+    match rewritten {
+        Some(text) => output.write_all(text.as_bytes())?,
+        None => output.write_all(&header)?,
+    }
+    Ok(read + copy_with_progress(&mut reader, output, job)?)
 }
 
 fn session_exists(target: &ProjectTarget, root: &Path, session: &ManifestSession) -> bool {
@@ -211,13 +370,13 @@ pub fn inspect_archive(path: &Path) -> Result<ImportPreview, String> {
         .sources
         .iter()
         .map(|source| -> Result<PreviewSource, String> {
-            let kind = SessionSourceKind::parse(&source.source)?;
+            let kind = archive::transfer_kind(&source.source)?;
             let root = archive::source_root(kind);
             let projects: Vec<PreviewProject> = source
                 .projects
                 .iter()
                 .map(|project| {
-                    let target = ProjectTarget::new(kind, project, None);
+                    let target = ProjectTarget::new(kind, project, None, root.as_deref());
                     let conflict_count = root.as_deref().map_or(0, |root| {
                         project
                             .sessions
@@ -243,6 +402,8 @@ pub fn inspect_archive(path: &Path) -> Result<ImportPreview, String> {
                 source: source.source.clone(),
                 session_count: projects.iter().map(|p| p.session_count).sum(),
                 projects,
+                import_blocked_reason: (!archive::importable(kind))
+                    .then(|| archive::ANTIGRAVITY_IMPORT_REASON.to_string()),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -309,6 +470,16 @@ pub(super) fn rewrite_jsonl(
     Ok((total, changed))
 }
 
+/// How an archived file is rewritten while extracting.
+#[derive(Clone, Copy)]
+enum Rewrite<'a> {
+    None,
+    /// Recorded working directories (Claude, Codex, Grok, OMP).
+    Cwd(&'a Remap),
+    /// Gemini CLI `projectHash`.
+    GeminiHash(&'a str),
+}
+
 /// Extract one archive file to `dest` (which must not exist) through a
 /// temporary sibling, then restore its mtime.
 fn write_entry(
@@ -316,7 +487,7 @@ fn write_entry(
     source: &str,
     file: &ManifestFile,
     dest: &Path,
-    remap: Option<&Remap>,
+    rewrite: Rewrite,
     job: &JobHandle,
 ) -> Result<(), String> {
     let name = dest
@@ -339,11 +510,14 @@ fn write_entry(
 
     let is_jsonl = name.ends_with(".jsonl");
     let result = (|| -> std::io::Result<u64> {
-        let read = match remap {
-            Some(remap) if is_jsonl => {
+        let read = match rewrite {
+            Rewrite::GeminiHash(hash) => {
+                rewrite_gemini_session(&mut entry, &mut writer, hash, is_jsonl, job)?
+            }
+            Rewrite::Cwd(remap) if is_jsonl => {
                 rewrite_jsonl(&mut entry, &mut writer, remap, archive::rewrite_cwd_fields, job)?.0
             }
-            Some(remap) if name == "summary.json" => {
+            Rewrite::Cwd(remap) if name == "summary.json" => {
                 let mut bytes = Vec::new();
                 entry.read_to_end(&mut bytes)?;
                 job.add_bytes(bytes.len() as u64);
@@ -546,6 +720,11 @@ impl Importer<'_> {
         // until it is complete.
         let mut files: Vec<&ManifestFile> = session.files.iter().collect();
         files.sort_by_key(|file| file.path == session.primary || file.path.ends_with("/summary.json"));
+        // Gemini CLI finds a moved session by the hash of its new path.
+        let gemini_hash = (target.kind == SessionSourceKind::Gemini)
+            .then_some(target.remap.as_ref())
+            .flatten()
+            .map(|remap| gemini_project_hash(&remap.to));
 
         let mut written = Vec::new();
         let mut result = Ok(());
@@ -562,9 +741,13 @@ impl Importer<'_> {
                 skip_progress(self.job, std::slice::from_ref(file));
                 continue;
             }
-            if let Err(error) =
-                write_entry(&mut self.zip, source, file, &dest, target.remap.as_ref(), self.job)
-            {
+            let hash = gemini_hash.as_deref();
+            let rewrite = match (hash, &target.remap) {
+                (Some(hash), _) => Rewrite::GeminiHash(hash),
+                (None, Some(remap)) => Rewrite::Cwd(remap),
+                (None, None) => Rewrite::None,
+            };
+            if let Err(error) = write_entry(&mut self.zip, source, file, &dest, rewrite, self.job) {
                 result = Err(error);
                 break;
             }
@@ -620,7 +803,7 @@ impl Importer<'_> {
         present_ids: &HashMap<String, bool>,
     ) {
         let (root, canonical_root) = roots;
-        let dir_name = target.claude_dir.clone().unwrap_or_default();
+        let dir_name = target.project_dir.clone().unwrap_or_default();
         for file in &project.files {
             let rel = target.rel(&file.path);
             let at_top = rel == format!("{dir_name}/sessions-index.json")
@@ -650,7 +833,7 @@ impl Importer<'_> {
                     skip_progress(self.job, std::slice::from_ref(file));
                     Ok(())
                 }
-                Ok(dest) => write_entry(&mut self.zip, "claude", file, &dest, None, self.job),
+                Ok(dest) => write_entry(&mut self.zip, "claude", file, &dest, Rewrite::None, self.job),
                 Err(error) => Err(error),
             };
             if let Err(error) = step {
@@ -758,18 +941,26 @@ impl Importer<'_> {
             Err(error) => self.error(error),
         }
 
-        match read_entry(&mut self.zip, archive::CODEX_VIEWER_META) {
+        self.import_viewer_meta("codex", archive::CODEX_VIEWER_META);
+    }
+
+    /// Viewer aliases/tags of a single-file source, for the sessions that
+    /// are present after the import.
+    fn import_viewer_meta(&mut self, source: &str, entry: &str) {
+        match read_entry(&mut self.zip, entry) {
             Ok(Some(bytes)) => {
                 let ids: HashMap<String, bool> = self
                     .by_id
                     .iter()
-                    .filter(|((source, _), _)| source == "codex")
-                    .filter_map(|((source, id), primary)| {
-                        let present = self.present.get(&(source.clone(), primary.clone()))?;
+                    .filter(|((owner, _), _)| owner == source)
+                    .filter_map(|((owner, id), primary)| {
+                        let present = self.present.get(&(owner.clone(), primary.clone()))?;
                         Some((id.clone(), present.overwritten))
                     })
                     .collect();
-                self.merge_metadata("codex", "", &bytes, &ids);
+                if !ids.is_empty() {
+                    self.merge_metadata(source, "", &bytes, &ids);
+                }
             }
             Ok(None) => {}
             Err(error) => self.error(error),
@@ -882,6 +1073,7 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
     let (total_files, total_bytes) = manifest
         .sources
         .iter()
+        .filter(|source| archive::transfer_kind(&source.source).is_ok_and(archive::importable))
         .flat_map(|source| {
             source
                 .projects
@@ -912,8 +1104,14 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
     let mut touched = Vec::new();
 
     for source in &manifest.sources {
-        let kind = SessionSourceKind::parse(&source.source)?;
+        let kind = archive::transfer_kind(&source.source)?;
         let name = archive::source_name(kind);
+        if !archive::importable(kind) {
+            if source.projects.iter().any(|project| selected(name, &project.id)) {
+                importer.error(archive::ANTIGRAVITY_IMPORT_REASON.to_string());
+            }
+            continue;
+        }
         let root = archive::source_root(kind).ok_or_else(|| format!("无法确定 {name} 的数据目录"))?;
         fs::create_dir_all(&root).map_err(|e| format!("创建 {} 失败：{e}", root.display()))?;
         let canonical_root = root
@@ -929,7 +1127,7 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
             if !selected(name, &project.id) {
                 continue;
             }
-            let target = ProjectTarget::new(kind, project, Some(options));
+            let target = ProjectTarget::new(kind, project, Some(options), Some(&root));
             let mut written: HashMap<String, PathBuf> = HashMap::new();
             let mut present_ids: HashMap<String, bool> = HashMap::new();
             for session in &project.sessions {
@@ -991,6 +1189,13 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
                 );
                 job.set_phase("copying");
             }
+            if kind == SessionSourceKind::Gemini && !written.is_empty() {
+                if let (Some(dir), Some(path)) = (&target.project_dir, &target.project_path) {
+                    if let Err(error) = register_gemini_project(&root, dir, path) {
+                        importer.error(format!("登记 Gemini CLI 项目 {path} 失败：{error}"));
+                    }
+                }
+            }
             if cancelled {
                 break;
             }
@@ -1001,6 +1206,9 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
             job.set_phase("merging");
             importer.import_codex_extras(&root);
             job.set_phase("copying");
+        }
+        if kind == SessionSourceKind::Gemini {
+            importer.import_viewer_meta("gemini", archive::GEMINI_VIEWER_META);
         }
         importer.report.sources.push(report);
         if cancelled {
@@ -1016,6 +1224,8 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
             SessionSourceKind::Codex => codex::invalidate_sessions_cache(),
             SessionSourceKind::Grok => grok::invalidate_sessions_cache(),
             SessionSourceKind::Omp => omp::invalidate_sessions_cache(),
+            SessionSourceKind::Gemini => gemini::invalidate_sessions_cache(),
+            SessionSourceKind::Antigravity => {}
         }
     }
     let report = importer.report;
@@ -1024,4 +1234,58 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
         return Err(CANCELLED.to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_project_hash_matches_the_cli() {
+        // From a real session header on Windows: the path is hashed as typed.
+        assert_eq!(
+            gemini_project_hash("C:\\Users\\zuolan\\Desktop\\02"),
+            "70c176707594747a8414f826942ffe692767c4c0280314afc8a2353577311fc7"
+        );
+    }
+
+    #[test]
+    fn rewrites_only_the_gemini_header_hash() {
+        let job = JobHandle::for_test();
+        let header = r#"{"sessionId":"s1","projectHash":"old","startTime":"t","kind":"main"}"#;
+        let message = r#"{"id":"m1","type":"user","content":"projectHash stays here"}"#;
+        let input = format!("{header}\r\n{message}\n");
+        let mut output = Vec::new();
+        let read = rewrite_gemini_session(&mut input.as_bytes(), &mut output, "new", true, &job).unwrap();
+        assert_eq!(read, input.len() as u64);
+        let text = String::from_utf8(output).unwrap();
+        let mut lines = text.split_inclusive('\n');
+        let first: Value = serde_json::from_str(lines.next().unwrap().trim_end()).unwrap();
+        assert_eq!(first["projectHash"], "new");
+        assert_eq!(first["sessionId"], "s1");
+        assert!(text.contains("\r\n"), "line endings are preserved");
+        assert_eq!(lines.next().unwrap(), format!("{message}\n"));
+
+        let legacy = r#"{"sessionId":"s2","projectHash":"old","messages":[]}"#;
+        let mut output = Vec::new();
+        rewrite_gemini_session(&mut legacy.as_bytes(), &mut output, "new", false, &job).unwrap();
+        let session: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(session["projectHash"], "new");
+    }
+
+    #[test]
+    fn gemini_project_dir_avoids_other_projects() {
+        let root = std::env::temp_dir().join(format!("asv-gemini-import-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::write(root.join("app").join(".project_root"), gemini_project_key("/work/other/app")).unwrap();
+
+        // Same name, different project: take the next free name.
+        assert_eq!(gemini_project_dir(Some(&root), "app", Some("/work/mine/app")), "app-2");
+        // The project that already owns the directory keeps it.
+        assert_eq!(gemini_project_dir(Some(&root), "app", Some("/work/other/app")), "app");
+        // A free name is used as is.
+        assert_eq!(gemini_project_dir(Some(&root), "fresh", Some("/work/fresh")), "fresh");
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }
