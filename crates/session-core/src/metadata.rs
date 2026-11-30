@@ -2,9 +2,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::parser::path_encoder::get_projects_dir;
+use crate::paths::is_single_normal_component;
 use crate::persistence::{self, StateLock};
 use crate::provider::codex;
 
@@ -33,7 +34,11 @@ impl Default for MetadataFile {
     }
 }
 
-/// Resolve the metadata file path for a given source and project
+/// Resolve the metadata file path for a given source and project. Claude
+/// keeps one file per project directory and Codex one file in `CODEX_HOME`;
+/// Grok, Oh My Pi, Gemini CLI and Antigravity keep one file per source in
+/// the app config directory (`<config dir>/ai-session-viewer/metadata/<source>.json`),
+/// so the tools' own data directories are never written to.
 fn metadata_path(source: &str, project_id: &str) -> Option<PathBuf> {
     match source {
         "claude" => {
@@ -43,13 +48,15 @@ fn metadata_path(source: &str, project_id: &str) -> Option<PathBuf> {
             let codex_home = codex::get_sessions_dir()?.parent()?.to_path_buf();
             Some(codex_home.join(".session-viewer-meta.json"))
         }
+        other if crate::sources::Source::parse(other).is_ok() => crate::app_dir::get_app_dir()
+            .map(|dir| dir.join("metadata").join(format!("{other}.json"))),
         _ => None,
     }
 }
 
-fn is_single_normal_component(value: &str) -> bool {
-    let mut components = Path::new(value).components();
-    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+/// Sources whose session metadata lives in one file for all projects.
+fn is_single_file_source(source: &str) -> bool {
+    source != "claude" && crate::sources::Source::parse(source).is_ok()
 }
 
 /// Reject session ids that could escape a project directory or otherwise be
@@ -79,28 +86,7 @@ pub fn validate_session_id(session_id: &str) -> Result<(), String> {
 }
 
 fn resolve_claude_project_dir(project_id: &str) -> Option<PathBuf> {
-    if !is_single_normal_component(project_id) {
-        return None;
-    }
-
-    let projects_dir = get_projects_dir()?;
-    let canonical_base = fs::canonicalize(&projects_dir).ok()?;
-    let project_dir = projects_dir.join(project_id);
-    if !project_dir.exists() {
-        return None;
-    }
-
-    let canonical_dir = fs::canonicalize(project_dir).ok()?;
-    if !canonical_dir.is_dir() {
-        return None;
-    }
-    let relative = canonical_dir.strip_prefix(&canonical_base).ok()?;
-
-    if relative.components().count() != 1 {
-        return None;
-    }
-
-    Some(canonical_dir)
+    crate::paths::resolve_claude_project_dir(project_id).ok()
 }
 
 /// Load metadata file; returns default if not found
@@ -276,7 +262,8 @@ pub fn get_all_tags(source: &str, project_id: &str) -> Vec<String> {
 }
 
 /// Get tags for all projects across the given source.
-/// Returns a map: project_id (encoded_name for Claude, "" for Codex) → deduplicated sorted tags.
+/// Returns a map: project_id (encoded_name for Claude, "" for single-file
+/// sources) → deduplicated sorted tags.
 ///
 /// Performance: for Claude, this used to read each project's
 /// `.session-viewer-meta.json` sequentially. With many projects (50+) the
@@ -321,10 +308,10 @@ pub fn get_all_cross_project_tags(source: &str) -> HashMap<String, Vec<String>> 
                 })
                 .collect()
         }
-        "codex" => {
-            // Codex stores all session metadata in a single file, so there's
-            // nothing to parallelize on this branch — one read either way.
-            let tags = get_all_tags("codex", "");
+        source if is_single_file_source(source) => {
+            // One file holds every session of the source, so there's nothing
+            // to parallelize on this branch — one read either way.
+            let tags = get_all_tags(source, "");
             let mut result = HashMap::new();
             if !tags.is_empty() {
                 result.insert(String::new(), tags);
@@ -352,5 +339,29 @@ pub fn merge_into_sessions(
                 session.tags = Some(sm.tags.clone());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_sources_store_metadata_in_the_app_dir() {
+        let Some(app_dir) = crate::app_dir::get_app_dir() else {
+            return;
+        };
+        for source in ["grok", "omp", "gemini", "antigravity"] {
+            assert!(is_single_file_source(source));
+            assert_eq!(
+                metadata_path(source, "any-project"),
+                Some(app_dir.join("metadata").join(format!("{source}.json"))),
+                "{source}"
+            );
+        }
+        assert!(is_single_file_source("codex"));
+        assert!(!is_single_file_source("claude"));
+        assert!(!is_single_file_source("unknown"));
+        assert_eq!(metadata_path("unknown", ""), None);
     }
 }

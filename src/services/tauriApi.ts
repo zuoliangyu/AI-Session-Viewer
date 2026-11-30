@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ProjectEntry,
+  SourceLocation,
   SessionIndexEntry,
   PaginatedMessages,
   RangeMessages,
@@ -44,6 +45,10 @@ import type {
 
 export async function getProjects(source: string): Promise<ProjectEntry[]> {
   return invoke<ProjectEntry[]>("get_projects", { source });
+}
+
+export async function getSourceLocations(): Promise<SourceLocation[]> {
+  return invoke<SourceLocation[]>("get_source_locations");
 }
 
 export async function refreshProjectsCache(source: string): Promise<ProjectEntry[]> {

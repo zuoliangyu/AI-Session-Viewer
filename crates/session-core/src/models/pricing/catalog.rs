@@ -205,6 +205,15 @@ fn candidates(model: &str) -> Vec<String> {
         push_unique(&mut out, base);
         push_unique(&mut out, undated);
     }
+    // Grok CLI bills `grok-4.x-build` at the price of `grok-4.x`.
+    for i in 0..out.len() {
+        if out[i].starts_with("grok-") {
+            if let Some(base) = out[i].strip_suffix("-build") {
+                let base = base.to_string();
+                push_unique(&mut out, base);
+            }
+        }
+    }
     out
 }
 
@@ -411,6 +420,8 @@ mod tests {
         }
         assert!(catalog.get("grok-4.7").is_some());
         assert!(catalog.get("xai/grok-4.7").is_some());
+        assert!(catalog.get("grok-4.7-build").is_some());
+        assert!(!candidates("claude-build").contains(&"claude".to_string()));
         assert!(catalog.get("gpt-5.4-2026-03-05").is_some());
         assert!(catalog.get("gpt-5.45").is_none());
         assert!(candidates("deepseek-v3").contains(&"deepseek-v3".to_string()));

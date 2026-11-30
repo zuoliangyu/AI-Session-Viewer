@@ -17,7 +17,8 @@ import {
 import { api } from "../../services/api";
 import { isRemoteNodeActive } from "../../services/nodeConfig";
 import { useAppStore } from "../../stores/appStore";
-import { SOURCE_OPTIONS } from "../layout/sourceOptions";
+import { SOURCE_OPTIONS, TRANSFER_SOURCE_OPTIONS, getSourceLabel } from "../layout/sourceOptions";
+import { errorText } from "../../utils/errors";
 import type { ProjectEntry } from "../../types";
 import type {
   TransferConflictPolicy,
@@ -42,14 +43,6 @@ function formatBytes(bytes: number): string {
     unit += 1;
   }
   return `${value.toFixed(value >= 100 ? 0 : 1)} ${units[unit]}`;
-}
-
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
-function sourceLabel(source: string): string {
-  return SOURCE_OPTIONS.find((option) => option.id === source)?.label ?? source;
 }
 
 /** Desktop app on this machine: real file paths and native dialogs. */
@@ -175,7 +168,7 @@ function ExportSection() {
   const currentSource = useAppStore((state) => state.source);
   const [choices, setChoices] = useState<Record<string, SourceChoice>>(() =>
     Object.fromEntries(
-      SOURCE_OPTIONS.map((option) => [
+      TRANSFER_SOURCE_OPTIONS.map((option) => [
         option.id,
         { enabled: option.id === currentSource, all: true, selected: new Set<string>() },
       ]),
@@ -261,7 +254,7 @@ function ExportSection() {
       </p>
 
       <div className="space-y-1.5">
-        {SOURCE_OPTIONS.map((option) => {
+        {TRANSFER_SOURCE_OPTIONS.map((option) => {
           const choice = choices[option.id];
           const list = projects[option.id];
           const isOpen = expanded === option.id;
@@ -701,7 +694,7 @@ function ImportSection() {
             {preview.sources.map((source) => (
               <div key={source.source} className="rounded-md border border-border">
                 <div className="flex items-center justify-between px-3 py-2 border-b border-border text-sm">
-                  <span className="font-medium">{sourceLabel(source.source)}</span>
+                  <span className="font-medium">{getSourceLabel(source.source)}</span>
                   <span className="text-xs text-muted-foreground">
                     {t("{{projects}} 个项目，{{sessions}} 个会话", {
                       projects: source.projects.length,
@@ -765,7 +758,7 @@ function ImportSection() {
           <ul className="text-xs space-y-0.5">
             {report.sources.map((source) => (
               <li key={source.source}>
-                {sourceLabel(source.source)}：
+                {getSourceLabel(source.source)}：
                 {t("新增 {{imported}}，覆盖 {{overwritten}}，跳过 {{skipped}}，失败 {{failed}}", {
                   imported: source.imported,
                   overwritten: source.overwritten,
@@ -1023,7 +1016,7 @@ function RelocateSection() {
               {preview.sources.map((source) => (
                 <div key={source.source} className="rounded-md border border-border">
                   <div className="flex items-center justify-between px-3 py-1.5 border-b border-border text-xs">
-                    <span className="font-medium">{sourceLabel(source.source)}</span>
+                    <span className="font-medium">{getSourceLabel(source.source)}</span>
                     <span className="text-muted-foreground">
                       {t("{{count}} 个会话", { count: source.sessionCount })}
                     </span>
@@ -1110,7 +1103,7 @@ function RelocateSection() {
             {report.folderMoved && <li>{t("文件夹已移动到新位置")}</li>}
             {report.sources.map((source) => (
               <li key={source.source}>
-                {sourceLabel(source.source)}：
+                {getSourceLabel(source.source)}：
                 {t("{{sessions}} 个会话，改写 {{files}} 个文件，迁移 {{dirs}} 个目录，失败 {{failed}}", {
                   sessions: source.sessions,
                   files: source.rewrittenFiles,

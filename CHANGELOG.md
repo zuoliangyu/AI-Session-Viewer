@@ -8,6 +8,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.5.0] - 2026-11-30
+
+### Added
+
+- 新增 Gemini CLI 数据源：读取 `~/.gemini/tmp/<项目>/chats/` 下的 `session-*.jsonl`（兼容旧版 `session-*.json`，已迁移为同名 `.jsonl` 的不重复计入），按项目分组，显示思考过程、工具调用与结果。支持浏览、搜索、导出、标签/别名、删除（回收站）和 `gemini --resume` 续聊命令。
+- 新增 Antigravity 数据源：读取 Antigravity IDE 与 CLI（`~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript_full.jsonl`），标题与工作区取自只读打开的 `conversation_summaries.db`、annotations 和 CLI 历史记录，未关联工作区的会话归入「未关联工作区」。支持浏览、搜索、导出与标签/别名；CLI 会话可用 `agy --resume <会话ID>` 续聊（IDE 会话 `agy` 无法打开，不显示续聊）。会话同时登记在 Antigravity 自己的数据库中，因此暂不支持删除。
+- Gemini CLI 与 Antigravity 支持使用统计、逐请求账单、项目花费排行和会话费用。Gemini CLI 的 `input` 已含缓存命中，统计时拆出按缓存价计费，思考 token 按输出计费；Antigravity 的输入本身不含缓存、输出已含思考，不再重复加减。口径参考了 [cc-switch](https://github.com/farion1231/cc-switch) 的实现，并支持 Gemini 长上下文阶梯价。
+- Grok CLI 与 Oh My Pi 新增使用统计：Grok 读取会话目录（含 `archived_sessions`）中 `updates.jsonl` 的 `turn_completed` 逐轮用量，按模型面值入账，优先采用 CLI 自报的 `costUsdTicks`，`grok-4.x-build` 按 `grok-4.x` 计价；Oh My Pi 读取 assistant / toolResult 消息、compaction、branch_summary 与 `model_usage` 的用量，优先采用会话记录的费用，子代理用量计入所属会话。
+
+### Fixed
+
+- Claude 统计按 API 消息 id 去重：同一条回复会被流式写成多行，resume / fork 还会把历史复制进新会话，此前每行都计一次，缓存读取、输出和费用明显偏高（本机实测约 2.3 倍）。现在每条消息只计一次（优先取带 `stop_reason` 的最终行），并补扫 `<会话>/subagents/` 下的子代理与工作流会话，跳过 `<synthetic>` 等全零用量行；请求耗时每条消息只算一次，超出 100 ms–1 h 的不计。
+- Codex 统计读取 `.jsonl.zst` 压缩会话（Codex 开启本地线程压缩后，空闲 7 天的会话会被压缩，此前完全没有计入）和 `archived_sessions/`；同一线程存在多种形态时只读一次。累计用量的高水位每次都会更新，限额刷新重发的重复快照不再重复计费，fork / 子代理线程开头重放的父线程历史不再重复计入，远程压缩只写在 `token_usage_record` 里的用量会补记；模型归属补充读取 `thread_settings_applied` 与快照自带的模型名，并去掉 `provider/` 前缀和日期后缀。压缩会话边读边解压，解析结果缓存到 `codex-usage-cache.json`，重启后不必重新解压。
+- 桌面端删除 Claude / Grok 会话时补上会话归属校验（此前只有 Web 端校验）；Web 端修改别名、标签后会刷新会话缓存（此前列表可能停留在旧值）；Web 端对话启动 CLI 时不再弹出控制台窗口。
+- 会话首条提问等文本截断按字符计：此前按字节判断是否超长、按字符截取，较短的中文提问也会被误加 `...`。
+- 统计结果为空时费用显示为 `$0`，不再出现 `-$0.00`。
+- Gemini CLI 删除项目时只清理实际移入回收站的会话元数据；Grok / Gemini CLI / Antigravity 翻页使用共享的消息缓存，不再每页重新解析整个会话；这四个只读型来源的全文搜索先做原文预筛，再解析命中的会话。
+- 修复 Grok / Oh My Pi 会话保存别名或标签时报错「Cannot resolve metadata path」：此前只有 Claude 与 Codex 有元数据存放位置。现在 Grok、Oh My Pi、Gemini CLI、Antigravity 的别名与标签按来源保存在应用目录的 `metadata/<来源>.json`，不写入各工具自己的目录。
+
+### Changed
+
+- 应用数据目录统一为 `ai-session-viewer`（Windows `%APPDATA%\ai-session-viewer`，Linux `~/.config/ai-session-viewer`，macOS `~/Library/Application Support/ai-session-viewer`）。改名前的 `~/.claude-code-viewer/`（回收站、价格表、迁移备份、写锁等）与 `~/.session-viewer-bookmarks.json`（收藏，现为 `bookmarks.json`）在桌面端或 Web 端启动时自动搬入并删除旧位置；两边都有的回收站清单与收藏逐条合并，其他同名文件保留较新的一份；中途失败不删旧数据，下次启动继续。升级后请勿再同时运行旧版本，旧版本仍会读写旧目录。
+- 统计口径整体对齐 [cc-switch](https://github.com/farion1231/cc-switch)，六种来源都提供使用统计、逐请求账单、项目花费排行与会话费用。由于上述去重与补全，Claude 的历史费用会明显下降，Codex 的历史费用会因计入压缩会话而明显上升。
+- 内部重构：按数据源分发、文件监听、应用内对话进程、统计汇总、只读型来源的项目列表与缓存、磁盘缓存读写等在桌面端与 Web 端各有一份的代码合并为共用模块（`session_core::sources`、`chat_cli`、`stats`、`provider::common` 等），前端的数据源名称、能力判断与格式化函数统一到 `src/utils/`。功能不变，两端行为从此保持一致。
+- Grok / Oh My Pi 列表缓存、统计缓存与 Codex 用量缓存格式升级，首次打开会重新扫描一次。
+- 依赖：新增纯 Rust 实现的 `ruzstd` 用于解压 Codex 压缩会话（无需 C 编译器）；移除桌面端不再使用的 `libc`。
+
+---
+
 ## [3.4.0] - 2026-11-25
 
 ### Added

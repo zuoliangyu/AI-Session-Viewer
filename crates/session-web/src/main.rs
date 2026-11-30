@@ -15,7 +15,7 @@ use axum::{
 use clap::Parser;
 use config::Config;
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -133,26 +133,6 @@ impl WsTicketStore {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SessionSource {
-    Claude,
-    Codex,
-    Grok,
-    Omp,
-}
-
-impl SessionSource {
-    pub(crate) fn parse(source: &str) -> Result<Self, String> {
-        match source {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "grok" => Ok(Self::Grok),
-            "omp" => Ok(Self::Omp),
-            _ => Err(format!("Unknown source: {}", source)),
-        }
-    }
-}
-
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("authorization")
@@ -193,43 +173,6 @@ pub(crate) fn require_ws_auth(
     }
 
     Err(StatusCode::UNAUTHORIZED)
-}
-
-fn is_single_normal_component(value: &str) -> bool {
-    let mut components = Path::new(value).components();
-    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
-}
-
-pub(crate) fn resolve_claude_project_dir(project_id: &str) -> Result<PathBuf, String> {
-    if !is_single_normal_component(project_id) {
-        return Err(format!("Invalid project id: {}", project_id));
-    }
-
-    let base = session_core::parser::path_encoder::get_projects_dir()
-        .ok_or_else(|| "Could not find Claude projects directory".to_string())?
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve Claude projects directory: {}", e))?;
-    let candidate = base.join(project_id);
-
-    if !candidate.exists() {
-        return Err(format!("Project directory not found: {}", project_id));
-    }
-
-    let canonical = candidate
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve project directory: {}", e))?;
-    if !canonical.is_dir() {
-        return Err(format!("Project directory not found: {}", project_id));
-    }
-    let relative = canonical
-        .strip_prefix(&base)
-        .map_err(|_| format!("Invalid project id: {}", project_id))?;
-
-    if relative.components().count() != 1 {
-        return Err(format!("Invalid project id: {}", project_id));
-    }
-
-    Ok(canonical)
 }
 
 /// Validate a session file path. Delegates to `session_core::paths` so the
@@ -351,6 +294,13 @@ fn cors_layer(extra: Arc<Vec<String>>) -> CorsLayer {
 async fn main() {
     tracing_subscriber::fmt::init();
 
+    // 先把改名前 ~/.claude-code-viewer 的数据搬进应用目录，之后的读写都只用新目录。
+    match session_core::legacy_migration::migrate_legacy_app_dir() {
+        Ok(true) => tracing::info!("已将旧数据目录迁移到 {:?}", session_core::app_dir::get_app_dir()),
+        Ok(false) => {}
+        Err(error) => tracing::warn!("旧数据目录迁移未完成，下次启动重试：{error}"),
+    }
+
     // 给请求处理线程留一个 CPU 核，避免冷启动并行扫描吃满 CPU。
     session_core::scan_progress::configure_rayon_pool();
 
@@ -386,6 +336,7 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
     // API routes (with auth middleware)
     let api_routes = Router::new()
         .route("/api/projects", get(routes::projects::get_projects))
+        .route("/api/source-locations", get(routes::projects::get_source_locations))
         .route("/api/projects", delete(routes::projects::delete_project))
         .route(
             "/api/projects/alias",

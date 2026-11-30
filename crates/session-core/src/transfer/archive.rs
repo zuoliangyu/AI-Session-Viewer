@@ -172,12 +172,7 @@ pub fn validate_layout(kind: SessionSourceKind, rel: &str) -> Result<(), String>
 }
 
 pub fn source_name(kind: SessionSourceKind) -> &'static str {
-    match kind {
-        SessionSourceKind::Claude => "claude",
-        SessionSourceKind::Codex => "codex",
-        SessionSourceKind::Grok => "grok",
-        SessionSourceKind::Omp => "omp",
-    }
+    kind.as_str()
 }
 
 /// Split a Windows verbatim prefix (`\\?\C:\…`, `\\?\UNC\server\…`) off a

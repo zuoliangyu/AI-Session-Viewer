@@ -6,7 +6,7 @@ export interface ModelInfo {
   created: number | null;
 }
 
-export type ChatSource = "claude" | "codex" | "omp";
+export type { ChatSource } from "../utils/sources";
 
 export interface CliInstallation {
   path: string;

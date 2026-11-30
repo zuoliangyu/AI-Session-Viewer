@@ -39,6 +39,8 @@ import { EmptyState, ErrorState } from "../common/StateViews";
 import { useShallow } from "zustand/react/shallow";
 import { PageHeader } from "../common/PageHeader";
 import { EscapeToClose } from "../common/EscapeToClose";
+import { sessionSupportsResume, sourceSupportsDelete } from "../layout/sourceOptions";
+import { useKeyedCopyFeedback } from "../../hooks/useCopyFeedback";
 
 declare const __IS_TAURI__: boolean;
 // Remote-node mode routes the API to a web server, where resume_session is a
@@ -76,6 +78,10 @@ export function SessionsPage() {
   );
 
   const project = projects.find((p) => p.id === projectId);
+  // Antigravity is view-only: hide every delete / clean-up entry.
+  const canDelete = sourceSupportsDelete(source);
+  // Per session: Antigravity only resumes conversations its CLI created.
+  const canResume = (session: { filePath: string }) => sessionSupportsResume(source, session.filePath);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleteTargetSessionId, setDeleteTargetSessionId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -144,7 +150,7 @@ export function SessionsPage() {
     }
   };
 
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const { copiedKey: copiedId, markCopied: markIdCopied } = useKeyedCopyFeedback<string>(2000);
 
   const handleCopyCommand = async (e: React.MouseEvent, sessionId: string) => {
     e.preventDefault();
@@ -155,8 +161,7 @@ export function SessionsPage() {
       setTimeout(() => setResumeError(null), 5000);
       return;
     }
-    setCopiedId(sessionId);
-    setTimeout(() => setCopiedId(null), 2000);
+    markIdCopied(sessionId);
   };
 
   const { terminalShell } = useAppStore(
@@ -324,7 +329,7 @@ export function SessionsPage() {
         description={project?.displayPath}
         actions={<>
           <select aria-label={t("会话显示方式")} className="toolbar-button" value={sessionView} onChange={(event) => { setSessionView(event.target.value); localStorage.setItem("sessionLayout", event.target.value); }}><option value="grid">{t("网格")}</option><option value="list">{t("列表")}</option></select>
-          {emptySessions.length > 0 && (
+          {canDelete && emptySessions.length > 0 && (
             <button
               onClick={() => {
                 setCleanSelected(new Set(emptySessions.map((s) => s.filePath)));
@@ -366,11 +371,13 @@ export function SessionsPage() {
             <span className="truncate">
               {t("本项目有{{v0}} 个会话因文件损坏被隐藏，未出现在下方列表中。", { v0: corruptSessions.length })}</span>
           </span>
+          {canDelete && (
           <button
             onClick={() => navigate("/cleanup")}
             className="text-xs underline hover:text-warning transition-colors shrink-0"
           >
             {t("查看并清理 →")}</button>
+          )}
         </div>
       )}
 
@@ -588,7 +595,7 @@ export function SessionsPage() {
                     >
                       <CopyPlus className="w-3.5 h-3.5" />{t("克隆到其他 Provider")}</button>
                   )}
-                  {(source === "claude" || source === "codex" || source === "grok" || source === "omp") && (
+                  {canResume(session) && (
                     <button
                       onClick={(e) =>
                         handleResume(
@@ -608,7 +615,7 @@ export function SessionsPage() {
                       )}
                     </button>
                   )}
-                  {USE_TAURI_TRANSPORT && (source === "claude" || source === "codex" || source === "grok" || source === "omp") && (
+                  {USE_TAURI_TRANSPORT && canResume(session) && (
                     <button
                       onClick={(e) => handleCopyCommand(e, session.sessionId)}
                       className="px-3 py-1.5 text-xs border border-border text-muted-foreground rounded-md hover:bg-accent hover:text-foreground flex items-center gap-1"
@@ -630,6 +637,7 @@ export function SessionsPage() {
                     title={t("导出此会话")}
                   >
                     <Download className="w-3.5 h-3.5" />{t("导出会话")}</button>
+                  {canDelete && (
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -641,6 +649,7 @@ export function SessionsPage() {
                     title={t("删除此会话")}
                   >
                     <Trash2 className="w-3.5 h-3.5" />{t("删除会话")}</button>
+                  )}
                   </ActionMenu>
                 </div>
               </div>
@@ -825,6 +834,7 @@ export function SessionsPage() {
           >
             <Download className="w-3.5 h-3.5" />
             {t("导出")}</button>
+          {canDelete && (
           <button
             onClick={() => {
               setBatchDeleteError(null);
@@ -835,6 +845,7 @@ export function SessionsPage() {
           >
             {batchBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
             {t("删除选中")}</button>
+          )}
           <button
             onClick={exitSelectMode}
             className="text-xs text-muted-foreground hover:text-foreground transition-colors"

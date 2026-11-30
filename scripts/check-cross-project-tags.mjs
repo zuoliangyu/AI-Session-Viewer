@@ -29,8 +29,8 @@ const stubs = {
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (Object.hasOwn(stubs, specifier)) return { url: "asv-tags-test:" + specifier, shortCircuit: true };
-    if (specifier === "../utils/dateTime") return {
-      url: new URL("../src/utils/dateTime.ts", import.meta.url).href, shortCircuit: true,
+    if (specifier === "../utils/dateTime" || specifier === "../utils/sources") return {
+      url: new URL(`${specifier.replace("../", "../src/")}.ts`, import.meta.url).href, shortCircuit: true,
     };
     return nextResolve(specifier, context);
   },

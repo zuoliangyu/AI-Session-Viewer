@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use chrono::DateTime;
 use chrono_tz::Tz;
@@ -18,6 +18,7 @@ use crate::models::stats::{
 };
 use crate::parser::path_encoder::{decode_project_path_validated, get_projects_dir};
 use crate::provider::codex;
+use crate::state::FileSignature;
 
 // ── Public entry point ──────────────────────────────────────────────────────
 
@@ -26,6 +27,9 @@ pub fn get_stats(source: &str, time_zone: Option<&str>) -> Result<TokenUsageSumm
     match source {
         "claude" => get_claude_stats(time_zone),
         "codex" => codex::get_stats(time_zone),
+        _ if crate::transcript_stats::is_transcript_source(source) => {
+            crate::transcript_stats::get_stats(source, time_zone)
+        }
         _ => Err(format!("Unknown source: {}", source)),
     }
 }
@@ -75,6 +79,12 @@ pub fn get_request_log(
             records, &filter, page, page_size, time_zone,
         ));
     }
+    if crate::transcript_stats::is_transcript_source(&filter.source) {
+        let records = crate::transcript_stats::collect_requests(&filter.source)?;
+        return Ok(paginate_records(
+            records, &filter, page, page_size, time_zone,
+        ));
+    }
     if filter.source != "claude" {
         return Err(format!("Unknown source: {}", filter.source));
     }
@@ -94,35 +104,33 @@ pub fn get_request_log(
         // we know which slice the caller wants.
         let mut hits: Vec<(&str, &CompactRecord, &FileStat)> = Vec::new();
 
-        for (file_key, fs) in cache.files.iter() {
+        for (file_key, rec, fs) in unique_requests(cache) {
             if let Some(pid) = filter.project_id.as_deref() {
                 if fs.project_id != pid {
                     continue;
                 }
             }
-            for rec in &fs.requests {
-                if let Some(sid) = filter.session_id.as_deref() {
-                    if rec.s.as_deref().unwrap_or("") != sid {
-                        continue;
-                    }
-                }
-                if !date_matches_filter(&rec.t, &filter, time_zone) {
+            if let Some(sid) = filter.session_id.as_deref() {
+                if rec.s.as_deref().unwrap_or("") != sid {
                     continue;
                 }
-                if let Some(model) = filter.model.as_deref() {
-                    if rec.m != model {
-                        continue;
-                    }
-                }
-                matched_count += 1;
-                total_cost += compact_cost(rec);
-                total_input += rec.i;
-                total_output += rec.o;
-                total_cache_read += rec.cr;
-                total_cache_creation += rec.cw;
-                has_unpriced_usage |= !pricing::is_priced(&rec.m);
-                hits.push((file_key.as_str(), rec, fs));
             }
+            if !date_matches_filter(&rec.t, &filter, time_zone) {
+                continue;
+            }
+            if let Some(model) = filter.model.as_deref() {
+                if rec.m != model {
+                    continue;
+                }
+            }
+            matched_count += 1;
+            total_cost += compact_cost(rec);
+            total_input += rec.i;
+            total_output += rec.o;
+            total_cache_read += rec.cr;
+            total_cache_creation += rec.cw;
+            has_unpriced_usage |= !pricing::is_priced(&rec.m);
+            hits.push((file_key, rec, fs));
         }
 
         // Sort newest-first by timestamp.
@@ -186,7 +194,8 @@ fn paginate_records(
     });
     records.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     let total = records.len();
-    let total_cost: f64 = records.iter().map(|r| r.cost_usd).sum();
+    // `f64` sums start at -0.0; an empty set must read as $0.
+    let total_cost: f64 = records.iter().map(|r| r.cost_usd).fold(0.0, |sum, cost| sum + cost);
     let total_input: u64 = records.iter().map(|r| r.input_tokens).sum();
     let total_output: u64 = records.iter().map(|r| r.output_tokens).sum();
     let total_cache_read: u64 = records.iter().map(|r| r.cache_read_tokens).sum();
@@ -237,77 +246,30 @@ pub fn get_project_costs(source: &str) -> Result<Vec<ProjectCostEntry>, String> 
     if source == "codex" {
         return codex_project_costs();
     }
+    if crate::transcript_stats::is_transcript_source(source) {
+        return crate::transcript_stats::project_costs(source);
+    }
     if source != "claude" {
         return Err(format!("Unknown source: {}", source));
     }
 
     ensure_claude_cache_fresh()?;
     with_claude_cache(|cache| {
-        let mut by_project: HashMap<String, ProjectCostEntry> = HashMap::new();
-        for fs in cache.files.values() {
-            let entry =
-                by_project
-                    .entry(fs.project_id.clone())
-                    .or_insert_with(|| ProjectCostEntry {
-                        source: "claude".to_string(),
-                        project_id: fs.project_id.clone(),
-                        display_name: project_display_name("claude", &fs.project_id),
-                        request_count: 0,
-                        total_tokens: 0,
-                        cache_read_tokens: 0,
-                        cost_usd: 0.0,
-                        has_unpriced_usage: false,
-                    });
-            entry.request_count += fs.message_count;
-            entry.total_tokens += fs.input_tokens
-                + fs.output_tokens
-                + fs.cache_read_tokens
-                + fs.cache_creation_tokens;
-            entry.cache_read_tokens += fs.cache_read_tokens;
-            for request in &fs.requests {
-                entry.cost_usd += compact_cost(request);
-                entry.has_unpriced_usage |= !pricing::is_priced(&request.m);
-            }
-        }
-        let mut list: Vec<ProjectCostEntry> = by_project.into_values().collect();
-        list.sort_by(|a, b| {
-            b.cost_usd
-                .partial_cmp(&a.cost_usd)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(list)
+        let records: Vec<RequestRecord> = unique_requests(cache)
+            .into_iter()
+            .map(|(key, rec, fs)| compact_to_record(key, rec, fs, "claude"))
+            .collect();
+        Ok(project_costs_from_records("claude", &records, |id| {
+            project_display_name("claude", id)
+        }))
     })
 }
 
 fn codex_project_costs() -> Result<Vec<ProjectCostEntry>, String> {
     let records = codex::collect_requests()?;
-    let mut by_project: HashMap<String, ProjectCostEntry> = HashMap::new();
-    for r in records {
-        let entry = by_project
-            .entry(r.project_id.clone())
-            .or_insert_with(|| ProjectCostEntry {
-                source: "codex".to_string(),
-                project_id: r.project_id.clone(),
-                display_name: project_display_name("codex", &r.project_id),
-                request_count: 0,
-                total_tokens: 0,
-                cache_read_tokens: 0,
-                cost_usd: 0.0,
-                has_unpriced_usage: false,
-            });
-        entry.request_count += 1;
-        entry.total_tokens += r.total_tokens;
-        entry.cache_read_tokens += r.cache_read_tokens;
-        entry.cost_usd += r.cost_usd;
-        entry.has_unpriced_usage |= !r.is_priced;
-    }
-    let mut list: Vec<ProjectCostEntry> = by_project.into_values().collect();
-    list.sort_by(|a, b| {
-        b.cost_usd
-            .partial_cmp(&a.cost_usd)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    Ok(list)
+    Ok(project_costs_from_records("codex", &records, |id| {
+        project_display_name("codex", id)
+    }))
 }
 
 pub fn get_session_cost(source: &str, file_path: &str) -> Result<SessionCostSummary, String> {
@@ -316,26 +278,32 @@ pub fn get_session_cost(source: &str, file_path: &str) -> Result<SessionCostSumm
         let records = codex::collect_requests_for_file(&path)?;
         return Ok(materialise_session_summary(source, file_path, records));
     }
+    if crate::transcript_stats::is_transcript_source(source) {
+        let path = crate::paths::validate_session_file(source, file_path)?;
+        return crate::transcript_stats::session_cost(source, &path, file_path);
+    }
     if source != "claude" {
         return Err(format!("Unknown source: {}", source));
     }
 
     ensure_claude_cache_fresh()?;
     with_claude_cache(|cache| {
-        let Some(fs_entry) = cache.files.get(file_path) else {
+        if !cache.files.contains_key(file_path) {
             return Ok(empty_session_summary(source, file_path));
-        };
-        let mut records: Vec<RequestRecord> = fs_entry
-            .requests
-            .iter()
-            .map(|rec| compact_to_record(file_path, rec, fs_entry, "claude"))
+        }
+        // A session's subagents write `<dir>/<session>/subagents/*.jsonl`;
+        // their requests belong to this session's bill.
+        let subagent_dir = Path::new(file_path).with_extension("").join("subagents");
+        let records: Vec<RequestRecord> = unique_requests(cache)
+            .into_iter()
+            .filter(|(key, _, _)| *key == file_path || Path::new(key).starts_with(&subagent_dir))
+            .map(|(key, rec, fs)| compact_to_record(key, rec, fs, "claude"))
             .collect();
-        records.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
         Ok(materialise_session_summary(source, file_path, records))
     })
 }
 
-fn materialise_session_summary(
+pub(crate) fn materialise_session_summary(
     source: &str,
     file_path: &str,
     mut matched: Vec<RequestRecord>,
@@ -357,7 +325,7 @@ fn materialise_session_summary(
     let cache_read: u64 = matched.iter().map(|r| r.cache_read_tokens).sum();
     let cache_creation: u64 = matched.iter().map(|r| r.cache_creation_tokens).sum();
     let total: u64 = matched.iter().map(|r| r.total_tokens).sum();
-    let cost: f64 = matched.iter().map(|r| r.cost_usd).sum();
+    let cost: f64 = matched.iter().map(|r| r.cost_usd).fold(0.0, |sum, cost| sum + cost);
     let count = matched.len() as u64;
     let avg = if count == 0 {
         None
@@ -405,11 +373,7 @@ fn empty_session_summary(source: &str, file_path: &str) -> SessionCostSummary {
 fn project_display_name(source: &str, project_id: &str) -> String {
     match source {
         "claude" => decode_project_path_validated(project_id).display_path,
-        _ => Path::new(project_id)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(project_id)
-            .to_string(),
+        _ => crate::provider::common::project_short_name(project_id),
     }
 }
 
@@ -428,8 +392,13 @@ struct StatsRecord {
 
 #[derive(Deserialize)]
 struct StatsMessage {
+    /// API message id. Claude Code streams one message as several JSONL rows
+    /// and copies history into resumed/forked files; usage is counted once
+    /// per id.
+    id: Option<String>,
     role: Option<String>,
     model: Option<String>,
+    stop_reason: Option<String>,
     usage: Option<UsageData>,
 }
 
@@ -466,6 +435,16 @@ struct CacheCreationBreakdown {
 
 // ── Per-file cache ───────────────────────────────────────────────────────────
 
+/// CACHE_VERSION 9: file signatures use the shared `state::FileSignature`
+/// (nanosecond modified key + length).
+///
+/// CACHE_VERSION 8:
+///   - Requests are deduplicated by API message id (`k`) inside each file and
+///     again across files; `f` marks the row that carried a `stop_reason`.
+///   - Subagent transcripts (`<session>/subagents/**.jsonl`) are scanned.
+///   - Rows whose usage is all zero (e.g. `<synthetic>`) are skipped.
+///   - `d` is measured once per message and kept only within 100 ms – 1 h.
+///
 /// CACHE_VERSION 7:
 ///   - `CompactRecord.cw1` records the 1-hour share of cache writes so they
 ///     are priced at 2× input; v6 caches lack it and rebuild once.
@@ -475,7 +454,7 @@ struct CacheCreationBreakdown {
 ///     enclosing FileStat / cache key).
 ///   - Derived cost/model/day aggregates are rebuilt from requests so pricing
 ///     and the selected time zone can change without rescanning JSONL files.
-const CACHE_VERSION: u32 = 7;
+const CACHE_VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct AsvStatsCache {
@@ -539,6 +518,57 @@ struct CompactRecord {
     /// assistant message uuid (for deep linking)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     u: Option<String>,
+    /// API message id, the deduplication key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    k: Option<String>,
+    /// whether the kept row carried a `stop_reason` (the final stream chunk)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    f: bool,
+}
+
+impl CompactRecord {
+    /// Representative choice between two rows of one message: the final
+    /// (stop_reason) row wins; otherwise the one with more output.
+    fn supersedes(&self, other: &CompactRecord) -> bool {
+        (self.f && !other.f) || (self.f == other.f && self.o > other.o)
+    }
+}
+
+/// Earliest request timestamp of a file; resumed/forked copies of a message
+/// are attributed to the session that started first.
+fn file_start(stat: &FileStat) -> &str {
+    stat.requests.iter().map(|r| r.t.as_str()).min().unwrap_or("")
+}
+
+/// Every billable Claude request exactly once. A message id that appears in
+/// several files (resume / fork copy history into the new file) keeps its
+/// best row, owned by the earliest-starting file on ties.
+fn unique_requests(cache: &AsvStatsCache) -> Vec<(&str, &CompactRecord, &FileStat)> {
+    let mut files: Vec<(&String, &FileStat)> = cache.files.iter().collect();
+    files.sort_by(|a, b| file_start(a.1).cmp(file_start(b.1)).then_with(|| a.0.cmp(b.0)));
+
+    let mut out: Vec<(&str, &CompactRecord, &FileStat)> = Vec::new();
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (key, stat) in files {
+        for rec in &stat.requests {
+            let Some(id) = rec.k.as_deref() else {
+                out.push((key.as_str(), rec, stat));
+                continue;
+            };
+            match by_id.get(id) {
+                Some(&index) => {
+                    if rec.supersedes(out[index].1) {
+                        out[index] = (key.as_str(), rec, stat);
+                    }
+                }
+                None => {
+                    by_id.insert(id, out.len());
+                    out.push((key.as_str(), rec, stat));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn compact_to_record(
@@ -585,92 +615,26 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
-struct DailyBuckets {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_creation: u64,
-    cost: f64,
-    messages: u64,
-    tokens_by_model: HashMap<String, u64>,
-    cost_by_model: HashMap<String, f64>,
-    unpriced_models: HashSet<String>,
-    /// model → (cache_read, total_input_side)
-    /// Used to compute per-model cache hit ratio on this day without storing
-    /// the full per-message split.
-    #[serde(default)]
-    per_model_cache_ratio_num: HashMap<String, u64>,
-    #[serde(default)]
-    per_model_cache_ratio_den: HashMap<String, u64>,
-}
-
 fn cache_path() -> Option<PathBuf> {
-    // Store in the OS config dir for this app, not in ~/.claude
-    // Windows:  %APPDATA%\ai-session-viewer\stats-cache.json
-    // macOS:    ~/Library/Application Support/ai-session-viewer/stats-cache.json
-    // Linux:    ~/.config/ai-session-viewer/stats-cache.json
-    let dir = dirs::config_dir()?.join("ai-session-viewer");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("stats-cache.json"))
+    // Store in the OS config dir for this app, not in ~/.claude.
+    crate::app_dir::cache_file("stats-cache.json")
 }
 
 fn load_cache_from_disk() -> AsvStatsCache {
-    let Some(path) = cache_path() else {
-        return AsvStatsCache::default();
-    };
-    let Ok(file) = fs::File::open(&path) else {
-        return AsvStatsCache::default();
-    };
-    // `from_reader` over a `BufReader` lets serde_json parse incrementally
-    // instead of allocating one massive String for a 50MB+ cache file.
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    let cache: AsvStatsCache = match serde_json::from_reader(reader) {
-        Ok(c) => c,
-        Err(_) => return AsvStatsCache::default(),
-    };
-    if cache.version != CACHE_VERSION {
-        return AsvStatsCache::default();
-    }
-    cache
+    cache_path()
+        .and_then(|path| crate::app_dir::read_json_cache::<AsvStatsCache>(&path))
+        .filter(|cache| cache.version == CACHE_VERSION)
+        .unwrap_or_default()
 }
 
 fn write_cache_to_disk(cache: &AsvStatsCache) {
-    let Some(path) = cache_path() else { return };
-    let tmp_path = path.with_extension("json.tmp");
-    let Ok(file) = fs::File::create(&tmp_path) else {
-        return;
-    };
-    {
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        if serde_json::to_writer(&mut writer, cache).is_err() {
-            return;
-        }
-        use std::io::Write;
-        if writer.flush().is_err() {
-            return;
-        }
+    if let Some(path) = cache_path() {
+        let _ = crate::app_dir::write_json_cache(&path, cache);
     }
-    // Atomic-ish replace: rename usually succeeds on the same volume even
-    // if a previous reader still has the old inode open.
-    let _ = fs::rename(&tmp_path, &path);
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct FileSignature {
-    modified_secs: u64,
-    modified_nanos: u32,
-    len: u64,
 }
 
 fn file_signature(path: &Path) -> Option<FileSignature> {
-    let metadata = fs::metadata(path).ok()?;
-    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(FileSignature {
-        modified_secs: modified.as_secs(),
-        modified_nanos: modified.subsec_nanos(),
-        len: metadata.len(),
-    })
+    FileSignature::of(path)
 }
 
 // ── In-memory cache + singleflight ──────────────────────────────────────────
@@ -744,9 +708,9 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
     let all_paths = collect_jsonl_paths(&projects_dir);
 
     // Build the mtime diff inside the locked region.
-    let stale: Vec<PathBuf> = all_paths
+    let stale: Vec<&(PathBuf, String)> = all_paths
         .iter()
-        .filter(|p| {
+        .filter(|(p, _)| {
             let key = p.to_string_lossy();
             let signature = file_signature(p);
             match guard.cache.files.get(key.as_ref()) {
@@ -754,7 +718,6 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
                 None => true,
             }
         })
-        .cloned()
         .collect();
 
     let mut any_change = false;
@@ -764,8 +727,8 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
         // threads operate on the `stale` Vec only.
         let new_stats: Vec<(String, FileStat)> = stale
             .par_iter()
-            .filter_map(|path| {
-                let stat = scan_file(path)?;
+            .filter_map(|(path, project_id)| {
+                let stat = scan_file(path, project_id)?;
                 Some((path.to_string_lossy().into_owned(), stat))
             })
             .collect();
@@ -779,7 +742,7 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
     // Drop entries for files that no longer exist on disk.
     let existing_keys: HashSet<String> = all_paths
         .iter()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|(p, _)| p.to_string_lossy().into_owned())
         .collect();
     let before = guard.cache.files.len();
     guard.cache.files.retain(|k, _| existing_keys.contains(k));
@@ -825,8 +788,20 @@ fn get_claude_stats(time_zone: Tz) -> Result<TokenUsageSummary, String> {
     Ok(summary)
 }
 
-/// Collect all *.jsonl paths under the projects directory.
-fn collect_jsonl_paths(projects_dir: &Path) -> Vec<PathBuf> {
+/// Every Claude transcript with usage, paired with its project directory
+/// name: `<project>/*.jsonl`, subagents at `<project>/<session>/subagents/
+/// *.jsonl`, and workflow agents at `…/subagents/workflows/wf_*/*.jsonl`.
+fn collect_jsonl_paths(projects_dir: &Path) -> Vec<(PathBuf, String)> {
+    fn push_jsonl(dir: &Path, project_id: &str, paths: &mut Vec<(PathBuf, String)>) {
+        let Ok(files) = fs::read_dir(dir) else { return };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                paths.push((path, project_id.to_string()));
+            }
+        }
+    }
+
     let mut paths = Vec::new();
     let Ok(project_entries) = fs::read_dir(projects_dir) else {
         return paths;
@@ -836,43 +811,49 @@ fn collect_jsonl_paths(projects_dir: &Path) -> Vec<PathBuf> {
         if !project_path.is_dir() {
             continue;
         }
-        let Ok(files) = fs::read_dir(&project_path) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let p = file.path();
-            if p.extension().map(|e| e == "jsonl").unwrap_or(false) {
-                paths.push(p);
+        let project_id = project.file_name().to_string_lossy().into_owned();
+        push_jsonl(&project_path, &project_id, &mut paths);
+
+        let Ok(children) = fs::read_dir(&project_path) else { continue };
+        for session_dir in children.flatten().map(|entry| entry.path()).filter(|p| p.is_dir()) {
+            let subagents = session_dir.join("subagents");
+            push_jsonl(&subagents, &project_id, &mut paths);
+            let Ok(workflows) = fs::read_dir(subagents.join("workflows")) else { continue };
+            for workflow in workflows.flatten() {
+                let is_workflow = workflow.file_name().to_string_lossy().starts_with("wf_");
+                if is_workflow && workflow.path().is_dir() {
+                    push_jsonl(&workflow.path(), &project_id, &mut paths);
+                }
             }
         }
     }
     paths
 }
 
+/// Shortest/longest plausible request turnaround; anything outside is a
+/// clock artefact or an idle gap, not latency.
+const MIN_DURATION_MS: u64 = 100;
+const MAX_DURATION_MS: u64 = 60 * 60 * 1000;
+
 /// Scan a single JSONL file and return its aggregated stats.
 /// Unreadable or concurrently changing files are retried on a later refresh.
-fn scan_file(path: &Path) -> Option<FileStat> {
+fn scan_file(path: &Path, project_id: &str) -> Option<FileStat> {
     let signature = file_signature(path)?;
     let file = fs::File::open(path).ok()?;
     let reader = BufReader::with_capacity(64 * 1024, file);
 
-    // Encoded project directory is the parent dir name.
-    let project_id = path
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-
     let mut stat = FileStat {
         signature,
-        project_id,
+        project_id: project_id.to_string(),
         ..Default::default()
     };
     let mut session_set: HashSet<String> = HashSet::new();
     // Track the most recent user-side timestamp so we can attribute a
     // `duration_ms` to each assistant request.
     let mut last_user_ts: Option<String> = None;
+    // Per kept request: (user timestamp before its first row, latest row).
+    let mut timing: Vec<(Option<String>, String)> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
 
     for line in reader.lines() {
         let line = match line {
@@ -924,37 +905,71 @@ fn scan_file(path: &Path) -> Option<FileStat> {
             Some(u) => *u,
             None => continue,
         };
+        // Nothing billable (e.g. `<synthetic>` placeholder rows).
+        if usage.input_tokens
+            + usage.output_tokens
+            + usage.cache_read_input_tokens
+            + usage.cache_creation_input_tokens
+            == 0
+        {
+            continue;
+        }
 
-        stat.message_count += 1;
-
-        let model = msg.model.clone().unwrap_or_else(|| "unknown".to_string());
         let timestamp = record.timestamp.clone().unwrap_or_default();
-        let duration_ms = compute_duration_ms(last_user_ts.as_deref(), Some(timestamp.as_str()));
-
-        // Aggregate totals
-        stat.input_tokens += usage.input_tokens;
-        stat.output_tokens += usage.output_tokens;
-        stat.cache_read_tokens += usage.cache_read_input_tokens;
-        stat.cache_creation_tokens += usage.cache_creation_input_tokens;
-        // Per-request record for the 逐请求账单 view (compact form).
-        let session_id = record.session_id.clone().filter(|s| !s.is_empty());
-        stat.requests.push(CompactRecord {
-            t: timestamp,
-            m: model,
+        let candidate = CompactRecord {
+            t: timestamp.clone(),
+            m: msg.model.clone().unwrap_or_else(|| "unknown".to_string()),
             i: usage.input_tokens,
             o: usage.output_tokens,
             cr: usage.cache_read_input_tokens,
             cw: usage.cache_creation_input_tokens,
             cw1: usage.cache_creation_1h_tokens(),
-            d: duration_ms,
-            s: session_id,
+            d: None,
+            s: record.session_id.clone().filter(|s| !s.is_empty()),
             u: record.uuid.clone(),
-        });
+            k: msg.id.clone().filter(|id| !id.is_empty()),
+            f: msg.stop_reason.as_deref().is_some_and(|reason| !reason.is_empty()),
+        };
+
+        match candidate.k.as_ref().and_then(|id| index_by_id.get(id)).copied() {
+            Some(index) => {
+                // Another row of a message already seen: keep the better
+                // usage, but date the request by its first row.
+                if timing[index].1 < timestamp {
+                    timing[index].1 = timestamp;
+                }
+                if candidate.supersedes(&stat.requests[index]) {
+                    let first_row_time = std::mem::take(&mut stat.requests[index].t);
+                    stat.requests[index] = CompactRecord {
+                        t: first_row_time,
+                        ..candidate
+                    };
+                }
+            }
+            None => {
+                if let Some(id) = &candidate.k {
+                    index_by_id.insert(id.clone(), stat.requests.len());
+                }
+                timing.push((last_user_ts.clone(), timestamp));
+                stat.requests.push(candidate);
+            }
+        }
     }
 
     // Never mark an incomplete or mixed scan as current after a writer appended.
     if file_signature(path) != Some(signature) {
         return None;
+    }
+    for (request, (start, end)) in stat.requests.iter_mut().zip(timing) {
+        request.d = compute_duration_ms(start.as_deref(), Some(end.as_str()))
+            .filter(|ms| (MIN_DURATION_MS..=MAX_DURATION_MS).contains(ms));
+    }
+    stat.message_count = stat.requests.len() as u64;
+    for request in &stat.requests {
+        stat.input_tokens += request.i;
+        stat.output_tokens += request.o;
+        stat.cache_read_tokens += request.cr;
+        stat.cache_creation_tokens += request.cw;
     }
     stat.session_ids = session_set.into_iter().collect();
     Some(stat)
@@ -977,125 +992,162 @@ pub(crate) fn compute_duration_ms(start: Option<&str>, end: Option<&str>) -> Opt
 
 /// Merge all per-file stats in the cache into a single TokenUsageSummary.
 fn merge_into_summary(cache: &AsvStatsCache, time_zone: Tz) -> TokenUsageSummary {
-    let mut total_input: u64 = 0;
-    let mut total_output: u64 = 0;
-    let mut total_cache_read: u64 = 0;
-    let mut total_cache_creation: u64 = 0;
-    let mut total_cost: f64 = 0.0;
-    let mut tokens_by_model: HashMap<String, u64> = HashMap::new();
-    let mut cost_by_model: HashMap<String, f64> = HashMap::new();
-    let mut daily_map: HashMap<String, DailyBuckets> = HashMap::new();
-    let mut unpriced_models: HashSet<String> = HashSet::new();
-    let mut all_session_ids: HashSet<String> = HashSet::new();
-    let mut message_count: u64 = 0;
+    let records: Vec<RequestRecord> = unique_requests(cache)
+        .into_iter()
+        .map(|(key, rec, fs)| compact_to_record(key, rec, fs, "claude"))
+        .collect();
+    let mut summary = summarise_records(&records, time_zone, |_| None);
+    // A JSONL can hold several sessions (resume); count session ids.
+    let session_ids: HashSet<&str> = cache
+        .files
+        .values()
+        .flat_map(|stat| stat.session_ids.iter().map(String::as_str))
+        .collect();
+    summary.session_count = session_ids.len() as u64;
+    summary
+}
 
-    for stat in cache.files.values() {
-        message_count += stat.message_count;
+#[derive(Default)]
+struct DailyAccum {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    cost: f64,
+    messages: u64,
+    tokens_by_model: HashMap<String, u64>,
+    cost_by_model: HashMap<String, f64>,
+    /// Per model: (cache-read prompt tokens, all prompt tokens).
+    cache_ratio_by_model: HashMap<String, (u64, u64)>,
+    unpriced_models: HashSet<String>,
+}
 
-        for sid in &stat.session_ids {
-            all_session_ids.insert(sid.clone());
+/// The overview of a set of requests, shared by every source: totals, per
+/// model, and per day in `time_zone` (requests whose timestamp has no date
+/// use `fallback_date`, e.g. a rollout's date directory). `session_count`
+/// counts distinct session files; callers with another notion override it.
+pub(crate) fn summarise_records(
+    records: &[RequestRecord],
+    time_zone: Tz,
+    fallback_date: impl Fn(&RequestRecord) -> Option<String>,
+) -> TokenUsageSummary {
+    let mut summary = empty_summary();
+    let mut daily: HashMap<String, DailyAccum> = HashMap::new();
+    let mut unpriced = HashSet::new();
+    let mut sessions = HashSet::new();
+
+    for record in records {
+        sessions.insert(record.file_path.as_str());
+        summary.total_input_tokens += record.input_tokens;
+        summary.total_output_tokens += record.output_tokens;
+        summary.total_cache_read_tokens += record.cache_read_tokens;
+        summary.total_cache_creation_tokens += record.cache_creation_tokens;
+        summary.total_tokens += record.total_tokens;
+        summary.total_cost_usd += record.cost_usd;
+        summary.message_count += 1;
+        *summary
+            .tokens_by_model
+            .entry(record.model.clone())
+            .or_insert(0) += record.total_tokens;
+        *summary
+            .cost_by_model
+            .entry(record.model.clone())
+            .or_insert(0.0) += record.cost_usd;
+        if !record.is_priced {
+            unpriced.insert(record.model.clone());
         }
-        for request in &stat.requests {
-            let tokens = request.i + request.o + request.cr + request.cw;
-            let cost = compact_cost(request);
-            let priced = pricing::is_priced(&request.m);
 
-            total_input += request.i;
-            total_output += request.o;
-            total_cache_read += request.cr;
-            total_cache_creation += request.cw;
-            total_cost += cost;
-            *tokens_by_model.entry(request.m.clone()).or_insert(0) += tokens;
-            *cost_by_model.entry(request.m.clone()).or_insert(0.0) += cost;
-            if !priced {
-                unpriced_models.insert(request.m.clone());
-            }
-
-            let Some(date) = date_in_time_zone(&request.t, time_zone) else {
-                continue;
-            };
-            let bucket = daily_map.entry(date).or_default();
-            bucket.input += request.i;
-            bucket.output += request.o;
-            bucket.cache_read += request.cr;
-            bucket.cache_creation += request.cw;
-            bucket.cost += cost;
-            bucket.messages += 1;
-            *bucket.tokens_by_model.entry(request.m.clone()).or_insert(0) += tokens;
-            *bucket.cost_by_model.entry(request.m.clone()).or_insert(0.0) += cost;
-            if !priced {
-                bucket.unpriced_models.insert(request.m.clone());
-            }
-            let input_side = request.i + request.cr + request.cw;
-            *bucket
-                .per_model_cache_ratio_num
-                .entry(request.m.clone())
-                .or_insert(0) += request.cr;
-            *bucket
-                .per_model_cache_ratio_den
-                .entry(request.m.clone())
-                .or_insert(0) += input_side;
+        let Some(date) =
+            date_in_time_zone(&record.timestamp, time_zone).or_else(|| fallback_date(record))
+        else {
+            continue;
+        };
+        let day = daily.entry(date).or_default();
+        day.messages += 1;
+        day.input += record.input_tokens;
+        day.output += record.output_tokens;
+        day.cache_read += record.cache_read_tokens;
+        day.cache_creation += record.cache_creation_tokens;
+        day.cost += record.cost_usd;
+        *day.tokens_by_model.entry(record.model.clone()).or_insert(0) += record.total_tokens;
+        *day.cost_by_model.entry(record.model.clone()).or_insert(0.0) += record.cost_usd;
+        let ratio = day.cache_ratio_by_model.entry(record.model.clone()).or_default();
+        ratio.0 += record.cache_read_tokens;
+        ratio.1 += record.input_tokens + record.cache_read_tokens + record.cache_creation_tokens;
+        if !record.is_priced {
+            day.unpriced_models.insert(record.model.clone());
         }
     }
 
-    let mut dates: Vec<String> = daily_map.keys().cloned().collect();
-    dates.sort();
-
-    let daily_tokens = dates
-        .iter()
-        .map(|date| {
-            let bucket = daily_map.get(date).cloned().unwrap_or_default();
-            let total = bucket.input + bucket.output + bucket.cache_read + bucket.cache_creation;
-            let mut ratio_by_model: HashMap<String, f64> = HashMap::new();
-            for (model, num) in &bucket.per_model_cache_ratio_num {
-                let den = bucket
-                    .per_model_cache_ratio_den
-                    .get(model)
-                    .copied()
-                    .unwrap_or(0);
-                if den > 0 {
-                    ratio_by_model.insert(model.clone(), *num as f64 / den as f64);
-                }
-            }
+    let mut daily_tokens: Vec<DailyTokenEntry> = daily
+        .into_iter()
+        .map(|(date, day)| {
+            let mut unpriced_models: Vec<String> = day.unpriced_models.into_iter().collect();
+            unpriced_models.sort();
             DailyTokenEntry {
-                date: date.clone(),
-                input_tokens: bucket.input,
-                output_tokens: bucket.output,
-                cache_read_tokens: bucket.cache_read,
-                cache_creation_tokens: bucket.cache_creation,
-                total_tokens: total,
-                cost_usd: bucket.cost,
-                tokens_by_model: bucket.tokens_by_model,
-                cost_by_model: bucket.cost_by_model,
-                unpriced_models: {
-                    let mut models: Vec<String> = bucket.unpriced_models.into_iter().collect();
-                    models.sort();
-                    models
-                },
-                message_count: bucket.messages,
-                cache_hit_ratio_by_model: ratio_by_model,
+                date,
+                input_tokens: day.input,
+                output_tokens: day.output,
+                cache_read_tokens: day.cache_read,
+                cache_creation_tokens: day.cache_creation,
+                total_tokens: day.input + day.output + day.cache_read + day.cache_creation,
+                cost_usd: day.cost,
+                tokens_by_model: day.tokens_by_model,
+                cost_by_model: day.cost_by_model,
+                unpriced_models,
+                message_count: day.messages,
+                cache_hit_ratio_by_model: day
+                    .cache_ratio_by_model
+                    .into_iter()
+                    .filter(|(_, (_, prompt))| *prompt > 0)
+                    .map(|(model, (cached, prompt))| (model, cached as f64 / prompt as f64))
+                    .collect(),
             }
         })
         .collect();
+    daily_tokens.sort_by(|left, right| left.date.cmp(&right.date));
 
-    let mut unpriced_models: Vec<String> = unpriced_models.into_iter().collect();
-    unpriced_models.sort();
+    summary.unpriced_models = unpriced.into_iter().collect();
+    summary.unpriced_models.sort();
+    summary.daily_tokens = daily_tokens;
+    summary.session_count = sessions.len() as u64;
+    summary
+}
 
-    TokenUsageSummary {
-        total_input_tokens: total_input,
-        total_output_tokens: total_output,
-        total_cache_read_tokens: total_cache_read,
-        total_cache_creation_tokens: total_cache_creation,
-        total_tokens: total_input + total_output + total_cache_read + total_cache_creation,
-        total_cost_usd: total_cost,
-        tokens_by_model,
-        cost_by_model,
-        unpriced_models,
-        daily_tokens,
-        session_count: all_session_ids.len() as u64,
-        message_count,
-        is_first_build: false, // caller overrides if needed
+/// Per-project request count, tokens and cost, most expensive first.
+pub(crate) fn project_costs_from_records(
+    source: &str,
+    records: &[RequestRecord],
+    display_name: impl Fn(&str) -> String,
+) -> Vec<ProjectCostEntry> {
+    let mut by_project: HashMap<&str, ProjectCostEntry> = HashMap::new();
+    for record in records {
+        let entry = by_project
+            .entry(record.project_id.as_str())
+            .or_insert_with(|| ProjectCostEntry {
+                source: source.to_string(),
+                project_id: record.project_id.clone(),
+                display_name: display_name(&record.project_id),
+                request_count: 0,
+                total_tokens: 0,
+                cache_read_tokens: 0,
+                cost_usd: 0.0,
+                has_unpriced_usage: false,
+            });
+        entry.request_count += 1;
+        entry.total_tokens += record.total_tokens;
+        entry.cache_read_tokens += record.cache_read_tokens;
+        entry.cost_usd += record.cost_usd;
+        entry.has_unpriced_usage |= !record.is_priced;
     }
+    let mut list: Vec<ProjectCostEntry> = by_project.into_values().collect();
+    list.sort_by(|left, right| {
+        right
+            .cost_usd
+            .partial_cmp(&left.cost_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    list
 }
 
 pub(crate) fn empty_summary() -> TokenUsageSummary {
@@ -1143,7 +1195,7 @@ mod tests {
         fs::write(&file.0, format!("{record}\n")).unwrap();
         let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 100_000_000);
         filetime::set_file_mtime(&file.0, mtime).unwrap();
-        let first = scan_file(&file.0).unwrap();
+        let first = scan_file(&file.0, "p").unwrap();
         let saved: FileStat =
             serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
         assert_eq!(saved.message_count, 1);
@@ -1153,10 +1205,9 @@ mod tests {
         drop(writer);
         filetime::set_file_mtime(&file.0, mtime).unwrap();
         let current = file_signature(&file.0).unwrap();
-        assert_eq!(saved.signature.modified_secs, current.modified_secs);
-        assert_eq!(saved.signature.modified_nanos, current.modified_nanos);
+        assert_eq!(saved.signature.modified_key, current.modified_key);
         assert_ne!(saved.signature, current);
-        let refreshed = scan_file(&file.0).unwrap();
+        let refreshed = scan_file(&file.0, "p").unwrap();
         assert_eq!(refreshed.message_count, 2);
         assert_eq!(refreshed.input_tokens, 20);
     }
@@ -1178,7 +1229,8 @@ mod tests {
         )
         .unwrap();
         let after = file_signature(&file.0).unwrap();
-        assert_eq!(before.modified_secs, after.modified_secs);
+        // Same second, same length: only the nanosecond part tells them apart.
+        assert_eq!(before.modified_key / 1_000_000_000, after.modified_key / 1_000_000_000);
         assert_eq!(before.len, after.len);
         assert_ne!(before, after);
     }
@@ -1187,7 +1239,7 @@ mod tests {
     fn unreadable_lines_do_not_become_valid_cached_statistics() {
         let file = TestFile::new();
         fs::write(&file.0, [0xff, b'\n']).unwrap();
-        assert!(scan_file(&file.0).is_none());
+        assert!(scan_file(&file.0, "p").is_none());
     }
 
     #[test]
@@ -1196,7 +1248,7 @@ mod tests {
         let record = r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":3000000,"cache_creation":{"ephemeral_5m_input_tokens":1000000,"ephemeral_1h_input_tokens":2000000}}}}"#;
         let legacy = r#"{"type":"assistant","sessionId":"s","message":{"role":"assistant","model":"claude-opus-4-7","usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000000}}}"#;
         fs::write(&file.0, format!("{record}\n{legacy}\n")).unwrap();
-        let stat = scan_file(&file.0).unwrap();
+        let stat = scan_file(&file.0, "p").unwrap();
         assert_eq!(stat.requests[0].cw, 3_000_000);
         assert_eq!(stat.requests[0].cw1, 2_000_000);
         assert_eq!(stat.requests[1].cw1, 0);
@@ -1209,6 +1261,69 @@ mod tests {
         assert!((compact_cost(&saved.requests[0]) - expected).abs() < 1e-9);
         assert!((compact_cost(&saved.requests[1]) - price.base.cache_write_5m).abs() < 1e-9);
         assert!(price.base.cache_write_1h > price.base.cache_write_5m);
+    }
+
+    #[test]
+    fn streamed_rows_of_one_message_count_once_and_keep_the_final_usage() {
+        let file = TestFile::new();
+        let user = r#"{"type":"user","sessionId":"s","timestamp":"2026-11-01T00:00:00.000Z"}"#;
+        let partial = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-11-01T00:00:01.000Z","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-4","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":500}}}"#;
+        let last = r#"{"type":"assistant","sessionId":"s","timestamp":"2026-11-01T00:00:05.000Z","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-4","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":40,"cache_read_input_tokens":500}}}"#;
+        let synthetic = r#"{"type":"assistant","sessionId":"s","message":{"id":"msg_2","role":"assistant","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}"#;
+        fs::write(&file.0, format!("{user}\n{partial}\n{last}\n{synthetic}\n")).unwrap();
+
+        let stat = scan_file(&file.0, "p").unwrap();
+        assert_eq!(stat.requests.len(), 1);
+        let request = &stat.requests[0];
+        assert_eq!(request.o, 40);
+        assert_eq!(request.cr, 500);
+        assert!(request.f);
+        assert_eq!(request.t, "2026-11-01T00:00:01.000Z");
+        assert_eq!(request.d, Some(5_000));
+        assert_eq!(stat.output_tokens, 40);
+    }
+
+    #[test]
+    fn copied_history_in_a_resumed_file_is_billed_once() {
+        let request = |t: &str, id: &str, o: u64| CompactRecord {
+            t: t.to_string(),
+            m: "claude-sonnet-4".to_string(),
+            i: 1,
+            o,
+            cr: 0,
+            cw: 0,
+            cw1: 0,
+            d: None,
+            s: None,
+            u: None,
+            k: Some(id.to_string()),
+            f: true,
+        };
+        let original = FileStat {
+            project_id: "p".to_string(),
+            requests: vec![request("2026-11-01T00:00:00Z", "a", 5)],
+            ..Default::default()
+        };
+        let resumed = FileStat {
+            project_id: "p".to_string(),
+            requests: vec![
+                request("2026-11-01T00:00:00Z", "a", 5),
+                request("2026-11-02T00:00:00Z", "b", 7),
+            ],
+            ..Default::default()
+        };
+        let cache = AsvStatsCache {
+            version: CACHE_VERSION,
+            files: HashMap::from([
+                ("z-resumed.jsonl".to_string(), resumed),
+                ("a-original.jsonl".to_string(), original),
+            ]),
+        };
+        let unique = unique_requests(&cache);
+        assert_eq!(unique.len(), 2);
+        let owner_of_a = unique.iter().find(|(_, rec, _)| rec.k.as_deref() == Some("a")).unwrap().0;
+        assert_eq!(owner_of_a, "a-original.jsonl");
+        assert_eq!(merge_into_summary(&cache, Tz::UTC).message_count, 2);
     }
 
     #[test]

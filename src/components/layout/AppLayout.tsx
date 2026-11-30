@@ -51,7 +51,7 @@ export function AppLayout() {
         }}
       >
         <button className="absolute right-2 top-2 z-10 rounded p-1.5 text-muted-foreground lg:hidden" aria-label={t("关闭导航")} onClick={() => setNavigationOpen(false)}><X className="h-4 w-4" /></button>
-        <Sidebar />
+        <Sidebar canCollapse={!compact} />
       </div>
       <main className="flex min-h-0 min-w-0 flex-1 flex-col" inert={compact && navigationOpen}>
         <div className="flex h-11 shrink-0 items-center gap-2 border-b border-border bg-card px-3 lg:hidden">

@@ -21,7 +21,7 @@ import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "../../message/MarkdownContent";
-import { copyTextToClipboard } from "../../message/utils";
+import { useCopyFeedback } from "../../../hooks/useCopyFeedback";
 import { useExpandAllControl } from "../../common/ExpandAllContext";
 
 /* ── Types ─────────────────────────────────────────── */
@@ -195,15 +195,11 @@ function hasAnswerValue(value: string | string[]): boolean {
 
 function CopyButton({ text }: { text: string }) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   const handleCopy = async (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    const ok = await copyTextToClipboard(text);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
+    await copy(text);
   };
   return (
     <button

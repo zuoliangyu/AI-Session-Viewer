@@ -1,33 +1,40 @@
-import { ClaudeMark, CodexMark, GrokMark, OmpMark } from "./ProviderMarks";
+import type { ComponentType } from "react";
+import { AntigravityMark, ClaudeMark, CodexMark, GeminiMark, GrokMark, OmpMark } from "./ProviderMarks";
+import { SOURCE_IDS, SOURCE_LABELS, VIEW_ONLY_SOURCES, type SessionSource } from "../../utils/sources";
 
-export type SessionSource = "claude" | "codex" | "grok" | "omp";
+// Ids, labels and capability checks live in the JSX-free utils/sources.ts;
+// this module adds the provider marks for the source pickers.
+export {
+  VIEW_ONLY_SOURCES,
+  getSourceLabel,
+  sourceSupportsDelete,
+  sourceSupportsFork,
+  sourceSupportsResume,
+  sessionSupportsResume,
+  sourceSupportsStats,
+  type SessionSource,
+} from "../../utils/sources";
 
-export const SOURCE_OPTIONS = [
-  {
-    id: "claude",
-    label: "Claude",
-    icon: ClaudeMark,
-    iconClass: "text-[#D97757]",
-  },
-  {
-    id: "codex",
-    label: "Codex",
-    icon: CodexMark,
-    iconClass: "text-foreground",
-  },
-  {
-    id: "grok",
-    label: "Grok",
-    icon: GrokMark,
-    iconClass: "text-foreground",
-  },
-  {
-    id: "omp",
-    label: "Oh My Pi",
-    icon: OmpMark,
-    iconClass: "text-foreground",
-  },
-] as const;
+// Marks carry their own brand colours; Codex and Grok are `currentColor`.
+const SOURCE_ICONS: Record<SessionSource, { icon: ComponentType<{ className?: string }>; iconClass: string }> = {
+  claude: { icon: ClaudeMark, iconClass: "" },
+  codex: { icon: CodexMark, iconClass: "text-foreground" },
+  grok: { icon: GrokMark, iconClass: "text-foreground" },
+  omp: { icon: OmpMark, iconClass: "" },
+  gemini: { icon: GeminiMark, iconClass: "" },
+  antigravity: { icon: AntigravityMark, iconClass: "" },
+};
+
+export const SOURCE_OPTIONS = SOURCE_IDS.map((id) => ({
+  id,
+  label: SOURCE_LABELS[id],
+  ...SOURCE_ICONS[id],
+}));
+
+/** Sources that take part in cross-source transfer (migration / import / export). */
+export const TRANSFER_SOURCE_OPTIONS = SOURCE_OPTIONS.filter(
+  (option) => !VIEW_ONLY_SOURCES.includes(option.id),
+);
 
 const HIDDEN_SOURCES_KEY = "hiddenSessionSources";
 /** Fired on `window` when the hidden-source preference changes, so the sidebar

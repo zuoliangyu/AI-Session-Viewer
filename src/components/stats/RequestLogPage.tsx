@@ -12,33 +12,12 @@ import {
   Clock,
 } from "lucide-react";
 import { useAppStore } from "../../stores/appStore";
+import { getSourceLabel } from "../layout/sourceOptions";
 import type { RequestLogFilter, RequestRecord } from "../../types";
 import { formatShortDateTime } from "../../utils/dateTime";
 import { useShallow } from "zustand/react/shallow";
 import { buildSessionMessageUrl } from "../../services/messageNavigation";
-
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toString();
-}
-
-function formatCost(usd: number): string {
-  if (usd >= 100) return `$${usd.toFixed(0)}`;
-  if (usd >= 1) return `$${usd.toFixed(2)}`;
-  if (usd >= 0.01) return `$${usd.toFixed(3)}`;
-  if (usd > 0) return `$${usd.toFixed(4)}`;
-  return "$0";
-}
-
-function formatDuration(ms: number | null): string {
-  if (ms === null || ms === undefined) return "—";
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const mins = Math.floor(ms / 60_000);
-  const secs = ((ms % 60_000) / 1000).toFixed(0);
-  return `${mins}m${secs}s`;
-}
+import { formatCost, formatDuration, formatTokens } from "../../utils/format";
 
 /** Truncate the middle of a path so the "interesting" tail is preserved. */
 function truncatePath(p: string, max = 32): string {
@@ -167,7 +146,7 @@ export function RequestLogPage() {
         <Receipt className="w-5 h-5 text-muted-foreground" />
         <h1 className="workspace-page-title">{t("逐请求账单")}</h1>
         <span className="text-xs text-muted-foreground">
-          ({source === "claude" ? "Claude" : "Codex"})
+          ({getSourceLabel(source)})
         </span>
         <div className="ml-auto flex items-center gap-4 text-xs text-muted-foreground">
           <span>

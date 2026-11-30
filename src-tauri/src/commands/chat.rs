@@ -1,16 +1,12 @@
 use std::collections::HashMap;
-use std::process::Stdio;
 
 use parking_lot::Mutex;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 
 use session_core::chat_cli;
 use session_core::cli;
-use session_core::cli_config::{self, CliConfig, ResolvedCliCredentials};
-use session_core::codex_app_server::CodexAppServer;
+use session_core::cli_config::{self, CliConfig};
 use session_core::model_list::{self, ModelInfo};
 
 /// Cancellation is registered before any asynchronous startup work. The task
@@ -153,38 +149,42 @@ fn spawn_chat_task(
             }
             let credentials =
                 cli_config::resolve_credentials(&source, Some(&api_key), Some(&base_url))?;
+            let sink = DesktopSink {
+                app: app.clone(),
+                routing_id: routing_id.clone(),
+            };
             if source == "codex" {
-                return run_codex_chat(
-                    &app,
-                    &routing_id,
+                return chat_cli::run_codex_turn(
+                    &credentials,
                     &project_path,
                     &prompt,
                     &model,
-                    &credentials,
-                    resume,
+                    resume.then_some(routing_id.as_str()),
+                    sink,
                     &mut cancel_rx,
                 )
                 .await;
             }
+            // Only Claude is spawned per turn; Codex goes through `codex app-server`.
             let resolved_cli = if cli_path.is_empty() {
                 cli::find_cli(&source)?
             } else {
                 cli_path
             };
-            let cmd = build_chat_command(BuildChatCommandParams {
-                cli_path: &resolved_cli,
-                source: &source,
-                project_path: &project_path,
-                prompt: &prompt,
-                model: &model,
-                skip_permissions,
-                resume_session_id: resume.then_some(routing_id.as_str()),
-                credentials: &credentials,
-            })?;
-            if *cancel_rx.borrow() {
-                return Ok(false);
-            }
-            stream_process_output(app.clone(), cmd, &routing_id, &mut cancel_rx).await
+            chat_cli::run_claude_turn(
+                chat_cli::ClaudeTurn {
+                    cli_path: &resolved_cli,
+                    project_dir: std::path::Path::new(&project_path),
+                    prompt: &prompt,
+                    model: &model,
+                    skip_permissions,
+                    resume_session_id: resume.then_some(routing_id.as_str()),
+                    credentials: &credentials,
+                },
+                sink,
+                &mut cancel_rx,
+            )
+            .await
         }
         .await;
         let success = match outcome {
@@ -206,210 +206,31 @@ fn spawn_chat_task(
     Ok(session_id)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_codex_chat(
-    app: &AppHandle,
-    routing_id: &str,
-    project_path: &str,
-    prompt: &str,
-    model: &str,
-    credentials: &ResolvedCliCredentials,
-    resume: bool,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<bool, String> {
-    let server = CodexAppServer::global();
-    let model = (!model.is_empty()).then_some(model);
-    let opened = server
-        .open_thread(
-            credentials,
-            project_path,
-            model,
-            resume.then_some(routing_id),
-        )
-        .await?;
-    if *cancel_rx.borrow() {
-        return Ok(false);
-    }
-    let thread_id = opened.thread_id;
-    let channel = format!("chat-output:{}", routing_id);
-    let _ = app.emit(
-        &channel,
-        json!({ "type": "session_id", "data": thread_id }).to_string(),
-    );
-    if !opened.history_turns.is_null() {
-        let _ = app.emit(
-            &channel,
-            json!({ "type": "history", "data": opened.history_turns }).to_string(),
-        );
-    }
-    let Some(mut turn) = server
-        .start_turn(
-            credentials,
-            &thread_id,
-            prompt,
-            model,
-            Some(project_path),
-            cancel_rx,
-        )
-        .await?
-    else {
-        return Ok(false);
-    };
-    if *cancel_rx.borrow() {
-        turn.interrupt().await?;
-        return Ok(false);
-    }
-    loop {
-        let notification = tokio::select! {
-            result = turn.recv() => match result {
-                Ok(notification) => notification,
-                Err(error) => {
-                    let _ = turn.interrupt().await;
-                    return Err(error);
-                }
-            },
-            _ = cancel_rx.changed() => {
-                turn.interrupt().await?;
-                return Ok(false);
-            }
-        };
-        let _ = app.emit(&channel, json!({
-            "type": "notification", "method": notification.method, "params": notification.params,
-        }).to_string());
-        if let Some(success) = notification.turn_outcome() {
-            return Ok(success);
-        }
-    }
-}
-struct BuildChatCommandParams<'a> {
-    cli_path: &'a str,
-    source: &'a str,
-    project_path: &'a str,
-    prompt: &'a str,
-    model: &'a str,
-    skip_permissions: bool,
-    resume_session_id: Option<&'a str>,
-    credentials: &'a cli_config::ResolvedCliCredentials,
-}
-
-fn build_chat_command(params: BuildChatCommandParams<'_>) -> Result<Command, String> {
-    let BuildChatCommandParams {
-        cli_path,
-        source,
-        project_path,
-        prompt,
-        model,
-        skip_permissions,
-        resume_session_id,
-        credentials,
-    } = params;
-
-    // Only Claude is spawned per turn; Codex goes through `codex app-server`.
-    let mut cmd = Command::new(cli_path);
-
-    cmd.args(chat_cli::claude_print_args(
-        prompt,
-        model,
-        skip_permissions,
-        resume_session_id,
-    ));
-
-    eprintln!(
-        "[chat] source={}, model={}, project={}",
-        source, model, project_path
-    );
-
-    chat_cli::apply_cli_env(&mut cmd, source, cli_path, credentials)?;
-
-    cmd.current_dir(project_path);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.stdin(Stdio::null());
-    cmd.kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-
-    // Don't create a console window on Windows
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    Ok(cmd)
-}
-
-async fn stream_process_output(
+/// Forwards a turn's events as Tauri events: CLI stdout and Codex events on
+/// `chat-output:<id>`, CLI stderr on `chat-error:<id>`.
+#[derive(Clone)]
+struct DesktopSink {
     app: AppHandle,
-    mut cmd: Command,
-    session_id: &str,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<bool, String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("Failed to spawn CLI process: {error}"))?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let app_stdout = app.clone();
-    let sid_stdout = session_id.to_string();
-    let mut stdout_task = tokio::spawn(async move {
-        if let Some(stdout) = stdout {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = app_stdout.emit(&format!("chat-output:{}", sid_stdout), line);
-            }
-        }
-    });
-    let sid_stderr = session_id.to_string();
-    let mut stderr_task = tokio::spawn(async move {
-        if let Some(stderr) = stderr {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let _ = app.emit(&format!("chat-error:{}", sid_stderr), line);
-            }
-        }
-    });
-    let success = tokio::select! {
-        status = child.wait() => status.map(|status| status.success()).unwrap_or(false),
-        _ = cancel_rx.changed() => {
-            if let Some(pid) = child.id() {
-                let _ = tokio::task::spawn_blocking(move || kill_process(pid)).await;
-            }
-            let _ = child.kill().await;
-            false
-        }
-    };
-    for task in [&mut stdout_task, &mut stderr_task] {
-        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut *task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-    Ok(success)
+    routing_id: String,
 }
-fn kill_process(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
 
-    #[cfg(not(windows))]
-    {
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
-        }
-        // Give it a moment, then force kill
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGKILL);
-        }
+impl chat_cli::ChatSink for DesktopSink {
+    fn send(&self, event: chat_cli::ChatEvent) -> impl std::future::Future<Output = bool> + Send {
+        use chat_cli::ChatEvent;
+        let (kind, payload) = match event {
+            ChatEvent::SessionId(id) => ("output", json!({ "type": "session_id", "data": id }).to_string()),
+            ChatEvent::History(turns) => ("output", json!({ "type": "history", "data": turns }).to_string()),
+            ChatEvent::Notification { method, params } => (
+                "output",
+                json!({ "type": "notification", "method": method, "params": params }).to_string(),
+            ),
+            ChatEvent::Stdout(line) => ("output", line),
+            ChatEvent::Stderr(line) => ("error", line),
+        };
+        let _ = self
+            .app
+            .emit(&format!("chat-{kind}:{}", self.routing_id), payload);
+        // The desktop window stays; cancellation stops a turn instead.
+        std::future::ready(true)
     }
 }

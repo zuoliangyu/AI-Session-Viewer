@@ -4,7 +4,7 @@
 //! Off by default. When on, the app downloads LiteLLM's community price list
 //! at startup and then whenever the last successful download is older than
 //! a day, keeps the same filtered subset as `scripts/sync-prices.mjs`, and
-//! stores it under `~/.claude-code-viewer/pricing/`. A failed or suspicious
+//! stores it under `<app dir>/pricing/`. A failed or suspicious
 //! download keeps the previous data; with no download the built-in snapshot
 //! applies. Turning the option off deletes the downloaded file.
 

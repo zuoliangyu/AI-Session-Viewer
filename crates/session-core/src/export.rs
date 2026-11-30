@@ -9,7 +9,6 @@ use serde::Serialize;
 
 use crate::models::message::{DisplayContentBlock, DisplayMessage};
 use crate::paths::validate_session_file;
-use crate::provider::{claude, codex, grok, omp};
 
 /// 导出格式。前端以小写字符串传入（json / markdown / html）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -41,13 +40,7 @@ pub fn render_session(
     // 同删除一样，先校验路径落在数据源允许的根目录内，防止任意文件读取。
     let path = validate_session_file(source, file_path)?;
 
-    let messages = match source {
-        "claude" => claude::parse_all_messages(&path),
-        "codex" => codex::parse_all_messages(&path),
-        "grok" => grok::parse_all_messages(&path),
-        "omp" => omp::parse_all_messages(&path),
-        _ => return Err(format!("Unknown source: {}", source)),
-    }?;
+    let messages = crate::sources::parse_all(source, &path)?;
 
     Ok(match format {
         ExportFormat::Json => render_json(source, &path, &messages)?,

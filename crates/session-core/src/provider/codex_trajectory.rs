@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use lru::LruCache;
 use parking_lot::Mutex;
 use serde_json::Value;
+
+use super::common::truncate_bytes;
 use uuid::Uuid;
 
 use crate::models::trajectory::{
@@ -128,24 +130,13 @@ fn add_warning(warnings: &mut Vec<TrajectoryWarning>, code: &str, line: usize, m
     }
 }
 
-fn truncate(value: &str, limit: usize) -> String {
-    if value.len() <= limit {
-        return value.to_string();
-    }
-    let mut end = limit;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &value[..end])
-}
-
 fn bounded_value(value: Option<&Value>) -> Option<String> {
     value.map(|value| {
         let text = value
             .as_str()
             .map(ToString::to_string)
             .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_else(|_| value.to_string()));
-        truncate(&text, MAX_RECORD_TEXT)
+        truncate_bytes(&text, MAX_RECORD_TEXT)
     })
 }
 
@@ -895,10 +886,10 @@ fn project_segments(
                     if content.is_empty() {
                         "Agent 间通信".to_string()
                     } else {
-                        truncate(&content, MAX_RECORD_TEXT)
+                        truncate_bytes(&content, MAX_RECORD_TEXT)
                     },
                 );
-                record.output = (!content.is_empty()).then(|| truncate(&content, MAX_RECORD_TEXT));
+                record.output = (!content.is_empty()).then(|| truncate_bytes(&content, MAX_RECORD_TEXT));
                 add_record(&mut records, &mut turns, turn, record);
                 continue;
             }
@@ -1128,7 +1119,7 @@ fn project_segments(
                         "user_message" | "hook_prompt" => {
                             let text = text_content(item.get("content"));
                             if session.title.trim().is_empty() && !text.trim().is_empty() {
-                                session.title = truncate(&text, 120);
+                                session.title = truncate_bytes(&text, 120);
                             }
                             let summary = if text.is_empty() {
                                 if item_type == "hook_prompt" {
@@ -1137,7 +1128,7 @@ fn project_segments(
                                     "用户消息".to_string()
                                 }
                             } else {
-                                truncate(&text, MAX_RECORD_TEXT)
+                                truncate_bytes(&text, MAX_RECORD_TEXT)
                             };
                             let mut record = record_base(
                                 started_at.clone(),
@@ -1151,7 +1142,7 @@ fn project_segments(
                                 summary,
                             );
                             record.input = (!text.is_empty())
-                                .then(|| truncate(&text, MAX_RECORD_TEXT))
+                                .then(|| truncate_bytes(&text, MAX_RECORD_TEXT))
                                 .or_else(|| bounded_value(item.get("fragments")));
                             apply_record_timing(
                                 &mut record,
@@ -1194,11 +1185,11 @@ fn project_segments(
                                 if text.is_empty() {
                                     event.to_string()
                                 } else {
-                                    truncate(&text, MAX_RECORD_TEXT)
+                                    truncate_bytes(&text, MAX_RECORD_TEXT)
                                 },
                             );
                             record.output =
-                                (!text.is_empty()).then(|| truncate(&text, MAX_RECORD_TEXT));
+                                (!text.is_empty()).then(|| truncate_bytes(&text, MAX_RECORD_TEXT));
                             apply_record_timing(
                                 &mut record,
                                 started_at.clone(),
@@ -1430,9 +1421,9 @@ fn project_segments(
                         (current_step > 0).then_some(current_step),
                         "subagent",
                         "Agent message",
-                        truncate(&text, MAX_RECORD_TEXT),
+                        truncate_bytes(&text, MAX_RECORD_TEXT),
                     );
-                    record.output = (!text.is_empty()).then(|| truncate(&text, MAX_RECORD_TEXT));
+                    record.output = (!text.is_empty()).then(|| truncate_bytes(&text, MAX_RECORD_TEXT));
                     add_record(&mut records, &mut turns, turn, record);
                     continue;
                 }
@@ -1492,14 +1483,14 @@ fn project_segments(
             if row_type == "event_msg" && payload_type == "user_message" {
                 let text = text_content(payload.get("message").or_else(|| payload.get("content")));
                 if session.title.trim().is_empty() && !text.trim().is_empty() {
-                    session.title = truncate(&text, 120);
+                    session.title = truncate_bytes(&text, 120);
                 }
                 let record = record_base(
                     row_timestamp.clone(),
                     None,
                     "user",
                     "User message",
-                    truncate(&text, MAX_RECORD_TEXT),
+                    truncate_bytes(&text, MAX_RECORD_TEXT),
                 );
                 add_record(&mut records, &mut turns, turn, record);
                 continue;
@@ -1515,7 +1506,7 @@ fn project_segments(
                 }
                 let text = text_content(payload.get("content"));
                 if role == "user" && session.title.trim().is_empty() && !text.trim().is_empty() {
-                    session.title = truncate(&text, 120);
+                    session.title = truncate_bytes(&text, 120);
                 }
                 if role == "assistant" && after_tool {
                     current_step = current_step.saturating_add(1).max(1);
@@ -1540,12 +1531,12 @@ fn project_segments(
                     } else {
                         "User message"
                     },
-                    truncate(&text, MAX_RECORD_TEXT),
+                    truncate_bytes(&text, MAX_RECORD_TEXT),
                 );
                 record.output = (role == "assistant" && !text.is_empty())
-                    .then(|| truncate(&text, MAX_RECORD_TEXT));
+                    .then(|| truncate_bytes(&text, MAX_RECORD_TEXT));
                 record.input =
-                    (role == "user" && !text.is_empty()).then(|| truncate(&text, MAX_RECORD_TEXT));
+                    (role == "user" && !text.is_empty()).then(|| truncate_bytes(&text, MAX_RECORD_TEXT));
                 let index = add_record(&mut records, &mut turns, turn, record);
                 if role == "assistant" && turns[turn].time_to_first_token_ms.is_none() {
                     let started_at = turns[turn].started_at.clone();
@@ -1573,9 +1564,9 @@ fn project_segments(
                     Some(current_step),
                     "reasoning",
                     "Reasoning",
-                    truncate(&text, MAX_RECORD_TEXT),
+                    truncate_bytes(&text, MAX_RECORD_TEXT),
                 );
-                record.output = Some(truncate(&text, MAX_RECORD_TEXT));
+                record.output = Some(truncate_bytes(&text, MAX_RECORD_TEXT));
                 add_record(&mut records, &mut turns, turn, record);
                 continue;
             }

@@ -1,25 +1,109 @@
 //! Per-rollout usage cache, shared by every Codex statistics entry point.
+//!
+//! Parsed usage lives in memory and is mirrored to
+//! `<config>/ai-session-viewer/codex-usage-cache.json`, so a restart does
+//! not decode every (often zstd-compressed) rollout again. A disk entry is
+//! reused only while the rollout's modified time and length are unchanged.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 use parking_lot::Mutex;
 
 use super::{parse_usage_file, UsageFile};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Signature {
-    modified: SystemTime,
-    length: u64,
-}
+use crate::state::FileSignature as Signature;
 
 fn signature(path: &Path) -> Result<Signature, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    Ok(Signature {
-        modified: metadata.modified().map_err(|error| error.to_string())?,
-        length: metadata.len(),
+    Signature::of(path).ok_or_else(|| format!("Failed to read {}", path.display()))
+}
+
+// ── Disk mirror ──
+
+/// v2: entries are stamped with the shared `state::FileSignature`.
+const DISK_VERSION: u32 = 2;
+
+#[derive(serde::Deserialize)]
+struct DiskEntry {
+    /// Signature of the rollout when it was parsed.
+    stamp: Signature,
+    usage: UsageFile,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct DiskCache {
+    version: u32,
+    files: HashMap<String, DiskEntry>,
+}
+
+fn disk_path() -> Option<PathBuf> {
+    // Unit tests parse temporary rollouts; keep them out of the user's cache.
+    if cfg!(test) {
+        return None;
+    }
+    crate::app_dir::cache_file("codex-usage-cache.json")
+}
+
+/// Entries loaded from disk and not yet claimed by the memory cache.
+fn disk_entries() -> &'static Mutex<HashMap<String, DiskEntry>> {
+    static ENTRIES: OnceLock<Mutex<HashMap<String, DiskEntry>>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        let cache = disk_path()
+            .and_then(|path| crate::app_dir::read_json_cache::<DiskCache>(&path))
+            .filter(|cache| cache.version == DISK_VERSION)
+            .unwrap_or_default();
+        Mutex::new(cache.files)
     })
+}
+
+/// Set when the memory cache holds parses the disk mirror lacks.
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn load_or_parse(path: &Path) -> Result<UsageFile, String> {
+    let key = path.to_string_lossy().into_owned();
+    let stamp = signature(path)?;
+    if let Some(entry) = disk_entries().lock().remove(&key) {
+        if entry.stamp == stamp {
+            return Ok(entry.usage);
+        }
+    }
+    DIRTY.store(true, Ordering::Relaxed);
+    parse_usage_file(path)
+}
+
+#[derive(serde::Serialize)]
+struct DiskEntryRef<'a> {
+    stamp: Signature,
+    usage: &'a UsageFile,
+}
+
+#[derive(serde::Serialize)]
+struct DiskCacheRef<'a> {
+    version: u32,
+    files: HashMap<String, DiskEntryRef<'a>>,
+}
+
+fn write_disk(snapshot: &[(PathBuf, Signature, Arc<UsageFile>)]) {
+    // Concurrent scans may each schedule a write; they share the temp file.
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = WRITE_LOCK.lock();
+    let Some(path) = disk_path() else { return };
+    let cache = DiskCacheRef {
+        version: DISK_VERSION,
+        files: snapshot
+            .iter()
+            .map(|(file, signature, usage)| {
+                (
+                    file.to_string_lossy().into_owned(),
+                    DiskEntryRef {
+                        stamp: *signature,
+                        usage,
+                    },
+                )
+            })
+            .collect(),
+    };
+    let _ = crate::app_dir::write_json_cache(&path, &cache);
 }
 
 struct CachedUsage {
@@ -98,8 +182,27 @@ impl UsageCache {
                 .is_some_and(|slot| Arc::ptr_eq(slot, &previous_slot))
             {
                 files.remove(&path);
+                DIRTY.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Every parsed rollout with the signature it was parsed at.
+    fn snapshot(&self) -> Vec<(PathBuf, Signature, Arc<UsageFile>)> {
+        let slots: Vec<_> = self
+            .files
+            .lock()
+            .iter()
+            .map(|(path, slot)| (path.clone(), slot.clone()))
+            .collect();
+        slots
+            .into_iter()
+            .filter_map(|(path, slot)| {
+                let cached = slot.lock();
+                let entry = cached.as_ref()?;
+                Some((path, entry.signature, entry.usage.clone()))
+            })
+            .collect()
     }
 }
 
@@ -109,7 +212,17 @@ fn cache() -> &'static UsageCache {
 }
 
 pub(super) fn get(path: &Path) -> Result<Arc<UsageFile>, String> {
-    cache().get_with(path, parse_usage_file)
+    cache().get_with(path, load_or_parse)
+}
+
+/// Mirror newly parsed rollouts to disk on a background thread. Call after
+/// a full scan; a no-op when nothing changed since the last write.
+pub(super) fn persist() {
+    if !DIRTY.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let snapshot = cache().snapshot();
+    std::thread::spawn(move || write_disk(&snapshot));
 }
 
 pub(super) fn invalidate(path: &Path) {
@@ -145,6 +258,9 @@ mod tests {
         UsageFile {
             session_id: String::new(),
             project_id: String::new(),
+            parent_thread_id: None,
+            started_at: None,
+            signatures: Vec::new(),
             events: Vec::new(),
         }
     }

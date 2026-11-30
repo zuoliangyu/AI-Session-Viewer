@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>A unified local session browser for Claude Code, Codex CLI, Grok CLI, and Oh My Pi</strong>
+  <strong>A unified local session browser for Claude Code, Codex CLI, Grok CLI, Oh My Pi, Gemini CLI, and Antigravity</strong>
 </p>
 
 <p align="center">
@@ -16,15 +16,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/zuoliangyu/AI-Session-Viewer?style=flat-square" alt="License"></a>
 </p>
 
-Browse, search, export, organize, and resume local AI coding conversations in one interface. All four sources support session browsing, search, export, tags, aliases, deletion, forking, and resume commands. Claude and Codex also support chatting inside the app through the locally installed CLI.
+Browse, search, export, organize, and resume local AI coding conversations in one interface. Claude, Codex, Grok, and Oh My Pi support session browsing, search, export, tags, aliases, deletion, forking, and resume commands; Claude and Codex also support chatting inside the app through the locally installed CLI. Gemini CLI and Antigravity are read-only sources with browsing, search, export, usage statistics, and resume commands (Antigravity: CLI sessions only); Gemini CLI sessions can also be deleted.
 
 The viewer reads local session files. Browsing does not upload them to a cloud service. Editing metadata, deleting sessions, connecting to remote nodes, syncing configuration, or starting a CLI conversation are explicit user actions.
 
 **Interface language:** Chinese is the default on every system. To use English, click **设置 (Settings)** in the lower-left corner, open **显示设置 (Display)**, and select **English** under **界面语言 / Language**. The change takes effect immediately and is remembered after restarting. Session content and custom names are not translated.
 
-**What's new in v3.4.0:** model prices now come from LiteLLM's community price list, covering Claude, GPT, Grok, Gemini, DeepSeek, Qwen, Kimi, GLM and more, with an optional daily online update under **Settings → Model prices**. Fixes Opus 4.5 and later being billed at three times their price and wrong gpt-5.x pricing; Claude 1-hour cache writes, Codex cache hits, per-model cache-read rates, and long-context tiers are now billed by their actual rules. Rust dependencies with security advisories are updated. See [CHANGELOG.md](./CHANGELOG.md#340---2026-11-25).
+**What's new in v3.5.0:** two new sources, **Gemini CLI** and **Antigravity** (IDE / CLI), with browsing, search, export, and resume commands (`gemini --resume`, `agy --resume`; Antigravity CLI sessions only). Usage statistics now cover all six sources, following [cc-switch](https://github.com/farion1231/cc-switch)'s accounting: Claude requests are deduplicated by message and include subagents, Codex includes `.jsonl.zst` compressed and archived sessions, and Grok / Oh My Pi gain statistics that prefer the cost the tool reports itself. Code that the desktop app and web server each had their own copy of (source dispatch, chat processes, file watching, …) is now shared, so both behave the same. See [CHANGELOG.md](./CHANGELOG.md#350---2026-11-30).
 
-**Upgrade notes:** the statistics cache format changed, so the first visit to the statistics page rescans Claude sessions once. Historical Codex costs drop noticeably now that cache hits are billed at the cached rate. Online price updates are off by default. Building from source requires **Rust ≥ 1.91**. Windows Clippy, TypeScript, and the session-core tests have passed; Linux/macOS compilation and production packaging remain unverified.
+**Upgrade notes:** statistics change noticeably — historical Claude costs drop after deduplication, and historical Codex costs rise now that compressed sessions are counted; these are corrections, not regressions. The statistics, Codex usage, and Grok / Oh My Pi list cache formats changed, so the first visit rescans once (tens of seconds with many compressed Codex sessions, then served from the disk cache). Compressed Codex sessions are counted in statistics but not yet listed in the session list. App data now lives in the `ai-session-viewer` directory (`%APPDATA%\ai-session-viewer` on Windows, `~/.config/ai-session-viewer` on Linux, `~/Library/Application Support/ai-session-viewer` on macOS); on first start the old `~/.claude-code-viewer/` and `~/.session-viewer-bookmarks.json` (recycle bin, bookmarks, prices, …) are moved there and the old locations removed, so don't keep running an older version alongside. Building from source requires **Rust ≥ 1.91**. Clippy, all Rust tests, TypeScript, and the 20 check scripts pass on Windows; Linux/macOS compilation and production packaging remain unverified.
 
 > ⚠️ **Upgrading from 2.x:** 3.0.0 contains breaking changes (web bind address, token requirement, chat scope). See [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30).
 
@@ -63,6 +63,8 @@ Open the application to scan local session directories. You must have used at le
 | Codex CLI | `~/.codex/sessions/` |
 | Grok CLI | `$GROK_HOME/sessions/`, or `~/.grok/sessions/` |
 | Oh My Pi | Default/named profile session directories under `~/.omp/agent/`, or an initialized `$XDG_DATA_HOME/omp/` on Linux/macOS |
+| Gemini CLI | `~/.gemini/tmp/<project>/chats/` |
+| Antigravity | `~/.gemini/antigravity*/brain/` (IDE and CLI) |
 
 ### Web server
 
@@ -79,12 +81,12 @@ Options, Docker, security advice, and multiple machines: [docs/deployment.en.md]
 
 | Feature | What it does |
 |---|---|
-| Four sources | Browse local Claude Code, Codex CLI, Grok CLI, and Oh My Pi sessions in one place |
+| Six sources | Browse local Claude Code, Codex CLI, Grok CLI, Oh My Pi, Gemini CLI, and Antigravity sessions in one place |
 | Reading | Markdown and highlighting, tool viewers, question index and position rail, question summary, Codex trace |
 | Organizing | Aliases, tags, bookmarks, export (JSON / Markdown / HTML), batch delete to the recycle bin |
-| Keep working | One-click terminal resume, fork from any question; in-app chat for Claude and Codex |
+| Keep working | One-click terminal resume (all six sources; Antigravity CLI sessions only), fork from any question; in-app chat for Claude and Codex |
 | Session transfer | Export whole sources or chosen projects into one `.zip` and import it on another computer, with path mapping and skip / backup-and-overwrite on conflicts; move a project folder on this machine and its sessions follow |
-| Search and stats | Cross-project full-text search; Claude / Codex tokens, costs, and per-request bills, priced from LiteLLM's community price list (optional daily online update) |
+| Search and stats | Cross-project full-text search; tokens, costs, and per-request bills for all six sources (cc-switch accounting: per-message deduplication, subagents and compressed Codex sessions included, tool-reported costs preferred), priced from LiteLLM's community price list (optional daily online update) |
 | Web and machines | `session-web` in the browser, multiple nodes, token and origin checks |
 | More | Skills / MCP / plugin management, Codex provider sync and old-session repair, invalid-item cleanup, Chinese/English UI, in-app updates |
 

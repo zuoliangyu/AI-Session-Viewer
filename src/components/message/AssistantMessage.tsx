@@ -1,14 +1,16 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo } from "react";
 import type { DisplayMessage } from "../../types";
-import { Bot, ChevronDown, ChevronRight, Wrench, Brain, Copy, Check } from "lucide-react";
-import { formatTime, cleanMessageText, stripAnsi, copyTextToClipboard } from "./utils";
+import { ChevronDown, ChevronRight, Wrench, Brain, Copy, Check } from "lucide-react";
+import { formatTime, cleanMessageText, stripAnsi } from "./utils";
 import { ToolViewer } from "../chat/tool-viewers/ToolViewers";
 import { MarkdownContent } from "./MarkdownContent";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { useAppStore } from "../../stores/appStore";
-import { OmpMark } from "../layout/ProviderMarks";
+import { SourceAvatar } from "../common/SourceAvatar";
+import { getAssistantName } from "../../utils/sources";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 export type ToolResultLookup = Map<string, { content: string; isError: boolean }>;
 
@@ -39,10 +41,8 @@ export const AssistantMessage = memo(function AssistantMessage({
 }: Props) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
-  const assistantName = source === "codex" ? "Codex" : source === "omp" ? "Oh My Pi" : source === "grok" ? "Grok" : "Claude";
-  const iconColor = source === "codex" ? "text-green-500" : source === "omp" ? "text-fuchsia-500" : "text-orange-500";
-  const iconBg = source === "codex" ? "bg-green-500/10" : source === "omp" ? "bg-fuchsia-500/10" : "bg-orange-500/10";
-  const [copied, setCopied] = useState(false);
+  const assistantName = getAssistantName(source);
+  const { copied, copy } = useCopyFeedback();
   const { expanded: messageExpanded, setExpanded: setMessageExpanded } = useExpandAllControl(true, { followGlobal: true });
   const textContent = useMemo(
     () => message.content
@@ -72,11 +72,7 @@ export const AssistantMessage = memo(function AssistantMessage({
     e.preventDefault();
     e.stopPropagation();
     if (!copyText) return;
-    const ok = await copyTextToClipboard(copyText);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
+    await copy(copyText);
   };
 
   const isThreadLayout = layout === "thread";
@@ -127,11 +123,7 @@ export const AssistantMessage = memo(function AssistantMessage({
 
   return (
     <div className={`group/assistant ${isThreadLayout ? "w-full" : "flex gap-3"}`}>
-      {!isThreadLayout && (
-        <div className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${iconBg}`}>
-          {source === "omp" ? <OmpMark className="h-4 w-4" /> : <Bot className={`h-3.5 w-3.5 ${iconColor}`} />}
-        </div>
-      )}
+      {!isThreadLayout && <SourceAvatar source={source} />}
       <div className="min-w-0 flex-1">
         <div className={`mb-1 flex gap-2 ${isThreadLayout ? "items-center flex-wrap" : "items-center flex-wrap"}`}>
           {metaContent}

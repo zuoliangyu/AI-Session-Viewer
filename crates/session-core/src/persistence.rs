@@ -25,7 +25,7 @@ impl StateLock {
         )
     }
 
-    fn acquire_at(path: &Path, timeout: Duration) -> Result<Self, String> {
+    pub(crate) fn acquire_at(path: &Path, timeout: Duration) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }

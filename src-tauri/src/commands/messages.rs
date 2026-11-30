@@ -6,7 +6,6 @@ use session_core::models::message::{
     PaginatedMessages, QuestionIndexEntry, RangeMessages,
 };
 use session_core::paths::validate_session_file;
-use session_core::provider::{claude, codex, grok, omp};
 
 use super::perf;
 
@@ -30,14 +29,13 @@ pub async fn get_messages(
     let from_end = from_end.unwrap_or(false);
     let started = Instant::now();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let path = Path::new(&file_path);
-        match source_for_parse.as_str() {
-            "claude" => claude::parse_session_messages(path, page, page_size, from_end),
-            "codex" => codex::parse_session_messages(path, page, page_size, from_end),
-            "grok" => grok::parse_session_messages(path, page, page_size, from_end),
-            "omp" => omp::parse_session_messages(path, page, page_size, from_end),
-            _ => Err(format!("Unknown source: {}", source_for_parse)),
-        }
+        session_core::sources::parse_page(
+            &source_for_parse,
+            Path::new(&file_path),
+            page,
+            page_size,
+            from_end,
+        )
     })
     .await
     .map_err(|error| format!("消息解析任务失败: {error}"))?;
@@ -98,14 +96,7 @@ pub async fn get_messages_range(
     let source_for_parse = source.clone();
     let started = Instant::now();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let path = Path::new(&file_path);
-        match source_for_parse.as_str() {
-            "claude" => claude::parse_messages_range(path, start, end),
-            "codex" => codex::parse_messages_range(path, start, end),
-            "grok" => grok::parse_messages_range(path, start, end),
-            "omp" => omp::parse_messages_range(path, start, end),
-            _ => Err(format!("Unknown source: {}", source_for_parse)),
-        }
+        session_core::sources::parse_range(&source_for_parse, Path::new(&file_path), start, end)
     })
     .await
     .map_err(|error| format!("消息区间解析任务失败: {error}"))?;

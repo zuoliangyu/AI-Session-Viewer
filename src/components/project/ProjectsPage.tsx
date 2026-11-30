@@ -30,6 +30,17 @@ import { EmptyState } from "../common/StateViews";
 import { PageHeader } from "../common/PageHeader";
 import { EscapeToClose } from "../common/EscapeToClose";
 import { TagLoadError } from "../common/TagLoadError";
+import { sourceSupportsDelete, type SessionSource } from "../layout/sourceOptions";
+
+/** Empty project list hint per source (functions so the active language is used). */
+const EMPTY_PROJECTS_TEXT: Record<SessionSource, () => string> = {
+  claude: () => t("未找到任何 Claude 项目。请确认 ~/.claude/projects/ 目录存在。"),
+  codex: () => t("未找到任何 Codex 项目。请确认 ~/.codex/sessions/ 目录存在。"),
+  grok: () => t("未找到任何 Grok 项目。请确认 ~/.grok/sessions/ 目录存在。"),
+  omp: () => t("未找到任何 Oh My Pi 项目。请确认 ~/.omp/agent/sessions/ 目录存在。"),
+  gemini: () => t("未找到任何 Gemini CLI 项目。请确认 ~/.gemini/tmp/ 目录存在。"),
+  antigravity: () => t("未找到任何 Antigravity 会话。请确认 ~/.gemini/antigravity/brain/ 或 ~/.gemini/antigravity-cli/brain/ 目录存在。"),
+};
 
 export function ProjectsPage() {
   const { t } = useTranslation();
@@ -97,6 +108,9 @@ export function ProjectsPage() {
   };
 
   useEffect(() => {
+    // Project ids are per-source; drop any selection when the source changes.
+    setSelectMode(false);
+    setSelected(new Set());
     loadProjects();
     // Cross-project tags only feed the optional tag-filter chips and aren't
     // needed for the first paint of the project list — defer off the critical
@@ -141,14 +155,9 @@ export function ProjectsPage() {
       ? tagFilteredProjects
       : collapseDirectBuckets(tagFilteredProjects);
 
-  const emptyText =
-    source === "claude"
-      ? t("未找到任何 Claude 项目。请确认 ~/.claude/projects/ 目录存在。")
-      : source === "codex"
-        ? t("未找到任何 Codex 项目。请确认 ~/.codex/sessions/ 目录存在。")
-        : source === "grok"
-          ? t("未找到任何 Grok 项目。请确认 ~/.grok/sessions/ 目录存在。")
-          : t("未找到任何 Oh My Pi 项目。请确认 ~/.omp/agent/sessions/ 目录存在。");
+  const emptyText = EMPTY_PROJECTS_TEXT[source]();
+  // Antigravity is view-only: no project deletion, hence no batch-select mode.
+  const canDelete = sourceSupportsDelete(source);
 
   const selectedProjects = filteredProjects.filter((p) => selected.has(p.id));
 
@@ -230,7 +239,7 @@ export function ProjectsPage() {
           >
             <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
             {t("刷新缓存")}</button>
-          {projects.length > 0 &&
+          {projects.length > 0 && canDelete &&
             (selectMode ? (
               <button
                 onClick={exitSelectMode}
@@ -545,7 +554,7 @@ export function ProjectsPage() {
     )}
 
     {/* 多选底部浮动操作条 */}
-    {selectMode && (
+    {selectMode && canDelete && (
       <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 bg-card border border-border rounded-xl shadow-lg px-4 py-2.5">
         <button
           onClick={() => {

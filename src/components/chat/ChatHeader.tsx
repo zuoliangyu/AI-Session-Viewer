@@ -1,11 +1,10 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
 import { ActionMenu } from "../common/ActionMenu";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { DEFAULT_CHAT_PANE_ID, useChatStore } from "../../stores/chatStore";
 import {
   FolderOpen,
-  Bot,
   CircleDot,
   Shield,
   ShieldOff,
@@ -16,9 +15,11 @@ import {
   Copy,
   Check,
 } from "lucide-react";
-import { OmpMark } from "../layout/ProviderMarks";
 import { getResumeCommand } from "../../utils/resumeCommand";
 import { copyTextToClipboard } from "../message/utils";
+import { SourceAssistantIcon } from "../common/SourceAvatar";
+import { getAssistantName } from "../../utils/sources";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 export function ChatHeader({
   paneId = DEFAULT_CHAT_PANE_ID,
@@ -35,18 +36,17 @@ export function ChatHeader({
   const skipPermissions = useChatStore((state) => state.skipPermissions);
   const setSkipPermissions = useChatStore((state) => state.setSkipPermissions);
   const { projectPath, messages, isStreaming, source, sessionId } = pane;
-  const [copiedSessionId, setCopiedSessionId] = useState(false);
+  const { copied: copiedSessionId, markCopied: markSessionIdCopied } = useCopyFeedback(1500);
 
   const handleCopySessionId = () => {
     if (!sessionId) return;
     void copyTextToClipboard(sessionId);
-    setCopiedSessionId(true);
-    setTimeout(() => setCopiedSessionId(false), 1500);
+    markSessionIdCopied();
   };
   const shortSessionId = sessionId ? sessionId.slice(0, 8) : "";
   const resumeHint = getResumeCommand(source, sessionId ?? "");
 
-  const cliLabel = source === "codex" ? "Codex" : source === "omp" ? "Oh My Pi" : "Claude";
+  const cliLabel = getAssistantName(source);
   const cliInfo = availableClis.find((c) => c.cliType === source);
   const canToggleExpand = messages.length > 0;
 
@@ -71,7 +71,7 @@ export function ChatHeader({
     <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b border-border bg-card">
       {/* Source indicator */}
       <div className="flex items-center gap-1.5">
-        {source === "omp" ? <OmpMark className="w-4 h-4" /> : <Bot className={`w-4 h-4 ${source === "codex" ? "text-green-500" : "text-orange-500"}`} />}
+        <SourceAssistantIcon source={source} className="w-4 h-4" />
         <span className="text-sm font-medium">{cliLabel}</span>
       </div>
 

@@ -71,7 +71,7 @@ const hooks = registerHooks({
     if (Object.hasOwn(stubs, specifier) && (specifier !== "react" || context.parentURL?.includes("/src/hooks/"))) {
       return { url: "asv-chat-page:" + specifier, shortCircuit: true };
     }
-    if (specifier === "../stores/chatStore" || specifier === "../services/chatLifecycle") {
+    if (specifier === "../stores/chatStore" || specifier === "../services/chatLifecycle" || specifier === "../utils/id") {
       return { url: new URL(`${specifier.replace("../", "../src/")}.ts`, import.meta.url).href, shortCircuit: true };
     }
     return nextResolve(specifier, context);

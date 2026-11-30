@@ -13,6 +13,15 @@ export interface ProjectEntry {
   isVirtual?: boolean;
 }
 
+/** Where a source keeps its sessions on the selected machine. */
+export interface SourceLocation {
+  source: string;
+  /** Session roots that exist (Antigravity can have several). */
+  paths: string[];
+  /** The default root, shown when none exists yet. */
+  defaultPath: string | null;
+}
+
 /** A discovered skill (one `SKILL.md` directory). Mirrors the Rust
  *  `SkillEntry` in session-core. */
 export interface SkillEntry {

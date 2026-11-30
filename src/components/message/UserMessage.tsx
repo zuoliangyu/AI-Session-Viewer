@@ -1,13 +1,14 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo } from "react";
 import type { DisplayMessage } from "../../types";
 import { Copy, Check, ChevronDown, ChevronUp } from "lucide-react";
-import { formatTime, cleanMessageText, copyTextToClipboard } from "./utils";
+import { formatTime, cleanMessageText } from "./utils";
 import { MarkdownContent } from "./MarkdownContent";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { getQuestionHue } from "./questionPalette";
 import { useAppStore } from "../../stores/appStore";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 interface Props {
   message: DisplayMessage;
@@ -39,7 +40,7 @@ export const UserMessage = memo(function UserMessage({
 }: Props) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   const { expanded, setExpanded } = useExpandAllControl(true, { followGlobal: true });
   const hue = useMemo(
     () => (questionIndex !== undefined && questionIndex >= 0 ? getQuestionHue(questionIndex) : null),
@@ -78,11 +79,7 @@ export const UserMessage = memo(function UserMessage({
     e.preventDefault();
     e.stopPropagation();
     if (!copyText) return;
-    const ok = await copyTextToClipboard(copyText);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
+    await copy(copyText);
   };
 
   const hasReplyControl = replyCount > 0 && typeof onToggleReplies === "function";

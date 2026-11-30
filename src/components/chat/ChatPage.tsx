@@ -10,9 +10,10 @@ import { ChatHeader } from "./ChatHeader";
 import { ChatInput } from "./ChatInput";
 import { StreamingMessage, getLinkedToolUseIds } from "./StreamingMessage";
 import { FolderSelector } from "./FolderSelector";
-import { MessageSquarePlus, AlertCircle, Bot } from "lucide-react";
+import { MessageSquarePlus, AlertCircle } from "lucide-react";
 import type { ChatMessage } from "../../types/chat";
-import { OmpMark } from "../layout/ProviderMarks";
+import { SourceAssistantIcon } from "../common/SourceAvatar";
+import { getAssistantName, sourceHasCliConfig, sourceHasModelList, sourceSupportsInlineChat } from "../../utils/sources";
 import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { normalizeToolName } from "./tool-viewers/ToolViewers";
@@ -363,7 +364,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
 
   const appSource = useAppStore((s) => s.source);
   const sendAfterCancel = useChatPageLifecycle(paneId, `${appSource}:${urlSessionId ?? ""}`);
-  const cliLabel = source === "codex" ? "Codex" : source === "omp" ? "Oh My Pi" : "Claude";
+  const cliLabel = getAssistantName(source);
   const activeSessionId = urlSessionId ?? sessionId ?? null;
 
   useEffect(() => {
@@ -372,7 +373,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
 
   // Sync source from appStore into the target pane
   useEffect(() => {
-    if (appSource !== "claude" && appSource !== "codex") {
+    if (!sourceSupportsInlineChat(appSource)) {
       return;
     }
     setPaneSource(paneId, appSource);
@@ -389,7 +390,8 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
     clearPane(paneId);
   }, [clearPane, paneId, setPaneSessionId, urlSessionId]);
   useEffect(() => {
-    if (appSource === "grok" || appSource === "omp") return;
+    // Grok / OMP / view-only sources (Gemini, Antigravity) have no CLI config to load here.
+    if (!sourceHasCliConfig(appSource)) return;
     if (appSource === "codex") {
       fetchCodexCliConfig();
       return;
@@ -399,7 +401,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
 
   // Re-fetch model list whenever source changes (setSource clears modelList first)
   useEffect(() => {
-    if (appSource !== "grok") fetchModelList();
+    if (sourceHasModelList(appSource)) fetchModelList();
   }, [appSource, fetchModelList]);
 
   // /chat is only for starting a conversation. Once the first turn has
@@ -431,7 +433,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
   // Legacy /chat/:sessionId links open the unified session page when the
   // session exists on disk; otherwise this view keeps working as before.
   useEffect(() => {
-    if (!urlSessionId || (appSource !== "claude" && appSource !== "codex")) return;
+    if (!urlSessionId || !sourceSupportsInlineChat(appSource)) return;
     let cancelled = false;
     void locateSession(appSource, urlSessionId).then((location) => {
       if (!cancelled && location) navigate(sessionPagePath(location), { replace: true });
@@ -517,7 +519,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
             projectPath={projectPath}
             onProjectPathChange={handleProjectPathChange}
             cliAvailable={cliAvailable}
-            cliLabel={cliLabel}
+            source={source}
           />
         ) : useVirtual ? (
           <VirtualizedTurns
@@ -733,14 +735,15 @@ function EmptyState({
   projectPath,
   onProjectPathChange,
   cliAvailable,
-  cliLabel,
+  source,
 }: {
   projectPath: string;
   onProjectPathChange: (p: string) => void;
   cliAvailable: boolean;
-  cliLabel: string;
+  source: string;
 }) {
   const { t } = useTranslation();
+  const cliLabel = getAssistantName(source);
   return (
     <div className="flex items-center justify-center h-full">
       <div className="max-w-md w-full px-6 space-y-6">
@@ -756,7 +759,7 @@ function EmptyState({
             {cliLabel} CLI
           </label>
           <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted border border-border">
-            {cliLabel === "Oh My Pi" ? <OmpMark className="w-4 h-4" /> : <Bot className={`w-4 h-4 ${cliLabel === "Codex" ? "text-green-500" : "text-orange-500"}`} />}
+            <SourceAssistantIcon source={source} className="w-4 h-4" />
             <span className="text-sm font-medium">{cliLabel}</span>
             <span className={`ml-auto text-xs ${cliAvailable ? "text-success" : "text-destructive"}`}>
               {cliAvailable ? t("已安装") : t("未检测到")}

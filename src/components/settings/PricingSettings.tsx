@@ -5,12 +5,9 @@ import { api } from "../../services/api";
 import { useAppStore } from "../../stores/appStore";
 import type { PricingStatus } from "../../types";
 import { formatDateTime } from "../../utils/dateTime";
+import { errorText } from "../../utils/errors";
 
 const LITELLM_URL = "https://github.com/BerriAI/litellm";
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** Model price source: built-in snapshot, or opt-in daily online update. */
 export function PricingSettingsTab({ onOpenLink }: { onOpenLink: (url: string) => void }) {

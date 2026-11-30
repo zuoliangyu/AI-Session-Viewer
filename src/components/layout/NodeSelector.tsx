@@ -36,6 +36,7 @@ export function NodeSelector() {
   const [activeId, setActiveId] = useState(getActiveNodeId);
   const [statuses, setStatuses] = useState<Record<string, NodeStatus>>({});
   const [open, setOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState<string | null>(null);
@@ -114,54 +115,86 @@ export function NodeSelector() {
     }
   };
 
+  const statusText =
+    activeStatus === "online"
+      ? t("机器在线")
+      : activeStatus === "unauthorized"
+        ? t("访问令牌无效")
+        : activeStatus === "checking"
+          ? t("正在检查连接")
+          : activeStatus
+            ? t("机器离线")
+            : t("尚未检查连接");
+  const statusDot =
+    activeStatus === "online"
+      ? "bg-green-500"
+      : activeStatus === "checking"
+        ? "bg-yellow-500"
+        : activeStatus
+          ? "bg-red-500"
+          : "bg-muted-foreground";
+  const choices = [{ id: LOCAL_NODE_ID, name: __IS_TAURI__ ? t("本机") : t("当前服务器") }, ...nodes];
+  const activeName = choices.find((node) => node.id === activeId)?.name ?? "";
+  const label = t("当前机器：{{name}}（{{status}}）", { name: activeName, status: statusText });
+
+  // Sidebar rail: a server icon with a status dot; the menu lists the
+  // machines (click to switch) and opens machine management.
   return (
     <>
-      <div className="flex min-w-0 items-center gap-1">
-        <span
-          className={`h-2 w-2 shrink-0 rounded-full ${
-            activeStatus === "online"
-              ? "bg-green-500"
-              : activeStatus === "checking"
-                ? "bg-yellow-500"
-                : activeStatus
-                  ? "bg-red-500"
-                  : "bg-muted-foreground"
-          }`}
-          title={
-            activeStatus === "online"
-              ? t("机器在线")
-              : activeStatus === "unauthorized"
-                ? t("访问令牌无效")
-                : activeStatus === "checking"
-                  ? t("正在检查连接")
-                  : activeStatus
-                    ? t("机器离线")
-                    : t("尚未检查连接")
-          }
-        />
-        <select
-          value={activeId}
-          onChange={(event) => switchNode(event.target.value)}
-          className="h-9 min-w-0 flex-1 rounded-md border border-border bg-card px-1 text-xs text-foreground"
-          aria-label={t("当前机器")}
-          title={t("当前机器")}
-        >
-          <option value={LOCAL_NODE_ID}>
-            {__IS_TAURI__ ? t("本机") : t("当前服务器")}
-          </option>
-          {nodes.map((node) => (
-            <option key={node.id} value={node.id}>
-              {node.name}
-            </option>
-          ))}
-        </select>
+      <div className="relative">
         <button
-          onClick={() => setOpen(true)}
-          className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-          title={t("管理机器")}
+          type="button"
+          aria-label={label}
+          title={label}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={() => setMenuOpen((value) => !value)}
+          className="group flex w-[64px] shrink-0 flex-col items-center gap-0.5 rounded-lg py-1"
         >
-          <Settings2 className="h-3.5 w-3.5" />
+          <span
+            className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition-colors ${
+              menuOpen ? "bg-accent text-foreground" : "text-muted-foreground group-hover:bg-accent/60 group-hover:text-foreground"
+            }`}
+          >
+            <Server className="h-[18px] w-[18px]" />
+            <span className={`absolute bottom-1 right-1 h-2 w-2 rounded-full ring-2 ring-secondary ${statusDot}`} />
+          </span>
+          <span className="w-full truncate px-0.5 text-center text-[10px] leading-3 text-muted-foreground group-hover:text-foreground">
+            {activeName}
+          </span>
         </button>
+        {menuOpen && (
+          <>
+            <EscapeToClose onClose={() => setMenuOpen(false)} />
+            <div className="fixed inset-0 z-[60]" onClick={() => setMenuOpen(false)} />
+            <div role="menu" aria-label={t("当前机器")} className="absolute bottom-0 left-full z-[61] ml-2 w-60 rounded-lg border border-border bg-card p-1 shadow-lg">
+              <div className="px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">{t("当前机器")}</div>
+              {choices.map((node) => (
+                <button
+                  key={node.id}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={node.id === activeId}
+                  onClick={() => { setMenuOpen(false); switchNode(node.id); }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm hover:bg-accent/60"
+                >
+                  <Check className={`h-3.5 w-3.5 shrink-0 ${node.id === activeId ? "" : "invisible"}`} />
+                  <span className="min-w-0 flex-1 truncate">{node.name}</span>
+                  {node.id === activeId && <span className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`} title={statusText} />}
+                </button>
+              ))}
+              <div className="my-1 h-px bg-border" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => { setMenuOpen(false); setOpen(true); }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+              >
+                <Settings2 className="h-3.5 w-3.5 shrink-0" />{t("管理机器")}
+              </button>
+            </div>
+          </>
+        )}
       </div>
 
       {open && (

@@ -722,8 +722,8 @@ impl Relocator<'_> {
             files.push((home.join("state_5.sqlite-shm"), "codex/state_5.sqlite-shm"));
             files.push((global_state::global_state_path(&home), "codex/.codex-global-state.json"));
         }
-        if let Some(home) = dirs::home_dir() {
-            files.push((home.join(".session-viewer-bookmarks.json"), "viewer/bookmarks.json"));
+        if let Ok(path) = crate::bookmarks::bookmarks_path() {
+            files.push((path, "viewer/bookmarks.json"));
         }
         for (source, rel) in files {
             if !source.is_file() {

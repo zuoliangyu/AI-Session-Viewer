@@ -377,9 +377,8 @@ fn persist_skill_backup(slug: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = dirs::config_dir()
+    let dir = crate::app_dir::get_app_dir()
         .ok_or_else(|| "无法定位应用配置目录".to_string())?
-        .join("ai-session-viewer")
         .join("skill-backups")
         .join(stamp.to_string());
     fs::create_dir_all(&dir).map_err(|e| format!("创建 skill 备份目录失败: {}", e))?;

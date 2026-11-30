@@ -6,6 +6,7 @@ use session_core::fork::{ForkRequest, ForkResult};
 use session_core::metadata::validate_session_id;
 use session_core::models::session::{SessionsIndex, SessionsIndexFileEntry};
 use session_core::parser::jsonl as claude_parser;
+use session_core::sources::resume_command;
 
 /// Quote a string for inclusion inside a single-quoted POSIX shell argument.
 /// Each embedded `'` is replaced with `'\''` so the path can never break out
@@ -29,15 +30,6 @@ fn validate_shell_safe_session_id(session_id: &str) -> Result<(), String> {
     }
 }
 
-fn resume_command(source: &str, session_id: &str) -> Result<String, String> {
-    match source {
-        "claude" => Ok(format!("claude --resume {session_id}")),
-        "codex" => Ok(format!("codex resume {session_id}")),
-        "grok" => Ok(format!("grok -r {session_id}")),
-        "omp" => Ok(format!("omp --resume {session_id}")),
-        _ => Err(format!("Unknown source: {source}")),
-    }
-}
 
 #[cfg(target_os = "linux")]
 fn linux_terminal_commands(cmd_str: &str) -> Vec<(&'static str, Vec<String>)> {
@@ -83,6 +75,12 @@ pub fn resume_session(
     validate_session_id(&session_id)?;
     validate_shell_safe_session_id(&session_id)?;
 
+    // Resolve the CLI command first so sessions without resume support
+    // (e.g. Antigravity IDE conversations) report that clearly instead of a
+    // path error.
+    let cli_cmd = resume_command(&source, &session_id)?;
+    session_core::sources::ensure_resumable(&source, file_path.as_deref())?;
+
     // Try to derive the correct project path from the session file location
     let project_path = resolve_project_path(&source, &project_path, file_path.as_deref());
 
@@ -98,8 +96,6 @@ pub fn resume_session(
             ensure_session_in_index(&session_id, &fp, &project_path);
         }
     }
-
-    let cli_cmd = resume_command(&source, &session_id)?;
 
     open_terminal(&project_path, &cli_cmd, shell.as_deref())
 }

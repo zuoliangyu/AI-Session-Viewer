@@ -6,29 +6,8 @@ import { useAppStore } from "../../stores/appStore";
 import type { RequestRecord, SessionCostSummary } from "../../types";
 import { formatShortDateTime } from "../../utils/dateTime";
 import { EscapeToClose } from "../common/EscapeToClose";
-
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toString();
-}
-
-function formatCost(usd: number): string {
-  if (usd >= 100) return `$${usd.toFixed(0)}`;
-  if (usd >= 1) return `$${usd.toFixed(2)}`;
-  if (usd >= 0.01) return `$${usd.toFixed(3)}`;
-  if (usd > 0) return `$${usd.toFixed(4)}`;
-  return "$0";
-}
-
-function formatDuration(ms: number | null): string {
-  if (ms === null || ms === undefined) return "—";
-  if (ms < 1000) return `${ms}ms`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
-  const mins = Math.floor(ms / 60_000);
-  const secs = ((ms % 60_000) / 1000).toFixed(0);
-  return `${mins}m${secs}s`;
-}
+import { formatCost, formatDuration, formatTokens } from "../../utils/format";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 /**
  * Header chip that summarises a session's cumulative cost. Clicking it
@@ -84,7 +63,7 @@ function SessionCostModal({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
+  const { copied, markCopied } = useCopyFeedback(1500);
   const timeZone = useAppStore((state) => state.timeZone);
   const isFullyPriced = summary.requests.every((request) => request.isPriced);
 
@@ -92,8 +71,7 @@ function SessionCostModal({
     const md = buildMarkdownTable(summary, timeZone);
     try {
       await navigator.clipboard.writeText(md);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      markCopied();
     } catch (e) {
       console.error("clipboard write failed", e);
     }

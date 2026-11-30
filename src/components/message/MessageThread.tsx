@@ -13,6 +13,8 @@ import { getUserMessageId, type ThreadDisplayNode } from "./threading";
 import { useSessionFork } from "./useSessionFork";
 import { isRemoteNodeActive } from "../../services/nodeConfig";
 import { getDisplayMessageId } from "../../services/messageNavigation";
+import { sessionSupportsResume, sourceSupportsFork } from "../layout/sourceOptions";
+import { getAssistantName } from "../../utils/sources";
 
 declare const __IS_TAURI__: boolean;
 
@@ -214,7 +216,7 @@ function getThreadLineText(node: ThreadDisplayNode, source: string): string {
   const title = node.threadTitle.trim();
 
   if (node.message.role === "assistant") {
-    const assistantName = source === "claude" ? "Claude" : source === "omp" ? "Oh My Pi" : "Codex";
+    const assistantName = getAssistantName(source);
     return title ? `${assistantName} · ${title}` : assistantName;
   }
 
@@ -442,7 +444,8 @@ export const MessageThread = memo(function MessageThread({
       console.error("Failed to resume session:", err);
     }
   };
-  const showActionButtons = Boolean(filePath);
+  // View-only sources (Gemini / Antigravity) can't be forked.
+  const showActionButtons = Boolean(filePath) && sourceSupportsFork(source);
 
   const roots = useMemo<ThreadDisplayNode[]>(
     () =>
@@ -513,7 +516,7 @@ export const MessageThread = memo(function MessageThread({
       const msgId = getUserMessageId(msg, messageOffset + node.originalIndex);
       const bookmarked = sessionId ? isBookmarked(sessionId, msgId) : false;
       const canFork = !!msg.uuid;
-      const canResume = __IS_TAURI__ && !isRemoteNodeActive() && !!sessionId && !!projectPath;
+      const canResume = __IS_TAURI__ && !isRemoteNodeActive() && sessionSupportsResume(source, filePath) && !!sessionId && !!projectPath;
       const isForking = forkingMsgId === msgId;
 
       return (

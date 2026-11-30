@@ -1,9 +1,11 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import ReactDOM from "react-dom";
 import { Copy, Check, Pencil, Trash2 } from "lucide-react";
 import type { ProjectEntry } from "../../types";
+import { sourceSupportsDelete } from "../layout/sourceOptions";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 interface ProjectActionsMenuProps {
   project: ProjectEntry;
@@ -24,7 +26,7 @@ export function ProjectActionsMenu({
 }: ProjectActionsMenuProps) {
   const { t } = useTranslation();
   const menuRef = useRef<HTMLDivElement>(null);
-  const [copied, setCopied] = useState(false);
+  const { copied, markCopied } = useCopyFeedback(300);
 
   // 关闭：点击外部或 Escape
   useEffect(() => {
@@ -57,8 +59,7 @@ export function ProjectActionsMenu({
   const handleCopy = () => {
     if (!navigator.clipboard) return;
     navigator.clipboard.writeText(project.displayPath).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 300);
+      markCopied();
     }).catch(() => {/* 静默降级 */});
   };
 
@@ -94,13 +95,15 @@ export function ProjectActionsMenu({
           {t("设置别名")}</button>
       )}
 
-      {/* 所有本地会话源均支持删除会话数据 */}
+      {/* 只读数据源（Antigravity）不支持删除，其余本地会话源均支持删除会话数据 */}
+      {sourceSupportsDelete(source) && (
       <button
         onClick={() => { onDelete(project); onClose(); }}
         className="w-full text-left px-3 py-2 text-sm text-destructive hover:bg-destructive/10 transition-colors flex items-center gap-2"
       >
         <Trash2 className="w-3.5 h-3.5" />
         {t("删除会话数据")}</button>
+      )}
 
     </div>,
     document.body

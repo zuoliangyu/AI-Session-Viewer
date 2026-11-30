@@ -18,6 +18,8 @@ import { useShallow } from "zustand/react/shallow";
 import { buildSessionMessageUrl } from "../../services/messageNavigation";
 import { EmptyState } from "../common/StateViews";
 import { TagLoadError } from "../common/TagLoadError";
+import { getAssistantName } from "../../utils/sources";
+import { useKeyedCopyFeedback } from "../../hooks/useCopyFeedback";
 
 type SearchMode = "messages" | "sessions";
 type SearchScope = "all" | "content" | "session" | "tags";
@@ -50,23 +52,14 @@ export function SearchPage() {
   const [query, setQuery] = useState(() => useAppStore.getState().searchQuery);
   const [searchMode, setSearchMode] = useState<SearchMode>("messages");
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
-  const [copiedFilePath, setCopiedFilePath] = useState<string | null>(null);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { copiedKey: copiedFilePath, markCopied: markFilePathCopied } = useKeyedCopyFeedback<string>(2000);
 
   const handleCopySessionName = (e: React.MouseEvent, filePath: string, name: string) => {
     e.preventDefault();
     e.stopPropagation();
     navigator.clipboard.writeText(name);
-    setCopiedFilePath(filePath);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopiedFilePath(null), 2000);
+    markFilePathCopied(filePath);
   };
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    };
-  }, []);
 
   useEffect(() => {
     void loadCrossProjectTags();
@@ -129,7 +122,7 @@ export function SearchPage() {
     if (role === "tool") return "Tool";
     if (role === "session") return t("会话名");
     if (role === "tag") return t("标签");
-    return source === "codex" ? "Codex" : source === "grok" ? "Grok" : source === "omp" ? "Oh My Pi" : "Claude";
+    return getAssistantName(source);
   };
 
   const allGlobalTags = useMemo(() => {

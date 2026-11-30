@@ -20,6 +20,7 @@ import type { ProjectEntry, SessionIndexEntry } from "../../types";
 import { formatDateTime } from "../../utils/dateTime";
 import { useShallow } from "zustand/react/shallow";
 import { EscapeToClose } from "../common/EscapeToClose";
+import { sourceSupportsDelete } from "../layout/sourceOptions";
 
 type CleanupGroup = {
   project: ProjectEntry;
@@ -253,6 +254,13 @@ export function InvalidItemsPage() {
 
   useEffect(() => {
     void loadProjects();
+    // Read-only sources (Antigravity) cannot delete anything, so skip the scan.
+    if (!sourceSupportsDelete(source)) {
+      reloadEpochRef.current++;
+      setGroups([]);
+      setSelectedKeys(new Set());
+      return;
+    }
     void reload();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [source]);
@@ -428,6 +436,20 @@ export function InvalidItemsPage() {
       setDeleting(false);
     }
   };
+
+  if (!sourceSupportsDelete(source)) {
+    return (
+      <div className="workspace-page space-y-4">
+        <div className="flex items-center gap-2">
+          <FolderX className="w-6 h-6 text-warning" />
+          <h1 className="workspace-page-title">{t("无效项目 / 无效会话")}</h1>
+        </div>
+        <p className="text-sm text-muted-foreground max-w-3xl">
+          {t("当前数据源为只读，不支持删除会话或项目，因此无需清理无效项。")}
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="workspace-page space-y-4">

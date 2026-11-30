@@ -27,9 +27,16 @@ assert.match(
   "Claude chat must pass `--` before the prompt",
 );
 for (const [name, source] of [["Web", webChat], ["Desktop", desktopChat]]) {
-  assert.match(source, /chat_cli::claude_print_args\(/, `${name} chat must build Claude args via chat_cli`);
-  assert.match(source, /chat_cli::apply_cli_env\(/, `${name} chat must use the shared CLI environment`);
+  assert.match(source, /chat_cli::run_claude_turn\(/, `${name} chat must run Claude turns via chat_cli`);
+  assert.match(source, /chat_cli::run_codex_turn\(/, `${name} chat must run Codex turns via chat_cli`);
+  assert.doesNotMatch(source, /Command::new\(/, `${name} chat must not spawn CLI processes itself`);
 }
+// The shared turn runner builds the Claude process from the shared args and
+// the whitelisted environment.
+const claudeTurn = chatCli.match(/pub async fn run_claude_turn[\s\S]*?\n}\n/)?.[0] ?? "";
+assert.match(claudeTurn, /claude_print_args\(/, "Claude turns must build args via claude_print_args");
+assert.match(claudeTurn, /apply_cli_env\(/, "Claude turns must use the shared CLI environment");
+assert.match(claudeTurn, /CREATE_NO_WINDOW/, "Claude turns must not open a console window on Windows");
 assert.match(chatCli, /cmd\.env_clear\(\);/, "Chat CLIs must start from a cleared, whitelisted environment");
 
 // In-app chat only drives the local Claude / Codex CLIs.

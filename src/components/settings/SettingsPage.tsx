@@ -1,7 +1,7 @@
 import { t, getLanguage, setLanguage } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
 import { useEffect, useState, useMemo } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
 import { useChatStore } from "../../stores/chatStore";
 import { api } from "../../services/api";
@@ -30,10 +30,11 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 
-import { SOURCE_OPTIONS, readHiddenSources, writeHiddenSources, HIDDEN_SOURCES_CHANGED, type SessionSource } from "../layout/sourceOptions";
 import { PageHeader } from "../common/PageHeader";
-import { BookOpen, CircleDollarSign, Info, MessageSquare, RefreshCcw, SlidersHorizontal } from "lucide-react";
+import { BookOpen, CircleDollarSign, Info, LayoutGrid, MessageSquare, Monitor, Moon, RefreshCcw, SlidersHorizontal, Sun } from "lucide-react";
+import { useTheme } from "../../hooks/useTheme";
 import { PricingSettingsTab } from "./PricingSettings";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 declare const __IS_TAURI__: boolean;
 declare const __APP_VERSION__: string;
@@ -64,13 +65,6 @@ export function SettingsPage() {
   ];
   const requested = searchParams.get("section") as SettingsSection | null;
   const section: SettingsSection = sections.some((item) => item.id === requested) ? requested! : "general";
-
-  const [hiddenSources, setHiddenSources] = useState<SessionSource[]>(readHiddenSources);
-  useEffect(() => {
-    const update = () => setHiddenSources(readHiddenSources());
-    window.addEventListener(HIDDEN_SOURCES_CHANGED, update);
-    return () => window.removeEventListener(HIDDEN_SOURCES_CHANGED, update);
-  }, []);
 
   return (
     <div className="workspace-page">
@@ -104,7 +98,8 @@ export function SettingsPage() {
         <section>
           <h3 className="font-medium mb-1.5">{t("侧边栏")}</h3>
           <ul className="list-disc list-inside space-y-1 text-muted-foreground">
-            <li>{t("通过侧边栏顶部的纵向列表切换 Claude / Codex / Grok / Oh My Pi")}</li>
+            <li>{t("通过侧边栏顶部的纵向列表切换 Claude / Codex / Grok / Oh My Pi / Gemini / Antigravity")}</li>
+            <li>{t("Gemini 与 Antigravity 为只读数据源：不支持应用内对话、分叉与会话迁移；Antigravity 不支持删除，只有 CLI 会话支持续聊")}</li>
             <li>{t("在显示设置中选择侧栏显示哪些 Agent；工具与管理位于侧栏底部")}</li>
             <li>{t("项目列表点击进入对应项目的会话列表")}</li>
             <li>{t("快捷入口：全局搜索、使用统计、无效项管理、回收站")}</li>
@@ -188,7 +183,7 @@ export function SettingsPage() {
         </button>
       </div>
           ) : (
-            <DisplaySettingsTab hiddenSources={hiddenSources} onHiddenSourcesChange={(next) => { writeHiddenSources(next); }} />
+            <DisplaySettingsTab />
           )}
         </section>
       </div>
@@ -196,18 +191,41 @@ export function SettingsPage() {
   );
 }
 
-function DisplaySettingsTab({ hiddenSources, onHiddenSourcesChange }: {
-  hiddenSources: SessionSource[];
-  onHiddenSourcesChange: (next: SessionSource[]) => void;
-}) {
+function DisplaySettingsTab() {
   const { t } = useTranslation();
+  const navigate = useNavigate();
   const timeZone = useAppStore((state) => state.timeZone);
   const setTimeZone = useAppStore((state) => state.setTimeZone);
   const systemTimeZone = useMemo(getSystemTimeZone, []);
   const timeZones = useMemo(getSupportedTimeZones, []);
+  const { theme, setTheme } = useTheme();
+  const themeOptions = [
+    { value: "light" as const, label: t("亮色模式"), icon: Sun },
+    { value: "system" as const, label: t("跟随系统"), icon: Monitor },
+    { value: "dark" as const, label: t("暗色模式"), icon: Moon },
+  ];
 
   return (
     <div className="p-4 space-y-3 text-sm">
+      <div className="space-y-1.5 border-b border-border pb-4">
+        <span className="font-medium text-foreground">{t("主题")}</span>
+        <div role="radiogroup" aria-label={t("主题")} className="flex w-fit gap-0.5 rounded-md bg-muted p-0.5">
+          {themeOptions.map(({ value, label, icon: Icon }) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={theme === value}
+              onClick={() => setTheme(value)}
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs transition-colors ${
+                theme === value ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />{label}
+            </button>
+          ))}
+        </div>
+      </div>
       <label className="block space-y-1.5 border-b border-border pb-4">
         <span className="font-medium text-foreground">{t("界面语言 / Language")}</span>
         <select
@@ -220,14 +238,13 @@ function DisplaySettingsTab({ hiddenSources, onHiddenSourcesChange }: {
         </select>
         <span className="block text-xs text-muted-foreground">{t("默认使用中文，语言选择会自动保存。")}</span>
       </label>
-      <fieldset className="space-y-2 border-b border-border pb-4">
-        <legend className="mb-2 font-medium">{t("侧栏显示的 Agent")}</legend>
-        <p className="text-xs text-muted-foreground">{t("隐藏不常用的来源，至少保留一个。隐藏不会删除会话数据。")}</p>
-        {SOURCE_OPTIONS.map((option) => <label key={option.id} className="flex items-center justify-between gap-3 rounded px-1 py-1">
-          <span>{option.label}</span>
-          <input type="checkbox" className="accent-primary" checked={!hiddenSources.includes(option.id)} disabled={!hiddenSources.includes(option.id) && hiddenSources.length === SOURCE_OPTIONS.length - 1} onChange={(event) => onHiddenSourcesChange(event.target.checked ? hiddenSources.filter((id) => id !== option.id) : [...hiddenSources, option.id])} />
-        </label>)}
-      </fieldset>
+      <div className="space-y-2 border-b border-border pb-4">
+        <div className="font-medium">{t("侧栏显示的 Agent")}</div>
+        <p className="text-xs text-muted-foreground">{t("在「应用」页面选择侧栏显示的来源，并查看各来源的会话目录。")}</p>
+        <button type="button" className="toolbar-button" onClick={() => navigate("/apps")}>
+          <LayoutGrid className="h-3.5 w-3.5" />{t("打开应用页面")}
+        </button>
+      </div>
       <label className="block space-y-1.5">
         <span className="font-medium text-foreground">{t("时区")}</span>
         <select
@@ -668,15 +685,14 @@ const INSTALL_HINTS: Record<InstallMethod, { label: string; paths: string[]; tip
 
 function CopyCommandLine({ cmd }: { cmd: string }) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
+  const { copied, markCopied } = useCopyFeedback(1500);
   return (
     <div className="flex items-center gap-1.5 bg-muted/60 rounded px-2 py-1">
       <code className="flex-1 text-[11px] font-mono text-foreground select-all">{cmd}</code>
       <button
         onClick={() => {
           navigator.clipboard.writeText(cmd);
-          setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
+          markCopied();
         }}
         className="shrink-0 text-muted-foreground hover:text-foreground transition-colors"
         title={t("复制")}

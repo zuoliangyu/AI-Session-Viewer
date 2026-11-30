@@ -61,6 +61,10 @@ const SettingsPage = lazy(async () => {
   const module = await import("./components/settings/SettingsPage");
   return { default: module.SettingsPage };
 });
+const AppsPage = lazy(async () => {
+  const module = await import("./components/apps/AppsPage");
+  return { default: module.AppsPage };
+});
 const SkillsPage = lazy(async () => {
   const module = await import("./components/skills/SkillsPage");
   return { default: module.SkillsPage };
@@ -124,6 +128,14 @@ function App() {
           element={
             <LazyRoute>
               <SearchPage />
+            </LazyRoute>
+          }
+        />
+        <Route
+          path="/apps"
+          element={
+            <LazyRoute>
+              <AppsPage />
             </LazyRoute>
           }
         />

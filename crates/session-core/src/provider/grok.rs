@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -11,27 +11,21 @@ use crate::models::message::{
     DisplayContentBlock, DisplayMessage, PaginatedMessages, RangeMessages,
 };
 use crate::models::project::ProjectEntry;
-use crate::models::session::{SessionIndexEntry, SessionStatus};
-use crate::state::file_modified_key;
+use crate::models::session::SessionIndexEntry;
+use crate::state::FileSignature;
+
+use super::common::{
+    first_user_prompt, group_projects, invalid_only, project_short_name, recycle_project_group,
+    status_for, text_message_count, ProjectLabel, SnapshotCache,
+};
 
 const CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 const UNROOTED_PROJECT: &str = "<grok-unrooted>";
-const DISK_CACHE_VERSION: u32 = 2;
+/// v3: the shared `SnapshotCache` layout with `FileSignature` pairs.
+const DISK_CACHE_VERSION: u32 = 3;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct GrokDiskCache {
-    version: u32,
-    sessions_by_dir: HashMap<String, CachedGrokSession>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct CachedGrokSession {
-    summary_modified_key: u64,
-    history_modified_key: u64,
-    entry: SessionIndexEntry,
-}
+/// Session directory → its entry, signed by (summary, history).
+type GrokDiskCache = SnapshotCache<(FileSignature, FileSignature), SessionIndexEntry>;
 
 fn sessions_cache() -> &'static Mutex<Option<GrokDiskCache>> {
     static CACHE: OnceLock<Mutex<Option<GrokDiskCache>>> = OnceLock::new();
@@ -39,41 +33,19 @@ fn sessions_cache() -> &'static Mutex<Option<GrokDiskCache>> {
 }
 
 fn disk_cache_path() -> Option<PathBuf> {
-    let dir = dirs::config_dir()?.join("ai-session-viewer");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("grok-list-cache.json"))
+    crate::app_dir::cache_file("grok-list-cache.json")
 }
 
 fn read_disk_cache() -> GrokDiskCache {
-    let Some(path) = disk_cache_path() else {
-        return GrokDiskCache::default();
-    };
-    let Ok(content) = fs::read_to_string(path) else {
-        return GrokDiskCache::default();
-    };
-    let Ok(cache) = serde_json::from_str::<GrokDiskCache>(&content) else {
-        return GrokDiskCache::default();
-    };
-    if cache.version == DISK_CACHE_VERSION {
-        cache
-    } else {
-        GrokDiskCache::default()
-    }
+    disk_cache_path()
+        .and_then(|path| crate::app_dir::read_json_cache::<GrokDiskCache>(&path))
+        .filter(|cache| cache.version == DISK_CACHE_VERSION)
+        .unwrap_or_default()
 }
 
 fn save_disk_cache(cache: &GrokDiskCache) {
-    let Some(path) = disk_cache_path() else {
-        return;
-    };
-    let Ok(json) = serde_json::to_string(cache) else {
-        return;
-    };
-    let tmp_path = path.with_extension("json.tmp");
-    if fs::write(&tmp_path, json).is_err() {
-        return;
-    }
-    if fs::rename(&tmp_path, &path).is_err() && fs::copy(&tmp_path, &path).is_ok() {
-        let _ = fs::remove_file(tmp_path);
+    if let Some(path) = disk_cache_path() {
+        let _ = crate::app_dir::write_json_cache(&path, cache);
     }
 }
 
@@ -235,24 +207,6 @@ pub(crate) fn parse_navigation_messages(
     Ok(messages)
 }
 
-fn text_message_count(messages: &[DisplayMessage]) -> u32 {
-    messages
-        .iter()
-        .filter(|message| {
-            message
-                .content
-                .iter()
-                .any(|block| matches!(block, DisplayContentBlock::Text { .. }))
-        })
-        .count() as u32
-}
-
-pub fn count_messages(path: &Path) -> u32 {
-    parse_all_messages(path)
-        .map(|messages| text_message_count(&messages))
-        .unwrap_or(0)
-}
-
 fn session_entry(dir: &Path) -> Option<SessionIndexEntry> {
     let summary: Value =
         serde_json::from_str(&fs::read_to_string(dir.join("summary.json")).ok()?).ok()?;
@@ -266,15 +220,7 @@ fn session_entry(dir: &Path) -> Option<SessionIndexEntry> {
 
     let messages = parse_all_messages(&file_path).unwrap_or_default();
     let message_count = text_message_count(&messages);
-    let first_prompt = messages.iter().find_map(|message| {
-        if message.role != "user" {
-            return None;
-        }
-        message.content.iter().find_map(|block| match block {
-            DisplayContentBlock::Text { text } => Some(text.chars().take(200).collect()),
-            _ => None,
-        })
-    });
+    let first_prompt = first_user_prompt(&messages);
 
     Some(SessionIndexEntry {
         source: "grok".to_string(),
@@ -306,87 +252,39 @@ fn session_entry(dir: &Path) -> Option<SessionIndexEntry> {
         cli_version: None,
         alias: None,
         tags: None,
-        status: if message_count == 0 {
-            SessionStatus::Empty
-        } else {
-            SessionStatus::Valid
-        },
+        status: status_for(message_count),
     })
 }
 
-fn session_modified_keys(dir: &Path) -> Option<(u64, u64)> {
+/// Both files of a session directory: a changed title (summary) or a new
+/// message (history) rescans it.
+fn session_signature(dir: &Path) -> Option<(FileSignature, FileSignature)> {
     Some((
-        file_modified_key(&dir.join("summary.json")).ok()?,
-        file_modified_key(&dir.join(CHAT_HISTORY_FILE)).ok()?,
+        FileSignature::of(&dir.join("summary.json"))?,
+        FileSignature::of(&dir.join(CHAT_HISTORY_FILE))?,
     ))
 }
 
-fn cached_session_for_dir(dir: &Path) -> Option<CachedGrokSession> {
-    let entry = session_entry(dir)?;
-    let (summary_modified_key, history_modified_key) = session_modified_keys(dir)?;
-    Some(CachedGrokSession {
-        summary_modified_key,
-        history_modified_key,
-        entry,
-    })
-}
-
-fn reconcile_sessions_cache_with<F>(
-    mut cache: GrokDiskCache,
+fn reconcile_sessions_cache_with(
+    cache: &mut GrokDiskCache,
     dirs: Vec<PathBuf>,
-    mut scan: F,
-) -> (GrokDiskCache, bool)
-where
-    F: FnMut(&Path) -> Option<CachedGrokSession>,
-{
-    let mut cached_by_dir = std::mem::take(&mut cache.sessions_by_dir);
-    let mut sessions_by_dir = HashMap::with_capacity(dirs.len());
-    let mut changed = cache.version != DISK_CACHE_VERSION;
-    cache.version = DISK_CACHE_VERSION;
-
-    for dir in dirs {
-        let key = dir.to_string_lossy().into_owned();
-        let modified_keys = session_modified_keys(&dir);
-        match (cached_by_dir.remove(&key), modified_keys) {
-            (Some(cached), Some((summary_key, history_key)))
-                if cached.summary_modified_key == summary_key
-                    && cached.history_modified_key == history_key =>
-            {
-                sessions_by_dir.insert(key, cached);
-            }
-            _ => {
-                changed = true;
-                if let Some(session) = scan(&dir) {
-                    sessions_by_dir.insert(key, session);
-                }
-            }
-        }
-    }
-
-    if !cached_by_dir.is_empty() {
-        changed = true;
-    }
-    cache.sessions_by_dir = sessions_by_dir;
-    (cache, changed)
+    scan: impl FnMut(&Path) -> Option<SessionIndexEntry>,
+) -> bool {
+    cache.reconcile(DISK_CACHE_VERSION, dirs, session_signature, scan)
 }
 
-fn reconcile_sessions_cache(cache: GrokDiskCache, dirs: Vec<PathBuf>) -> (GrokDiskCache, bool) {
-    reconcile_sessions_cache_with(cache, dirs, cached_session_for_dir)
+fn reconcile_sessions_cache(cache: &mut GrokDiskCache, dirs: Vec<PathBuf>) -> bool {
+    reconcile_sessions_cache_with(cache, dirs, session_entry)
 }
 
 fn sessions_from_cache(cache: &GrokDiskCache) -> Vec<SessionIndexEntry> {
-    cache
-        .sessions_by_dir
-        .values()
-        .map(|cached| cached.entry.clone())
-        .collect()
+    cache.values().cloned().collect()
 }
 
 fn load_all_sessions() -> Vec<SessionIndexEntry> {
     let mut state = sessions_cache().lock();
-    let base = state.take().unwrap_or_else(read_disk_cache);
-    let (cache, changed) = reconcile_sessions_cache(base, session_dirs());
-    if changed {
+    let mut cache = state.take().unwrap_or_else(read_disk_cache);
+    if reconcile_sessions_cache(&mut cache, session_dirs()) {
         save_disk_cache(&cache);
     }
     let sessions = sessions_from_cache(&cache);
@@ -395,7 +293,8 @@ fn load_all_sessions() -> Vec<SessionIndexEntry> {
 }
 
 fn rebuild_all_sessions() -> Vec<SessionIndexEntry> {
-    let (cache, _) = reconcile_sessions_cache(GrokDiskCache::default(), session_dirs());
+    let mut cache = GrokDiskCache::default();
+    reconcile_sessions_cache(&mut cache, session_dirs());
     save_disk_cache(&cache);
     let sessions = sessions_from_cache(&cache);
     *sessions_cache().lock() = Some(cache);
@@ -403,48 +302,18 @@ fn rebuild_all_sessions() -> Vec<SessionIndexEntry> {
 }
 
 fn projects_from_sessions(sessions: Vec<SessionIndexEntry>) -> Vec<ProjectEntry> {
-    let mut grouped: BTreeMap<String, Vec<SessionIndexEntry>> = BTreeMap::new();
-    for entry in sessions {
-        grouped
-            .entry(
-                entry
-                    .cwd
-                    .clone()
-                    .unwrap_or_else(|| UNROOTED_PROJECT.to_string()),
-            )
-            .or_default()
-            .push(entry);
-    }
-
-    grouped
-        .into_iter()
-        .map(|(id, sessions)| {
-            let short_name = Path::new(&id)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or(&id)
-                .to_string();
-            ProjectEntry {
-                source: "grok".to_string(),
-                id: id.clone(),
-                display_path: id.clone(),
-                short_name,
-                session_count: sessions
-                    .iter()
-                    .filter(|session| session.status == SessionStatus::Valid)
-                    .count(),
-                last_modified: sessions
-                    .iter()
-                    .filter_map(|session| session.modified.clone())
-                    .max(),
-                model_provider: None,
-                alias: None,
-                path_exists: Path::new(&id).exists(),
-                is_virtual: id == UNROOTED_PROJECT,
+    group_projects(
+        "grok",
+        sessions,
+        |entry| Some(entry.cwd.clone().unwrap_or_else(|| UNROOTED_PROJECT.to_string())),
+        |id, _| {
+            if id == UNROOTED_PROJECT {
+                ProjectLabel::virtual_bucket(id, id)
+            } else {
+                ProjectLabel::directory(id)
             }
-        })
-        .collect()
+        },
+    )
 }
 
 pub fn get_projects() -> Result<Vec<ProjectEntry>, String> {
@@ -497,11 +366,7 @@ pub fn invalidate_paths(paths: &[PathBuf]) {
             return;
         };
         for dir in changed_dirs {
-            let key = dir.to_string_lossy().into_owned();
-            cache.sessions_by_dir.remove(&key);
-            if let Some(session) = cached_session_for_dir(&dir) {
-                cache.sessions_by_dir.insert(key, session);
-            }
+            cache.refresh(&dir, session_signature, session_entry);
         }
         cache.clone()
     };
@@ -524,10 +389,7 @@ pub fn refresh_sessions_cache(project_id: &str) -> Result<Vec<SessionIndexEntry>
 }
 
 pub fn get_invalid_sessions(project_id: &str) -> Result<Vec<SessionIndexEntry>, String> {
-    Ok(get_sessions(project_id)?
-        .into_iter()
-        .filter(|session| session.status != SessionStatus::Valid)
-        .collect())
+    Ok(invalid_only(get_sessions(project_id)?))
 }
 
 pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, String> {
@@ -535,49 +397,19 @@ pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, S
         return Err("Invalid project id".to_string());
     }
 
-    let sessions = get_sessions(project_id)?;
-    let project_name = Path::new(project_id)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(project_id)
-        .to_string();
     // Each Grok session is its own directory; recycle the whole project as
     // one grouped entry instead of one row per session directory.
-    let mut session_dirs = Vec::new();
-    let mut session_ids = Vec::new();
-    for session in &sessions {
-        let path = Path::new(&session.file_path);
-        if !path.exists() {
-            continue;
-        }
-        let Some(session_dir) = path.parent() else {
-            continue;
-        };
-        session_dirs.push(session_dir.to_path_buf());
-        session_ids.push(session.session_id.clone());
-    }
-    let sessions_deleted = session_ids.len();
-    if sessions_deleted > 0 {
-        crate::recyclebin::move_group_to_recyclebin(
-            &session_dirs,
-            "grok",
-            project_id,
-            None,
-            Some(project_name),
-        )?;
-        for session_id in &session_ids {
-            let _ = crate::metadata::remove_session_meta("grok", project_id, session_id);
-        }
-    }
-
+    let sessions = get_sessions(project_id)?
+        .into_iter()
+        .filter(|session| Path::new(&session.file_path).exists())
+        .filter_map(|session| {
+            let dir = Path::new(&session.file_path).parent()?.to_path_buf();
+            Some((vec![dir], session.session_id))
+        })
+        .collect();
+    let result = recycle_project_group("grok", project_id, project_short_name(project_id), sessions);
     invalidate_sessions_cache();
-
-    Ok(super::claude::DeleteResult {
-        sessions_deleted,
-        config_cleaned: false,
-        bookmarks_removed: 0,
-    })
+    result
 }
 
 pub fn parse_session_messages(
@@ -586,25 +418,7 @@ pub fn parse_session_messages(
     page_size: usize,
     from_end: bool,
 ) -> Result<PaginatedMessages, String> {
-    let all = parse_all_messages(path)?;
-    let total = all.len();
-    let (start, end) = if from_end {
-        (
-            total.saturating_sub((page + 1).saturating_mul(page_size)),
-            total.saturating_sub(page.saturating_mul(page_size)),
-        )
-    } else {
-        let start = page.saturating_mul(page_size).min(total);
-        (start, start.saturating_add(page_size).min(total))
-    };
-
-    Ok(PaginatedMessages {
-        messages: all[start..end].to_vec(),
-        total,
-        page,
-        page_size,
-        has_more: if from_end { start > 0 } else { end < total },
-    })
+    super::common::cached_page(path, page, page_size, from_end, parse_all_messages)
 }
 
 pub fn parse_messages_range(
@@ -612,16 +426,165 @@ pub fn parse_messages_range(
     start: usize,
     end: usize,
 ) -> Result<RangeMessages, String> {
-    let all = parse_all_messages(path)?;
-    let total = all.len();
-    let start = start.min(total);
-    let end = end.min(total).max(start);
-    Ok(RangeMessages {
-        messages: all[start..end].to_vec(),
-        total,
-        start,
-        end,
+    super::common::cached_range(path, start, end, parse_all_messages)
+}
+
+// ── Usage (cc-switch rules) ──
+
+const UPDATES_FILE: &str = "updates.jsonl";
+
+/// `sessions/` and `archived_sessions/` under the Grok home.
+pub(crate) fn usage_roots() -> Vec<PathBuf> {
+    let Some(sessions) = get_sessions_dir() else {
+        return Vec::new();
+    };
+    let archived = sessions.parent().map(|home| home.join("archived_sessions"));
+    std::iter::once(sessions).chain(archived).collect()
+}
+
+/// Project/session ids of a session directory, from its `summary.json`.
+fn usage_session_ref(dir: &Path) -> Option<crate::transcript_stats::SessionRef> {
+    let updates = dir.join(UPDATES_FILE);
+    if !updates.is_file() {
+        return None;
+    }
+    let info = fs::read_to_string(dir.join("summary.json"))
+        .ok()
+        .and_then(|content| serde_json::from_str::<Value>(&content).ok())
+        .and_then(|summary| summary.get("info").cloned());
+    let text = |key: &str| {
+        info.as_ref()
+            .and_then(|info| info.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+    };
+    Some(crate::transcript_stats::SessionRef {
+        project_id: text("cwd").unwrap_or_else(|| UNROOTED_PROJECT.to_string()),
+        session_id: text("id")
+            .or_else(|| dir.file_name()?.to_str().map(ToString::to_string))?,
+        file_path: dir.join(CHAT_HISTORY_FILE).to_string_lossy().into_owned(),
+        usage_paths: vec![updates],
     })
+}
+
+/// Every session (live or archived) that recorded usage.
+pub(crate) fn usage_sessions() -> Vec<crate::transcript_stats::SessionRef> {
+    usage_roots()
+        .iter()
+        .filter_map(|root| fs::read_dir(root).ok())
+        .flat_map(|projects| projects.flatten())
+        .filter_map(|project| fs::read_dir(project.path()).ok())
+        .flat_map(|sessions| sessions.flatten())
+        .filter_map(|session| usage_session_ref(&session.path()))
+        .collect()
+}
+
+pub(crate) fn usage_session_for_file(
+    chat_history: &Path,
+) -> Option<crate::transcript_stats::SessionRef> {
+    let mut session = usage_session_ref(chat_history.parent()?)?;
+    session.file_path = chat_history.to_string_lossy().into_owned();
+    Some(session)
+}
+
+/// Requests from a session's `updates.jsonl`. Each `turn_completed` event
+/// (`_x.ai/session/update`) carries that user prompt's own totals per model
+/// in `usage.modelUsage` — billed at face value, never diffed against the
+/// previous turn, and the next turn starts from zero. `inputTokens` includes
+/// `cachedReadTokens`; `reasoningTokens` is already inside `outputTokens`.
+/// The CLI's own cost (`costUsdTicks`, 1 tick = 1e-10 USD) is preferred; a
+/// re-written event for the same prompt and model replaces the earlier one.
+pub(crate) fn transcript_usage(
+    path: &Path,
+) -> Result<Vec<crate::transcript_stats::TranscriptUsage>, String> {
+    use crate::models::pricing::TokenCounts;
+    use crate::transcript_stats::TranscriptUsage;
+
+    let file = fs::File::open(path).map_err(|error| format!("Failed to open Grok usage: {error}"))?;
+    let mut usage: Vec<TranscriptUsage> = Vec::new();
+    let mut index_by_key: HashMap<(String, String), usize> = HashMap::new();
+
+    for (line_index, line) in BufReader::new(file).lines().enumerate() {
+        let Ok(line) = line else { continue };
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if record.get("method").and_then(Value::as_str) != Some("_x.ai/session/update") {
+            continue;
+        }
+        let update = record.get("params").and_then(|params| params.get("update"));
+        // Only turn totals; other updates that happen to carry usage would
+        // double-count a turn in progress.
+        let kind = update
+            .and_then(|update| update.get("sessionUpdate"))
+            .and_then(Value::as_str);
+        if kind.is_some_and(|kind| kind != "turn_completed") {
+            continue;
+        }
+        let Some(turn) = update
+            .and_then(|update| update.get("usage"))
+            .filter(|usage| usage.is_object())
+        else {
+            continue;
+        };
+        let Some(timestamp) = super::common::rfc3339_from_json(record.get("timestamp")) else {
+            continue;
+        };
+        let prompt = update
+            .and_then(|update| update.get("prompt_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map_or_else(|| format!("line{line_index}"), ToString::to_string);
+        let turn_partial = turn.get("costIsPartial").and_then(Value::as_bool).unwrap_or(false);
+
+        let mut per_model: Vec<(String, &Value)> = turn
+            .get("modelUsage")
+            .and_then(Value::as_object)
+            .map(|models| models.iter().map(|(model, counters)| (model.clone(), counters)).collect())
+            .unwrap_or_default();
+        if per_model.is_empty() {
+            per_model.push(("unknown".to_string(), turn));
+        }
+        per_model.sort_by(|left, right| left.0.cmp(&right.0));
+
+        for (model, counters) in per_model {
+            let number = |key: &str| counters.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let input = number("inputTokens");
+            let cached = number("cachedReadTokens").min(input);
+            let output = number("outputTokens");
+            if input == 0 && output == 0 {
+                continue;
+            }
+            let ticks = number("costUsdTicks");
+            let entry = TranscriptUsage {
+                message_uuid: None,
+                timestamp: timestamp.clone(),
+                tokens: TokenCounts {
+                    input: input - cached,
+                    cache_read: cached,
+                    output,
+                    ..TokenCounts::default()
+                },
+                reported_cost_usd: (ticks > 0).then(|| ticks as f64 / 1e10),
+                reported_cost_partial: turn_partial
+                    || counters.get("costIsPartial").and_then(Value::as_bool).unwrap_or(false),
+                duration_ms: Some(number("apiDurationMs")).filter(|ms| *ms > 0),
+                model: model.clone(),
+            };
+            match index_by_key.get(&(prompt.clone(), model.clone())) {
+                Some(&index) => usage[index] = entry,
+                None => {
+                    index_by_key.insert((prompt.clone(), model), usage.len());
+                    usage.push(entry);
+                }
+            }
+        }
+    }
+    Ok(usage)
 }
 
 #[cfg(test)]
@@ -669,7 +632,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(count_messages(&path), 2);
+        assert_eq!(text_message_count(&parse_all_messages(&path).unwrap()), 2);
         let page = parse_session_messages(&path, 0, 2, true).unwrap();
         assert_eq!(page.total, 3);
         assert_eq!(page.messages.len(), 2);
@@ -729,14 +692,14 @@ mod tests {
         write_session(&second, "second", r"C:\projects\second", Some("two"));
         let dirs = vec![first.clone(), second.clone()];
 
-        let (cache, changed) = reconcile_sessions_cache(GrokDiskCache::default(), dirs.clone());
-        assert!(changed);
-        assert_eq!(cache.sessions_by_dir.len(), 2);
+        let mut cache = GrokDiskCache::default();
+        assert!(reconcile_sessions_cache(&mut cache, dirs.clone()));
+        assert_eq!(cache.entries.len(), 2);
 
         let mut scans = 0;
-        let (cache, changed) = reconcile_sessions_cache_with(cache, dirs.clone(), |dir| {
+        let changed = reconcile_sessions_cache_with(&mut cache, dirs.clone(), |dir| {
             scans += 1;
-            cached_session_for_dir(dir)
+            session_entry(dir)
         });
         assert!(!changed);
         assert_eq!(scans, 0);
@@ -753,22 +716,64 @@ mod tests {
         .unwrap();
 
         scans = 0;
-        let (cache, changed) = reconcile_sessions_cache_with(cache, dirs, |dir| {
+        let changed = reconcile_sessions_cache_with(&mut cache, dirs, |dir| {
             scans += 1;
-            cached_session_for_dir(dir)
+            session_entry(dir)
         });
         assert!(changed);
         assert_eq!(scans, 1);
 
         fs::remove_dir_all(&second).unwrap();
         scans = 0;
-        let (cache, changed) = reconcile_sessions_cache_with(cache, vec![first], |dir| {
+        let changed = reconcile_sessions_cache_with(&mut cache, vec![first], |dir| {
             scans += 1;
-            cached_session_for_dir(dir)
+            session_entry(dir)
         });
         assert!(changed);
         assert_eq!(scans, 0);
-        assert_eq!(cache.sessions_by_dir.len(), 1);
+        assert_eq!(cache.entries.len(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn turn_completed_usage_is_billed_at_face_value_per_model() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("asv-grok-updates-{unique}.jsonl"));
+        let turn = |prompt: &str, input: u64, cached: u64, output: u64, ticks: u64| {
+            serde_json::json!({
+                "timestamp": 1_795_943_287,
+                "method": "_x.ai/session/update",
+                "params": {"update": {"sessionUpdate": "turn_completed", "prompt_id": prompt, "usage": {
+                    "modelUsage": {"grok-4.5-build": {
+                        "inputTokens": input, "outputTokens": output, "cachedReadTokens": cached,
+                        "reasoningTokens": 3, "apiDurationMs": 5342, "costUsdTicks": ticks
+                    }}
+                }}}
+            })
+        };
+        let rows = [
+            turn("p1", 16632, 0, 104, 338_880_000),
+            // Identical second turn: a second real request, not a snapshot.
+            turn("p2", 16632, 0, 104, 338_880_000),
+            serde_json::json!({"method": "_x.ai/session/update", "timestamp": 1_795_943_300,
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "usage": {"inputTokens": 9}}}}),
+            // A re-written event for p2 replaces the earlier one.
+            turn("p2", 20000, 4000, 200, 0),
+        ];
+        fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+
+        let usage = transcript_usage(&path).unwrap();
+        assert_eq!(usage.len(), 2);
+        assert_eq!(usage[0].model, "grok-4.5-build");
+        assert_eq!(usage[0].tokens.input, 16632);
+        assert!((usage[0].reported_cost_usd.unwrap() - 0.033888).abs() < 1e-12);
+        assert_eq!(usage[0].duration_ms, Some(5342));
+        assert_eq!(usage[0].timestamp, "2026-11-29T09:08:07.000Z");
+        assert_eq!((usage[1].tokens.input, usage[1].tokens.cache_read), (16000, 4000));
+        assert_eq!(usage[1].reported_cost_usd, None);
+        fs::remove_file(path).unwrap();
     }
 }

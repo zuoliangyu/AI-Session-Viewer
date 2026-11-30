@@ -17,6 +17,7 @@ import type {
 } from "../types";
 import { api } from "../services/api";
 import { getSystemTimeZone, normalizeTimeZone } from "../utils/dateTime";
+import { isSessionSource, type SessionSource } from "../utils/sources";
 import {
   PERF_DIAGNOSTICS_ENABLED,
   getMessagesPerfFields,
@@ -119,15 +120,14 @@ interface TracedMessageResult<T extends PaginatedMessages | RangeMessages> {
   responseAt: number;
 }
 
-type SessionSourceId = "claude" | "codex" | "grok" | "omp";
 const SOURCE_STORAGE_KEY = "asv.source";
 
-/** Restore the last active source so reloading a Codex/Grok/OMP page doesn't
- *  fall back to Claude and look the session up in the wrong directory. */
-function readStoredSource(): SessionSourceId {
+/** Restore the last active source so reloading a Codex/Grok/OMP/Gemini/Antigravity
+ *  page doesn't fall back to Claude and look the session up in the wrong directory. */
+function readStoredSource(): SessionSource {
   try {
     const stored = localStorage.getItem(SOURCE_STORAGE_KEY);
-    if (stored === "claude" || stored === "codex" || stored === "grok" || stored === "omp") return stored;
+    if (isSessionSource(stored)) return stored;
   } catch {
     // storage unavailable
   }
@@ -346,8 +346,8 @@ function requestInitialMessages(
 
 interface AppState {
   // Source
-  source: "claude" | "codex" | "grok" | "omp";
-  setSource: (s: "claude" | "codex" | "grok" | "omp") => void;
+  source: SessionSource;
+  setSource: (s: SessionSource) => void;
 
   // Display settings
   showTimestamp: boolean;

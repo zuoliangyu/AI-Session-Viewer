@@ -63,16 +63,28 @@ Cargo Workspace 包含三个 crate：
 - Web 模式：`webApi.ts`（HTTP fetch + WebSocket）
 - 统一入口：`api.ts`（动态 import）
 
-### 四数据源模式
+### 多数据源模式
 
-会话 API 接收 `source` 参数（`"claude" | "codex" | "grok" | "omp"`），调度到对应 `provider/`：
+会话 API 接收 `source` 参数（`"claude" | "codex" | "grok" | "omp" | "gemini" | "antigravity"`），调度到对应 `provider/`：
 
 - `provider/claude.rs` — 读取 `~/.claude/projects/{encoded-path}/`（sessions-index.json + *.jsonl）
 - `provider/codex.rs` — 读取 `~/.codex/sessions/{year}/{month}/{day}/rollout-*.jsonl`
 - `provider/grok.rs` — 读取 `$GROK_HOME/sessions/` 或 `~/.grok/sessions/` 下的 `summary.json` + `chat_history.jsonl`
 - `provider/omp.rs` — 读取 Oh My Pi 默认或命名 profile 的 session JSONL；Linux/macOS 支持已初始化的 `$XDG_DATA_HOME/omp/`，`PI_CODING_AGENT_DIR` 仅覆盖默认 profile 的非 XDG agent 目录
+- `provider/gemini.rs` — 读取 `~/.gemini/tmp/<项目>/chats/session-*.jsonl`（兼容旧版 `.json`），项目根取自 `.project_root` 或 `~/.gemini/projects.json`
+- `provider/antigravity.rs` — 读取 `~/.gemini/antigravity{,-cli,-ide,-acp}/brain/<id>/.system_generated/logs/transcript_full.jsonl`；标题/工作区来自只读打开的 `conversation_summaries.db`、`annotations/*.pbtxt` 与 CLI `history.jsonl`
 
-四个 provider 解析为共享的 `models/` 类型（`ProjectEntry`、`SessionIndexEntry`、`DisplayMessage`）。Grok 接入本地会话浏览、搜索、导出、删除/回收站、恢复和文件监听；Oh My Pi 在此基础上还支持应用内 CLI 续聊。Token 统计仍仅支持 Claude/Codex，Provider 同步仍仅支持已有的 Claude/Codex 能力。
+所有 provider 解析为共享的 `models/` 类型（`ProjectEntry`、`SessionIndexEntry`、`DisplayMessage`）。Grok 接入本地会话浏览、搜索、导出、删除/回收站、恢复和文件监听；Oh My Pi 在此基础上还支持应用内 CLI 续聊。Gemini CLI 与 Antigravity 是只读来源：不进入 `SessionSourceKind`（因此 fork / transfer 天然拒绝），路径校验在 `paths::validate_session_file` 中单独处理；Antigravity 不支持删除，续聊（`agy --resume`）仅限 `antigravity-cli/brain/` 下的 CLI 会话（`sources::ensure_resumable` / 前端 `sessionSupportsResume`）。Token 统计口径对齐 cc-switch：Claude 走 `stats.rs`（按 `message.id` 全局去重、扫子代理目录），Codex 走 `provider/codex.rs` 的 usage_cache（含 `.jsonl.zst`、archived、重复快照与 fork 重放前缀处理），Gemini / Antigravity / Grok / Oh My Pi 走 `transcript_stats.rs` 的 `BACKENDS` 表（各 provider 提供 `usage_sessions` / `usage_session_for_file` / `transcript_usage`）。Provider 同步仍仅支持已有的 Claude/Codex 能力。
+
+**新增或修改按数据源分发的逻辑时，只改 session-core 一处：**
+
+- `sources.rs` — `Source` 枚举与统一入口（项目/会话列表、删除与归属校验、元数据、消息分页、缓存失效、续聊命令）。Tauri `commands/*` 与 Web `routes/*` 只做传输，不再各自 `match source`。
+- `provider/common.rs` — 只读型 provider 共用：`group_projects`、`recycle_project_group`、`cached_page/cached_range`、`SnapshotCache`、截断与短名工具、zstd 多帧解码。
+- `stats.rs` — `summarise_records` / `project_costs_from_records` 是所有来源共用的汇总。
+- `watcher_batch.rs` — 两端文件监听共用的根目录表与失效分发。
+- `chat_cli.rs` — 两端应用内对话共用的 `run_claude_turn` / `run_codex_turn`，前端各自实现 `ChatSink`。
+- `app_dir.rs` — 磁盘缓存的读写（`cache_file` / `read_json_cache` / `write_json_cache`）；`state::FileSignature` 是统一的文件签名。
+- 前端：数据源 id、名称、能力判断在不含 JSX 的 `src/utils/sources.ts`（`appStore` 与检查脚本依赖它不引入组件），图标在 `components/layout/sourceOptions.ts`。
 
 ### 前端 → 后端通信
 

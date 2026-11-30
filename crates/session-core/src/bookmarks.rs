@@ -33,9 +33,10 @@ pub struct Bookmark {
     pub created_at: String,
 }
 
-fn bookmarks_path() -> Result<PathBuf, String> {
-    let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
-    Ok(home.join(".session-viewer-bookmarks.json"))
+pub(crate) fn bookmarks_path() -> Result<PathBuf, String> {
+    crate::app_dir::get_app_dir()
+        .map(|dir| dir.join(crate::legacy_migration::BOOKMARKS_FILE))
+        .ok_or_else(|| "Cannot determine app data directory".to_string())
 }
 
 pub fn load_bookmarks() -> Result<BookmarksFile, String> {

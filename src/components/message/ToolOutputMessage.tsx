@@ -3,10 +3,11 @@ import { useTranslation } from "react-i18next";
 import { memo, useMemo, useState } from "react";
 import type { DisplayMessage } from "../../types";
 import { Terminal, ChevronDown, ChevronRight, Code, FileText, Copy, Check } from "lucide-react";
-import { formatTime, stripAnsi, copyTextToClipboard } from "./utils";
+import { formatTime, stripAnsi } from "./utils";
 import { MarkdownContent } from "./MarkdownContent";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { useAppStore } from "../../stores/appStore";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 interface Props {
   message: DisplayMessage;
@@ -31,7 +32,7 @@ function OutputBlock({
   const isLong = content.length > COLLAPSE_THRESHOLD;
   const { expanded, setExpanded } = useExpandAllControl(!isLong);
   const [viewMode, setViewMode] = useState<"source" | "md">("source");
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFeedback();
   const displayContent = useMemo(
     () => (content.length > 10000 ? content.slice(0, 10000) + "\n... (truncated)" : content),
     [content]
@@ -46,11 +47,7 @@ function OutputBlock({
     e.stopPropagation();
     if (!content) return;
     // Copy the full unstripped content to avoid silently dropping lines.
-    const ok = await copyTextToClipboard(content);
-    if (ok) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
-    }
+    await copy(content);
   };
 
   return (

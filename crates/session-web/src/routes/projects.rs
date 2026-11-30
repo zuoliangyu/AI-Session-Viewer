@@ -4,7 +4,7 @@ use axum::response::Json;
 use serde::Deserialize;
 use session_core::models::project::ProjectEntry;
 use session_core::provider::claude::{DeleteLevel, DeleteResult};
-use session_core::provider::{claude, codex, grok, omp};
+use session_core::sources;
 
 #[derive(Deserialize)]
 pub struct ProjectsQuery {
@@ -16,23 +16,24 @@ pub struct ProjectsQuery {
 pub async fn get_projects(
     Query(params): Query<ProjectsQuery>,
 ) -> Result<Json<Vec<ProjectEntry>>, (StatusCode, String)> {
-    let source = params.source;
-    let rebuild = params.rebuild;
-    let result = tokio::task::spawn_blocking(move || match (source.as_str(), rebuild) {
-        ("claude", true) => claude::refresh_projects_cache(),
-        ("codex", true) => codex::rebuild_projects_cache(),
-        ("grok", true) => grok::rebuild_projects_cache(),
-        ("omp", true) => omp::rebuild_projects_cache(),
-        ("claude", false) => claude::get_projects(),
-        ("codex", false) => codex::get_projects(),
-        ("grok", false) => grok::get_projects(),
-        ("omp", false) => omp::get_projects(),
-        _ => Err(format!("Unknown source: {}", source)),
+    let result = tokio::task::spawn_blocking(move || {
+        if params.rebuild {
+            sources::rebuild_projects(&params.source)
+        } else {
+            sources::get_projects(&params.source)
+        }
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    Ok(Json(result))
+}
+
+pub async fn get_source_locations() -> Result<Json<Vec<sources::SourceLocation>>, (StatusCode, String)> {
+    let result = tokio::task::spawn_blocking(sources::source_locations)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(result))
 }
 
@@ -49,30 +50,25 @@ fn default_level() -> DeleteLevel {
     DeleteLevel::SessionOnly
 }
 
+/// Map a provider error to a status: "not found" → 404, otherwise 500.
+fn not_found_or_internal(error: String) -> (StatusCode, String) {
+    if error.contains("not found") {
+        (StatusCode::NOT_FOUND, error)
+    } else {
+        (StatusCode::INTERNAL_SERVER_ERROR, error)
+    }
+}
+
 pub async fn delete_project(
     Query(params): Query<DeleteProjectQuery>,
 ) -> Result<Json<DeleteResult>, (StatusCode, String)> {
-    let source = params.source;
-    let project_id = params.project_id;
-    let level = params.level;
-    let res = tokio::task::spawn_blocking(move || match source.as_str() {
-        "claude" => claude::delete_project(&project_id, level),
-        "codex" => codex::delete_project(&project_id),
-        "grok" => grok::delete_project(&project_id),
-        "omp" => omp::delete_project(&project_id),
-        _ => Err(format!(
-            "Delete project not supported for source: {}",
-            source
-        )),
+    tokio::task::spawn_blocking(move || {
+        sources::delete_project(&params.source, &params.project_id, params.level)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    match res {
-        Ok(result) => Ok(Json(result)),
-        Err(e) if e.contains("not found") => Err((StatusCode::NOT_FOUND, e)),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
-    }
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(Json)
+    .map_err(not_found_or_internal)
 }
 
 #[derive(serde::Deserialize)]
@@ -86,19 +82,11 @@ pub struct SetAliasBody {
 pub async fn set_project_alias(
     axum::Json(body): axum::Json<SetAliasBody>,
 ) -> Result<axum::Json<()>, (StatusCode, String)> {
-    let res = tokio::task::spawn_blocking(move || match body.source.as_str() {
-        "claude" => claude::set_project_alias(&body.project_id, body.alias),
-        _ => Err(format!(
-            "set_project_alias not supported for source: {}",
-            body.source
-        )),
+    tokio::task::spawn_blocking(move || {
+        sources::set_project_alias(&body.source, &body.project_id, body.alias)
     })
     .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    match res {
-        Ok(()) => Ok(axum::Json(())),
-        Err(e) if e.contains("not found") => Err((StatusCode::NOT_FOUND, e)),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
-    }
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map(axum::Json)
+    .map_err(not_found_or_internal)
 }

@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ChevronRight } from "lucide-react";
 import { useAppStore } from "../../stores/appStore";
+import { getSourceLabel } from "../../utils/sources";
 
 export interface Crumb {
   label: string;
@@ -10,18 +11,11 @@ export interface Crumb {
   to?: string;
 }
 
-const SOURCE_LABELS: Record<string, string> = {
-  claude: "Claude",
-  codex: "Codex",
-  grok: "Grok",
-  omp: "Oh My Pi",
-};
-
 /** Breadcrumb trail starting at the active source, so every page shows which
  *  data source it belongs to and back navigation is one click. */
 export function Breadcrumbs({ items }: { items: Crumb[] }) {
   const source = useAppStore((state) => state.source);
-  const crumbs: Crumb[] = [{ label: SOURCE_LABELS[source] ?? source, to: "/projects" }, ...items];
+  const crumbs: Crumb[] = [{ label: getSourceLabel(source), to: "/projects" }, ...items];
   return (
     <nav aria-label={t("面包屑导航")} className="mb-1 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
       {crumbs.map((crumb, index) => {

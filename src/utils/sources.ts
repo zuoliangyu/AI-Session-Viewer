@@ -1,0 +1,125 @@
+/**
+ * Session source ids, labels and capability checks.
+ *
+ * Kept free of JSX/React so stores (appStore, chatStore) and the Node-based
+ * check scripts can import it directly. Icons live in
+ * `components/layout/sourceOptions.ts`, which builds on this module.
+ */
+
+/** All session sources, in display order. */
+export const SOURCE_IDS = ["claude", "codex", "grok", "omp", "gemini", "antigravity"] as const;
+
+export type SessionSource = (typeof SOURCE_IDS)[number];
+
+/** Sources the in-app chat store can drive (CLI detection, model list). */
+export const CHAT_SOURCE_IDS = ["claude", "codex", "omp"] as const;
+
+export type ChatSource = (typeof CHAT_SOURCE_IDS)[number];
+
+/** Sources whose sessions can be continued inline (local Claude / Codex CLIs). */
+export const INLINE_CHAT_SOURCE_IDS = ["claude", "codex"] as const;
+
+export type InlineChatSource = (typeof INLINE_CHAT_SOURCE_IDS)[number];
+
+export const SOURCE_LABELS: Record<SessionSource, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  grok: "Grok",
+  omp: "Oh My Pi",
+  gemini: "Gemini",
+  antigravity: "Antigravity",
+};
+
+/** Product names for the sidebar source list (brand names, not translated). */
+export const SOURCE_APP_NAMES: Record<SessionSource, string> = {
+  claude: "Claude Code",
+  codex: "Codex",
+  grok: "Grok CLI",
+  omp: "Oh My Pi",
+  gemini: "Gemini CLI",
+  antigravity: "Antigravity",
+};
+
+/** Accent colour of the assistant avatar for each source. */
+export const SOURCE_ACCENTS: Record<SessionSource, { text: string; bg: string }> = {
+  claude: { text: "text-orange-500", bg: "bg-orange-500/10" },
+  codex: { text: "text-green-500", bg: "bg-green-500/10" },
+  grok: { text: "text-orange-500", bg: "bg-orange-500/10" },
+  omp: { text: "text-fuchsia-500", bg: "bg-fuchsia-500/10" },
+  gemini: { text: "text-blue-500", bg: "bg-blue-500/10" },
+  antigravity: { text: "text-blue-500", bg: "bg-blue-500/10" },
+};
+
+/** View-only sources: no in-app chat, fork, clone-to-provider or transfer. */
+export const VIEW_ONLY_SOURCES: readonly string[] = ["gemini", "antigravity"];
+
+export function isSessionSource(value: unknown): value is SessionSource {
+  return typeof value === "string" && (SOURCE_IDS as readonly string[]).includes(value);
+}
+
+/** Display name of a source, e.g. "Gemini". Unknown sources show their id. */
+export function getSourceLabel(source: string): string {
+  return isSessionSource(source) ? SOURCE_LABELS[source] : source;
+}
+
+/** Name shown next to assistant replies. Unknown sources fall back to Claude. */
+export function getAssistantName(source: string): string {
+  return isSessionSource(source) ? SOURCE_LABELS[source] : SOURCE_LABELS.claude;
+}
+
+/** Avatar accent classes for a source; unknown sources use Claude's. */
+export function getSourceAccent(source: string): { text: string; bg: string } {
+  return isSessionSource(source) ? SOURCE_ACCENTS[source] : SOURCE_ACCENTS.claude;
+}
+
+/** Whether sessions of this source can be forked from a message. */
+export function sourceSupportsFork(source: string): boolean {
+  return !VIEW_ONLY_SOURCES.includes(source);
+}
+
+/** Whether sessions/projects of this source can be deleted from the app. */
+export function sourceSupportsDelete(source: string): boolean {
+  return source !== "antigravity";
+}
+
+/** Whether the source has a CLI resume command (copy command / open in terminal). */
+export function sourceSupportsResume(source: string): boolean {
+  return (
+    source === "claude" ||
+    source === "codex" ||
+    source === "grok" ||
+    source === "omp" ||
+    source === "gemini" ||
+    source === "antigravity"
+  );
+}
+
+/** Whether one session can be resumed from a terminal. Antigravity's `agy`
+ *  only resumes conversations it created itself (stored under
+ *  `antigravity-cli/brain/`); IDE conversations must be reopened in the IDE. */
+export function sessionSupportsResume(source: string, filePath: string | null | undefined): boolean {
+  if (source === "antigravity") {
+    return !!filePath && /[\\/]antigravity-cli[\\/]brain[\\/]/.test(filePath);
+  }
+  return sourceSupportsResume(source);
+}
+
+/** Sources with token usage stats (overview, request log, per-session cost). */
+export function sourceSupportsStats(source: string): boolean {
+  return isSessionSource(source);
+}
+
+/** In-app continue / new chat only drives the local Claude / Codex CLIs. */
+export function sourceSupportsInlineChat(source: string): source is InlineChatSource {
+  return (INLINE_CHAT_SOURCE_IDS as readonly string[]).includes(source);
+}
+
+/** Sources with a CLI config to load on the chat page (Claude / Codex). */
+export function sourceHasCliConfig(source: string): source is InlineChatSource {
+  return sourceSupportsInlineChat(source);
+}
+
+/** Sources whose chat model list can be fetched (Claude / Codex / OMP). */
+export function sourceHasModelList(source: string): source is ChatSource {
+  return (CHAT_SOURCE_IDS as readonly string[]).includes(source);
+}

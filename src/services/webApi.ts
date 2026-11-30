@@ -1,6 +1,7 @@
 import { t } from "../i18n/index.js";
 import type {
   ProjectEntry,
+  SourceLocation,
   SessionIndexEntry,
   PaginatedMessages,
   RangeMessages,
@@ -42,6 +43,7 @@ import type {
   RelocateRequest,
 } from "../types/transfer";
 import { getApiBaseUrl, getApiToken } from "./nodeConfig";
+import { generateUUID } from "../utils/id";
 
 function getToken(): string | null {
   return getApiToken();
@@ -221,6 +223,10 @@ async function apiDelete<T>(path: string, params?: Record<string, string>): Prom
 
 export async function getProjects(source: string): Promise<ProjectEntry[]> {
   return apiFetch("/api/projects", { source });
+}
+
+export async function getSourceLocations(): Promise<SourceLocation[]> {
+  return apiFetch("/api/source-locations");
 }
 
 export async function refreshProjectsCache(source: string): Promise<ProjectEntry[]> {
@@ -975,18 +981,6 @@ export function closeChatWebSocket(): void {
   socket?.close();
 }
 
-function generateRoutingId(): string {
-  if (typeof crypto !== "undefined" && crypto.randomUUID) {
-    return crypto.randomUUID();
-  }
-  return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
-    (
-      Number(c) ^
-      (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (Number(c) / 4)))
-    ).toString(16)
-  );
-}
-
 async function requestChat(
   action: "start" | "continue",
   params: StartChatParams | ContinueChatParams,
@@ -1021,7 +1015,7 @@ async function requestChat(
 }
 
 export async function startChat(params: StartChatParams): Promise<string> {
-  return requestChat("start", params, params.sessionId || generateRoutingId());
+  return requestChat("start", params, params.sessionId || generateUUID());
 }
 
 export async function continueChat(params: ContinueChatParams): Promise<string> {

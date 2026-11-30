@@ -16,7 +16,9 @@ use crate::parser::path_encoder::{
     decode_project_path_validated, get_projects_dir, short_name_from_path,
 };
 use crate::scan_progress::{self, Phase};
-use crate::state::{clear_message_cache, clear_message_cache_for_path};
+use crate::state::{clear_message_cache, clear_message_cache_for_path, FileSignature};
+
+use super::common::system_time_rfc3339;
 
 #[derive(serde::Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -77,33 +79,12 @@ struct ProjectSignature {
     project_meta: Option<FileSignature>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct FileSignature {
-    modified_key: u64,
-    len: u64,
-}
-
 fn cache_path() -> Option<PathBuf> {
-    let dir = dirs::config_dir()?.join("ai-session-viewer");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("claude-list-cache.json"))
+    crate::app_dir::cache_file("claude-list-cache.json")
 }
 
 fn file_signature(path: &Path) -> Option<FileSignature> {
-    let metadata = fs::metadata(path).ok()?;
-    let duration = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    Some(FileSignature {
-        modified_key: duration
-            .as_secs()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(duration.subsec_nanos() as u64),
-        len: metadata.len(),
-    })
+    FileSignature::of(path)
 }
 
 fn project_signature(project_dir: &Path) -> Option<ProjectSignature> {
@@ -164,24 +145,12 @@ fn reconcile_cache_with_signatures(
 }
 
 fn read_cache_from_disk() -> ClaudeCacheFile {
-    let path = match cache_path() {
-        Some(path) => path,
-        None => return ClaudeCacheFile::default(),
-    };
-
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(_) => return ClaudeCacheFile::default(),
-    };
-
-    let cache: ClaudeCacheFile = match serde_json::from_str(&content) {
-        Ok(cache) => cache,
-        Err(_) => return ClaudeCacheFile::default(),
-    };
-
-    if cache.version != CACHE_VERSION {
+    let Some(cache) = cache_path()
+        .and_then(|path| crate::app_dir::read_json_cache::<ClaudeCacheFile>(&path))
+        .filter(|cache| cache.version == CACHE_VERSION)
+    else {
         return ClaudeCacheFile::default();
-    }
+    };
 
     let current = get_projects_dir()
         .filter(|dir| dir.exists())
@@ -205,12 +174,7 @@ fn load_cache() -> ClaudeCacheFile {
 
 fn save_cache(cache: &ClaudeCacheFile) {
     if let Some(path) = cache_path() {
-        if let Ok(json) = serde_json::to_string(cache) {
-            let tmp_path = path.with_extension("json.tmp");
-            if fs::write(&tmp_path, json).is_ok() {
-                let _ = fs::rename(&tmp_path, &path);
-            }
-        }
+        let _ = crate::app_dir::write_json_cache(&path, cache);
     }
 }
 
@@ -649,11 +613,7 @@ pub fn get_sessions(encoded_name: &str) -> Result<Vec<SessionIndexEntry>, String
 /// 否则触发一次 `refresh_sessions_cache` 然后从结果里 filter。这是
 /// `InvalidItemsPage` 每个项目独立调用的入口。
 pub fn get_invalid_sessions(encoded_name: &str) -> Result<Vec<SessionIndexEntry>, String> {
-    let all = get_sessions(encoded_name)?;
-    Ok(all
-        .into_iter()
-        .filter(|s| s.status != SessionStatus::Valid)
-        .collect())
+    Ok(super::common::invalid_only(get_sessions(encoded_name)?))
 }
 
 /// Parse messages from a Claude JSONL file
@@ -732,14 +692,6 @@ pub fn collect_all_jsonl_files() -> Vec<(String, String, PathBuf)> {
 
 // ── internal helpers ──
 
-/// 把 SystemTime 转成 RFC3339 字符串。给 created/modified 字段用。
-fn fmt_system_time(t: std::time::SystemTime) -> String {
-    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    chrono::DateTime::from_timestamp(d.as_secs() as i64, 0)
-        .map(|dt| dt.to_rfc3339())
-        .unwrap_or_default()
-}
-
 /// 并行扫描项目目录下所有 .jsonl，返回全分类（Valid + Empty + Corrupt）的
 /// SessionIndexEntry 列表。调用方按 entry.status 自己 filter。
 ///
@@ -784,11 +736,11 @@ fn scan_single_session_file(path: PathBuf) -> Option<SessionIndexEntry> {
     let modified = file_meta
         .as_ref()
         .and_then(|m| m.modified().ok())
-        .map(fmt_system_time);
+        .map(system_time_rfc3339);
     let created = file_meta
         .as_ref()
         .and_then(|m| m.created().ok())
-        .map(fmt_system_time);
+        .map(system_time_rfc3339);
 
     if file_size == 0 {
         // 0 字节文件直接归 Empty，不用打开

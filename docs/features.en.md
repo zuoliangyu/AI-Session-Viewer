@@ -4,9 +4,22 @@
 
 Detailed description of every feature. For an overview see the [README](../README.en.md#features-at-a-glance).
 
+## Six sources
+
+| Source | CLI | Local data | Content blocks |
+|--------|-----|-----------|----------------|
+| **Claude** | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) | `~/.claude/projects/` | Thinking, tool calls |
+| **Codex** | [Codex CLI](https://github.com/openai/codex) | `~/.codex/sessions/` | Reasoning, function calls |
+| **Grok** | Grok CLI | `$GROK_HOME/sessions/` or `~/.grok/sessions/` | Reasoning, text |
+| **Oh My Pi** | [Oh My Pi](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/` or an initialized `$XDG_DATA_HOME/omp/.../sessions/` | Thinking, tool calls and results |
+| **Gemini** | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/<project>/chats/` | Thought summaries, tool calls and results |
+| **Antigravity** | Antigravity IDE / CLI (`agy`) | `~/.gemini/antigravity*/brain/` | Thinking, tool calls and results |
+
+Gemini and Antigravity are read-only sources: browsing, search, export, aliases and tags, statistics, and terminal resume work; in-app chat, fork, and session transfer do not. Antigravity sessions also cannot be deleted, and only sessions created by the CLI can be resumed.
+
 ## Navigation and display
 
-- Switch between Claude, Codex, Grok, and Oh My Pi with the row of source icons at the top of the sidebar. Hide unused agents in **Settings → Display**, keeping at least one visible. Source-agnostic pages (search, bookmarks, settings, tools) stay put when you switch; other pages return to the project list. The active source is remembered across reloads.
+- Switch between Claude, Codex, Grok, Oh My Pi, Gemini, and Antigravity with the row of source icons at the top of the sidebar. Hide unused agents in **Settings → Display**, keeping at least one visible. Source-agnostic pages (search, bookmarks, settings, tools) stay put when you switch; other pages return to the project list. The active source is remembered across reloads.
 - Main navigation provides projects, search, bookmarks, and statistics. Skills, invalid items, the recycle bin, and provider sync are under **Tools & management**; Settings is its own page, linked at the bottom left.
 - The sidebar lists the five most recently viewed sessions (per machine and source) and the eight most recently active projects, with a link to all projects; typing in the filter searches every project.
 - Page headers use a **source › project › session** breadcrumb.
@@ -20,17 +33,17 @@ Detailed description of every feature. For an overview see the [README](../READM
 
 ## Projects and sessions
 
-Projects are sorted by recent activity and show session counts and timestamps. Incremental caches re-read new or changed history files, including changes made while the app was closed. Manual cache refresh is also available.
+Projects are sorted by recent activity and show session counts and timestamps. Claude, Codex, Grok, and Oh My Pi persist project and session summaries; Gemini and Antigravity cache them in memory. All of them re-read only new or changed history files (judged by high-resolution modification time and length), including changes made while the app was closed. Manual cache refresh is also available.
 
-The project Actions menu offers path copying and session-data deletion. Claude additionally supports project aliases and related configuration cleanup. Batch selection supports deleting multiple projects, with recoverable operations moved to the recycle bin.
+The project Actions menu offers path copying and session-data deletion (every source except Antigravity). Claude additionally supports project aliases and related configuration cleanup. Batch selection supports deleting multiple projects, with recoverable operations moved to the recycle bin.
 
-Session cards show the first prompt or alias, message count, branch, and creation/modification times. Codex internal/noninteractive sessions are filtered out. Grok reads `summary.json` and `chat_history.jsonl`. Oh My Pi supports named profiles, initialized XDG directories, and related artifact directories.
+Session cards show the first prompt or alias, message count, branch, and creation/modification times. Codex internal/noninteractive sessions are filtered out. Grok reads `summary.json` and `chat_history.jsonl`. Oh My Pi supports named profiles, initialized XDG directories, and related artifact directories. Gemini CLI reads `~/.gemini/tmp/<project>/chats/session-*.jsonl` (older `session-*.json` files too, unless already migrated), takes the project path from `.project_root` or `~/.gemini/projects.json`, and hides injected workspace context. Antigravity reads `brain/<id>/.system_generated/logs/transcript_full.jsonl` for both the IDE and the CLI; titles and workspaces come from `conversation_summaries.db` (opened read-only), annotations, and CLI history, sessions without a workspace are grouped under "No workspace", and cards show whether a session came from the IDE or the CLI.
 
 - Export one or many sessions as JSON, Markdown, or HTML. Desktop uses a file dialog; web mode downloads through the browser.
-- Add aliases and tags, filter by tags, and bookmark entire sessions or individual messages.
+- Add aliases and tags, filter by tags, and bookmark entire sessions or individual messages. Claude stores them in each project's `.session-viewer-meta.json` and Codex in `~/.codex/.session-viewer-meta.json`. Grok, Oh My Pi, Gemini, and Antigravity never write to the tools' own directories; their aliases and tags live in `metadata/<source>.json` in the app directory (see below).
 - Claude aliases synchronize with Claude Code's `/rename`.
-- Review empty or corrupt sessions in the invalid-items page before deleting them. Deletion moves sessions to the recycle bin on both desktop and web.
-- The recycle bin supports restoring original paths, removing orphan directories, and permanent deletion after confirmation. Deleting a whole Codex, Oh My Pi, or Grok project creates a single recycle-bin entry. The orphan-directory scan moves orphan Claude UUID directories to the recycle bin and deletes empty Codex date folders directly.
+- Review empty or corrupt sessions in the invalid-items page before deleting them. Deletion moves sessions to the recycle bin on both desktop and web. Antigravity items are shown read-only.
+- The recycle bin supports restoring original paths, removing orphan directories, and permanent deletion after confirmation. Deleting a whole Codex, Oh My Pi, Grok, or Gemini project creates a single recycle-bin entry. The orphan-directory scan moves orphan Claude UUID directories to the recycle bin and deletes empty Codex date folders directly.
 
 ## Reading conversations
 
@@ -44,9 +57,9 @@ The Codex trace view includes turns, approximate steps, tool duration and failur
 
 ## Resume and fork
 
-Resume a session through its CLI or continue Claude and Codex conversations from the composer at the bottom of the session page. Grok and Oh My Pi provide a terminal command.
+Resume a session through its CLI or continue Claude and Codex conversations from the composer at the bottom of the session page. Commands: Claude `claude --resume {id}`, Codex `codex resume {id}`, Grok `grok -r {id}`, Oh My Pi `omp --resume {id}`, Gemini `gemini --resume {id}`, Antigravity `agy --resume {id}`. Gemini CLI and `agy` only look up sessions of the current project, so the command runs in the session's project directory (one-click resume switches there automatically; change to it first when copying the command). Only Antigravity sessions created by the CLI can be resumed with `agy`; IDE sessions have no resume button — open them in Antigravity.
 
-Fork buttons appear below user questions and in the question summary. Forking creates an independent session containing earlier history and the selected turn's full reply, including tool calls and results. Later turns are excluded and the original is preserved.
+Fork buttons appear below user questions and in the question summary. Forking creates an independent session containing earlier history and the selected turn's full reply, including tool calls and results. Later turns are excluded and the original is preserved. Claude, Codex, Grok, and Oh My Pi support fork; Gemini and Antigravity are read-only and do not.
 
 - Desktop local mode opens a terminal and navigates to the new session. If terminal launch fails, the created fork remains available for retry.
 - Web and remote-node forks are created on the server hosting the session.
@@ -68,23 +81,34 @@ Claude statistics invalidate cached files by length and high-resolution modifica
 
 An empty cross-project tag result is cached instead of triggering repeated requests. Tag read failures offer an explicit Retry action, and changing sources clears the previous source's tag loading state.
 
-Search across projects by message content, session names, and tags. Switch between individual matches and results grouped by session. Selecting a result jumps to the matching message.
+Search across projects by message content, session names, and tags. Switch between individual matches and results grouped by session. Selecting a result jumps to the matching message. Sessions are first prefiltered on raw text, alias, title, and tags, and only matching ones are fully parsed.
 
-Token and cost statistics currently support **Claude and Codex**. They include input/output/cache tokens, USD costs, cache hit rates, daily/hourly trends, model usage, and the top ten projects by cost. Models without pricing are marked **Unpriced**.
+All six sources have token and cost statistics, following the accounting rules of [cc-switch](https://github.com/farion1231/cc-switch). They include input/output/cache tokens, USD costs, cache hit rates, daily/hourly trends, model usage, and the top ten projects by cost. Models without pricing are marked **Unpriced**.
+
+| Source | Reads | Accounting |
+|--------|-------|-----------|
+| **Claude** | Main sessions plus sub-agent sessions under `<session>/subagents/` (including `workflows/wf_*`) | Deduplicated by API message id: streamed rows and history copied into a new session by resume / fork count once, preferring the final row with `stop_reason`; all-zero rows (such as `<synthetic>`) are skipped; 1-hour cache writes are billed at 2× input |
+| **Codex** | `sessions/` and `archived_sessions/`, including `.jsonl.zst` compressed sessions (each thread read once) | Uses each request's `last_token_usage`, otherwise the difference against the cumulative high-water mark; duplicate snapshots re-sent on rate-limit refresh count as zero; parent history replayed at the start of fork / sub-agent threads is not counted again; remote compaction usage recorded only in `token_usage_record` is added; `cached_input_tokens` are billed at the cached rate |
+| **Gemini CLI** | `tokens` on each reply in the session file | `input` includes cache hits, which are split out and billed at the cached rate; thought tokens are billed as output |
+| **Antigravity** | Usage on each planner step in the transcript | Input excludes cache and output includes thinking, so values are taken at face value; a missing model is taken from the user's model-switch record |
+| **Grok** | `turn_completed` in `updates.jsonl` across session directories (including `archived_sessions`) | Each turn is taken at face value per model, without differencing; `inputTokens` include cache reads; the CLI's own `costUsdTicks` is preferred, and `grok-4.x-build` is priced as `grok-4.x` |
+| **Oh My Pi** | Assistant / toolResult messages, compaction, branch_summary, and `model_usage` records | Input excludes cache; the recorded cost is preferred; sub-agent usage counts toward its parent session |
+
+A complete cost reported by the tool takes precedence over local prices. A partial cost (a lower bound) is replaced by the local price, and used only when the model has no local price.
 
 Per-request costs support project, model, and date filters; a row opens the corresponding message. Each page contains up to 500 records, with previous/next controls, the current range, total count, and page number. Failed page loads retain the current records and offer a retry; changing filters, source, or time zone returns to the first page. Session cost details can be copied as a Markdown table. Time-zone selection controls date boundaries. Statistics cover files present on the selected machine and source.
 
-Codex costs use each turn's `turn_context.model`, including model switches within a session. `cached_input_tokens` are split out of the input and billed at the cached rate, and count toward the cache hit rate. Usage without a recorded model remains `unknown` / Unpriced; a Provider name is never used as a model identifier.
+Codex costs use each turn's `turn_context.model`, `thread_settings_applied`, or the model recorded on the usage snapshot (with `provider/` prefixes and date suffixes removed), including model switches within a session. `cached_input_tokens` are split out of the input and billed at the cached rate, and count toward the cache hit rate. Usage without a recorded model remains `unknown` / Unpriced; a Provider name is never used as a model identifier.
 
-Prices come from the [LiteLLM](https://github.com/BerriAI/litellm) community price list, covering Claude, GPT, Grok, Gemini, DeepSeek, Qwen, Kimi, GLM and others. `npm run sync-prices` writes the snapshot shipped with each release (`crates/session-core/data/model-prices.json`). **Settings → Model prices** can turn on online updates: the list is downloaded once a day into `~/.claude-code-viewer/pricing/`, and the previous data stays in use if a download fails. Claude / GPT models missing from the list use built-in official prices. Rates are per model for cache reads (for example 0.05× on Opus 5.5), 5-minute and 1-hour cache writes (1.25× / 2×), and long-context tiers (for example Haiku 5.5 above 100K and GPT-5.4 above 272K prompt tokens).
+Prices come from the [LiteLLM](https://github.com/BerriAI/litellm) community price list, covering Claude, GPT, Grok, Gemini, DeepSeek, Qwen, Kimi, GLM and others. `npm run sync-prices` writes the snapshot shipped with each release (`crates/session-core/data/model-prices.json`). **Settings → Model prices** can turn on online updates: the list is downloaded once a day into `pricing/` in the app directory, and the previous data stays in use if a download fails. Claude / GPT models missing from the list use built-in official prices. Rates are per model for cache reads (for example 0.05× on Opus 5.5), 5-minute and 1-hour cache writes (1.25× / 2×), and long-context tiers (for example Haiku 5.5 above 100K and GPT-5.4 above 272K prompt tokens).
 
-Codex overviews, request bills, project costs, and session costs share an in-process file cache. The first access parses each file; later requests reparse only changed files, and concurrent readers share one build per file. Directory enumeration and file metadata checks still run. Time-zone aggregations are calculated separately, and the cache rebuilds after restarting. Read failures return errors; retry later if files are changing continuously.
+The Claude statistics cache and the Codex usage cache persist in the app config directory (`stats-cache.json`, `codex-usage-cache.json`), and only changed files are parsed again. Compressed Codex sessions are decompressed while reading and parsed in parallel; the first scan of many compressed sessions can take tens of seconds, after which the disk cache is used. Gemini, Antigravity, Grok, and Oh My Pi usage is cached per file in memory. Concurrent readers share one build per file; directory enumeration and file metadata checks still run. Time-zone aggregations are not cached, so changing the time zone recalculates immediately. Read failures return errors; retry later if files are changing continuously.
 
 ## In-app chat
 
 Choose **New chat**, select a working directory, and chat through the installed Claude or Codex CLI (on this machine, or on the machine running the web server). Once the first reply finishes, the conversation moves to its session page, where the composer stays docked at the bottom. Replies stream with Markdown and tool viewers for Read, Edit, Write, Bash, Grep, and Glob. Long conversations use virtual scrolling. If the CLI isn't detected, the page links straight to Settings → Chat.
 
-By default the web server rejects client requests to skip permissions or to supply their own API key / base URL; enable them explicitly with `--allow-skip-permissions` / `--allow-client-credentials`.
+By default the web server rejects client requests to skip permissions or to supply their own API key / base URL; enable them explicitly with `--allow-skip-permissions` / `--allow-client-credentials`. Grok, Oh My Pi, Gemini, and Antigravity use terminal resume instead of in-app chat.
 
 The app remembers model choices, supports custom model IDs, and attempts to match the historical model when resuming. Use `/model` or Ctrl+K to switch models. Chat settings include CLI paths, API/base-URL overrides, Windows terminal choice, and permission mode.
 
@@ -120,9 +144,9 @@ Changes are backed up to `~/.codex/backups_state/provider-sync/`; restoration ca
 
 ## Session transfer
 
-Tools → Session transfer moves sessions between computers. Export selected sources (all projects or chosen ones) into one `.zip` containing the original session files, sub-agent and tool-result directories, Claude project memory and index, Codex `threads` rows and thread names, plus Viewer aliases, tags, and bookmarks. Files are streamed, so multi-gigabyte exports do not need much memory.
+Tools → Session transfer moves sessions between computers. Export selected sources (Claude, Codex, Grok, Oh My Pi; the read-only Gemini and Antigravity sources are not transferred), all projects or chosen ones, into one `.zip` containing the original session files, sub-agent and tool-result directories, Claude project memory and index, Codex `threads` rows and thread names, plus Viewer aliases, tags, and bookmarks. Files are streamed, so multi-gigabyte exports do not need much memory.
 
-Importing first shows a preview: sessions per project, sessions that already exist here, and whether the original project path exists. A project can be mapped to a different local directory; recorded working directories (`cwd`) are rewritten so sessions can be continued locally, while message text is left untouched. Existing sessions are skipped by default; overwriting moves the local copy to `~/.claude-code-viewer/transfer/backups/` first. Archive paths are validated before anything is written, and a failed session is rolled back.
+Importing first shows a preview: sessions per project, sessions that already exist here, and whether the original project path exists. A project can be mapped to a different local directory; recorded working directories (`cwd`) are rewritten so sessions can be continued locally, while message text is left untouched. Existing sessions are skipped by default; overwriting moves the local copy to `transfer/backups/` in the app directory first. Archive paths are validated before anything is written, and a failed session is rolled back.
 
 Sessions may contain code, command output, and secrets, so keep exports safe. Encrypted Codex history may fail to resume under a different account or provider.
 
@@ -136,6 +160,8 @@ Installed desktop packages use the in-app updater. Windows portable packages lin
 
 Desktop and web file watchers batch changed paths to refresh affected projects. Desktop also performs a periodic background refresh. Metadata, indexes, and bookmarks use atomic writes.
 
-Both modes check configured provider roots every five seconds and restore watches for directories created after startup or deleted and recreated. Restoring a watch refreshes that source and affected open sessions to include files written during the gap. Ordinary file events remain incremental; watches stay within provider roots.
+Both modes check configured provider roots (all six sources; Antigravity has several `brain/` directories for the IDE and the CLI) every five seconds and restore watches for directories created after startup or deleted and recreated. Restoring a watch refreshes that source and affected open sessions to include files written during the gap. Ordinary file events remain incremental; watches stay within provider roots.
 
-Bookmarks, recycle-bin manifests, and session metadata serialize read-modify-write operations and related file moves across desktop and web processes with `~/.claude-code-viewer/state-write-lock.sqlite`. A write-lock wait exceeding five seconds returns an error and can be retried; do not delete this lock file while the app is running. Saves use unique temporary files in the destination directory and atomic replacement. Only missing files count as empty data; corrupt or unreadable files block writes. The lock does not coordinate external editors or provide an automatic transaction rollback across multiple data files.
+The app keeps its own data — bookmarks (`bookmarks.json`), the recycle bin, aliases and tags of read-only sources, prices, statistics caches, transfer and configuration backups, and the write lock — in the `ai-session-viewer` app directory: `%APPDATA%\ai-session-viewer` on Windows, `~/.config/ai-session-viewer` on Linux, `~/Library/Application Support/ai-session-viewer` on macOS. The pre-rename `~/.claude-code-viewer/` and `~/.session-viewer-bookmarks.json` are moved into it automatically when the desktop app or web server starts, and the old locations are removed. Recycle-bin manifests and bookmarks present in both places are merged entry by entry; for other files with the same name the newer copy is kept. If the move fails partway, the old data stays where it is and the move continues on the next start.
+
+Bookmarks, recycle-bin manifests, and session metadata serialize read-modify-write operations and related file moves across desktop and web processes with `state-write-lock.sqlite` in the app directory. A write-lock wait exceeding five seconds returns an error and can be retried; do not delete this lock file while the app is running. Saves use unique temporary files in the destination directory and atomic replacement. Only missing files count as empty data; corrupt or unreadable files block writes. The lock does not coordinate external editors or provide an automatic transaction rollback across multiple data files.

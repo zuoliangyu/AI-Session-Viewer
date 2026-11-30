@@ -116,11 +116,37 @@ pub fn file_modified_key(path: &Path) -> Result<u64, String> {
         .map_err(|e| format!("Failed to read metadata: {}", e))?
         .modified()
         .map_err(|e| format!("Failed to read modified time: {}", e))?;
+    Ok(modified_key_of(modified))
+}
+
+fn modified_key_of(modified: std::time::SystemTime) -> u64 {
     let duration = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
-    Ok(duration
+    duration
         .as_secs()
         .saturating_mul(1_000_000_000)
-        .saturating_add(duration.subsec_nanos() as u64))
+        .saturating_add(duration.subsec_nanos() as u64)
+}
+
+/// A file's modification time (nanoseconds since the epoch) and length:
+/// two equal signatures mean the file is unchanged, including same-second
+/// edits and same-length rewrites. Shared by every cache keyed on files.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSignature {
+    pub modified_key: u64,
+    pub len: u64,
+}
+
+impl FileSignature {
+    pub fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            modified_key: modified_key_of(metadata.modified().ok()?),
+            len: metadata.len(),
+        })
+    }
 }
 
 pub fn page_bounds(total: usize, page: usize, page_size: usize, from_end: bool) -> PageBounds {

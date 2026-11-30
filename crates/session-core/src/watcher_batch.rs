@@ -3,6 +3,88 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
+use crate::parser::path_encoder::get_projects_dir;
+use crate::provider::{antigravity, claude, codex, gemini, grok, omp};
+
+/// Number of watched provider roots: Claude, Codex, Grok, OMP, Gemini and
+/// the four Antigravity brain directories (IDE, CLI, IDE profile, ACP).
+pub const ROOT_COUNT: usize = 9;
+
+/// `(invalidate everything, invalidate these paths)` for one watched root.
+type RootInvalidator = (fn(), fn(&[PathBuf]));
+
+/// Cache invalidators index-aligned with [`provider_roots`].
+const ROOT_INVALIDATORS: [RootInvalidator; ROOT_COUNT] = [
+    (claude::invalidate_cache, claude::invalidate_paths),
+    (codex::invalidate_sessions_cache, codex::invalidate_paths),
+    (grok::invalidate_sessions_cache, grok::invalidate_paths),
+    (omp::invalidate_sessions_cache, omp::invalidate_paths),
+    (gemini::invalidate_sessions_cache, gemini::invalidate_paths),
+    (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
+    (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
+    (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
+    (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
+];
+
+/// Every provider's session root, the directories both the desktop and the
+/// web watcher register.
+pub fn provider_roots() -> [Option<PathBuf>; ROOT_COUNT] {
+    let [antigravity_a, antigravity_b, antigravity_c, antigravity_d] =
+        antigravity::get_sessions_dirs();
+    [
+        get_projects_dir(),
+        codex::get_sessions_dir(),
+        grok::get_sessions_dir(),
+        omp::get_sessions_dir(),
+        gemini::get_sessions_dir(),
+        antigravity_a,
+        antigravity_b,
+        antigravity_c,
+        antigravity_d,
+    ]
+}
+
+/// Hand each provider only the changed paths under its own root so it can
+/// update just the affected entries. A root in `changed_roots` was
+/// (re)registered and may have missed events, so its provider is fully
+/// refreshed instead.
+pub fn dispatch_invalidation(
+    roots: &[Option<PathBuf>; ROOT_COUNT],
+    paths: &[PathBuf],
+    changed_roots: &HashSet<PathBuf>,
+) {
+    for (root, (invalidate_all, invalidate_paths)) in roots.iter().zip(ROOT_INVALIDATORS) {
+        let Some(root) = root else { continue };
+        if changed_roots.contains(root) {
+            invalidate_all();
+            continue;
+        }
+        let provider_paths: Vec<PathBuf> = paths
+            .iter()
+            .filter(|path| path.starts_with(root))
+            .cloned()
+            .collect();
+        if !provider_paths.is_empty() {
+            invalidate_paths(&provider_paths);
+        }
+    }
+}
+
+/// Fold one watcher event into the pending sets. `removes_or_renames` marks
+/// events that may have dropped an OS watch on a root (a root can be
+/// recreated before the next poll, leaving its old watch invalid).
+pub fn absorb_event(
+    paths: Vec<PathBuf>,
+    removes_or_renames: bool,
+    changed: &mut HashSet<PathBuf>,
+    invalidated: &mut HashSet<PathBuf>,
+) {
+    if removes_or_renames {
+        invalidated.extend(paths.iter().cloned());
+    }
+    changed.extend(paths.into_iter().filter(|path| is_session_file_change(path)));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootWatchAction {
     Watch,

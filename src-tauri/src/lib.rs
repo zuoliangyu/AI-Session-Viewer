@@ -6,6 +6,11 @@ use commands::chat::ChatProcessState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 先把改名前 ~/.claude-code-viewer 的数据搬进应用目录，之后的读写都只用新目录。
+    if let Err(error) = session_core::legacy_migration::migrate_legacy_app_dir() {
+        eprintln!("[migration] {error}");
+    }
+
     // 给 UI 主线程留一个 CPU 核，避免冷启动并行扫描吃满 CPU 导致界面卡顿。
     session_core::scan_progress::configure_rayon_pool();
 
@@ -18,6 +23,7 @@ pub fn run() {
         .manage(ChatProcessState::new())
         .invoke_handler(tauri::generate_handler![
             commands::projects::get_projects,
+            commands::projects::get_source_locations,
             commands::projects::refresh_projects_cache,
             commands::projects::rebuild_projects_cache,
             commands::projects::delete_project,

@@ -4,9 +4,7 @@ use axum::response::Json;
 use serde::Deserialize;
 use session_core::metadata;
 use session_core::models::session::SessionIndexEntry;
-use session_core::provider::{claude, codex, grok, omp};
-
-use crate::{resolve_claude_project_dir, resolve_session_file_path, SessionSource};
+use session_core::sources::{self, SessionListing, Source};
 
 pub async fn fork_session(
     Json(request): Json<session_core::fork::ForkRequest>,
@@ -24,66 +22,36 @@ pub struct SessionsQuery {
     pub project_id: String,
 }
 
-pub async fn get_sessions(
-    Query(params): Query<SessionsQuery>,
+async fn list_sessions(
+    params: SessionsQuery,
+    listing: SessionListing,
 ) -> Result<Json<Vec<SessionIndexEntry>>, (StatusCode, String)> {
-    let source = params.source;
-    let project_id = params.project_id;
-    let source_kind = SessionSource::parse(&source).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
-    if source_kind == SessionSource::Claude {
-        resolve_claude_project_dir(&project_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Reject unknown sources and invalid Claude project ids as bad requests;
+    // anything failing after that is a server-side read error.
+    let source = Source::parse(&params.source).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if source == Source::Claude {
+        session_core::paths::resolve_claude_project_dir(&params.project_id)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
-
-    let result = tokio::task::spawn_blocking(move || {
-        let mut sessions = match source.as_str() {
-            "claude" => claude::get_sessions(&project_id)?,
-            "codex" => codex::get_sessions(&project_id)?,
-            "grok" => grok::get_sessions(&project_id)?,
-            "omp" => omp::get_sessions(&project_id)?,
-            _ => return Err(format!("Unknown source: {}", source)),
-        };
-
-        metadata::merge_into_sessions(&source, &project_id, &mut sessions);
-
-        Ok(sessions)
+    tokio::task::spawn_blocking(move || {
+        sources::list_sessions(&params.source, &params.project_id, listing)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map(Json)
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
 
-    Ok(Json(result))
+pub async fn get_sessions(
+    Query(params): Query<SessionsQuery>,
+) -> Result<Json<Vec<SessionIndexEntry>>, (StatusCode, String)> {
+    list_sessions(params, SessionListing::Current).await
 }
 
 pub async fn get_invalid_sessions(
     Query(params): Query<SessionsQuery>,
 ) -> Result<Json<Vec<SessionIndexEntry>>, (StatusCode, String)> {
-    let source = params.source;
-    let project_id = params.project_id;
-    let source_kind = SessionSource::parse(&source).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
-    if source_kind == SessionSource::Claude {
-        resolve_claude_project_dir(&project_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    }
-
-    let result = tokio::task::spawn_blocking(move || {
-        let mut sessions = match source.as_str() {
-            "claude" => claude::get_invalid_sessions(&project_id)?,
-            "codex" => codex::get_invalid_sessions(&project_id)?,
-            "grok" => grok::get_invalid_sessions(&project_id)?,
-            "omp" => omp::get_invalid_sessions(&project_id)?,
-            _ => return Err(format!("Unknown source: {}", source)),
-        };
-
-        metadata::merge_into_sessions(&source, &project_id, &mut sessions);
-
-        Ok(sessions)
-    })
-    .await
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    Ok(Json(result))
+    list_sessions(params, SessionListing::Invalid).await
 }
 
 #[derive(Deserialize)]
@@ -98,170 +66,26 @@ pub struct DeleteQuery {
     pub session_id: Option<String>,
 }
 
+/// Recoverable recycle-bin delete (same as desktop). The file must belong to
+/// the given project and session id when those are provided.
 pub async fn delete_session(
     Query(params): Query<DeleteQuery>,
 ) -> Result<Json<()>, (StatusCode, String)> {
     let source = params
         .source
         .ok_or_else(|| (StatusCode::BAD_REQUEST, "source is required".to_string()))?;
-    let source_kind = SessionSource::parse(&source).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let project_id = params.project_id;
-    let session_id = params.session_id;
-
-    let resolved_path = match resolve_session_file_path(&source, &params.file_path) {
-        Ok(path) => path,
-        // The rollout file is already gone — e.g. the conversation was archived
-        // or deleted in Codex desktop while it still lingered in our cache.
-        // Treat this as an idempotent delete: purge the stale metadata + cache
-        // so the ghost entry disappears from the list, then return success.
-        // Any other validation failure (wrong extension, path outside the
-        // allowed root) is still surfaced as a 400.
-        Err(_) if !std::path::Path::new(&params.file_path).exists() => {
-            if let (Some(pid), Some(sid)) = (project_id.as_ref(), session_id.as_ref()) {
-                let _ = metadata::remove_session_meta(&source, pid, sid);
-            }
-            session_core::recyclebin::invalidate_source_cache(&source);
-            return Ok(Json(()));
-        }
-        Err(e) => return Err((StatusCode::BAD_REQUEST, e)),
-    };
-
-    match source_kind {
-        SessionSource::Claude => {
-            if let Some(ref pid) = project_id {
-                let project_dir =
-                    resolve_claude_project_dir(pid).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                let parent = resolved_path.parent().ok_or_else(|| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "Invalid session file path".to_string(),
-                    )
-                })?;
-                if parent != project_dir.as_path() {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session file does not belong to the requested project".to_string(),
-                    ));
-                }
-            }
-
-            if let Some(ref sid) = session_id {
-                let file_stem = resolved_path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            "Invalid session file name".to_string(),
-                        )
-                    })?;
-                if file_stem != sid {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session id does not match the requested Claude session file".to_string(),
-                    ));
-                }
-            }
-        }
-        SessionSource::Codex => {
-            let session_meta = codex::extract_session_meta(&resolved_path).ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read Codex session metadata".to_string(),
-                )
-            })?;
-
-            if let Some(pid) = project_id.as_deref().filter(|pid| !pid.is_empty()) {
-                if codex::project_id_for_session(&resolved_path).as_deref() != Some(pid) {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session file does not belong to the requested Codex project".to_string(),
-                    ));
-                }
-            }
-
-            if let Some(ref sid) = session_id {
-                if session_meta.id != *sid {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session id does not match the requested Codex session file".to_string(),
-                    ));
-                }
-            }
-        }
-        SessionSource::Grok => {
-            let session_meta = grok::extract_session_meta(&resolved_path).ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read Grok session metadata".to_string(),
-                )
-            })?;
-
-            if let Some(ref pid) = project_id {
-                if session_meta.cwd.as_deref().unwrap_or("<grok-unrooted>") != pid {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session file does not belong to the requested Grok project".to_string(),
-                    ));
-                }
-            }
-
-            if let Some(ref sid) = session_id {
-                if session_meta.id != *sid {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session id does not match the requested Grok session file".to_string(),
-                    ));
-                }
-            }
-        }
-        SessionSource::Omp => {
-            let session_meta = omp::extract_session_meta(&resolved_path).ok_or_else(|| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read OMP session metadata".to_string(),
-                )
-            })?;
-            if let Some(ref pid) = project_id {
-                if session_meta.cwd != *pid {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session file does not belong to the requested OMP project".to_string(),
-                    ));
-                }
-            }
-            if let Some(ref sid) = session_id {
-                if session_meta.id != *sid {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session id does not match the requested OMP session file".to_string(),
-                    ));
-                }
-            }
-        }
-    }
-
     tokio::task::spawn_blocking(move || {
-        // Match desktop behavior: recoverable recycle-bin move, not a hard delete.
-        session_core::recyclebin::recycle_session(
+        sources::delete_session(
             &source,
-            &resolved_path,
-            project_id.as_deref().unwrap_or(""),
-        )?;
-
-        // Clean up metadata if identifiers provided
-        if let (Some(pid), Some(sid)) = (project_id, session_id) {
-            let _ = metadata::remove_session_meta(&source, &pid, &sid);
-        }
-        session_core::recyclebin::invalidate_source_cache(&source);
-
-        Ok(())
+            &params.file_path,
+            params.project_id.as_deref(),
+            params.session_id.as_deref(),
+        )
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    Ok(Json(()))
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]
@@ -279,86 +103,20 @@ pub struct UpdateMetaBody {
 pub async fn update_session_meta(
     Json(body): Json<UpdateMetaBody>,
 ) -> Result<Json<()>, (StatusCode, String)> {
-    let source_kind =
-        SessionSource::parse(&body.source).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
-    if source_kind == SessionSource::Claude {
-        resolve_claude_project_dir(&body.project_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    }
-
-    let validated_file_path = if source_kind == SessionSource::Claude {
-        body.file_path
-            .as_deref()
-            .map(|file_path| {
-                let resolved = resolve_session_file_path(&body.source, file_path)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                let project_dir = resolve_claude_project_dir(&body.project_id)
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-                let parent = resolved.parent().ok_or_else(|| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "Invalid session file path".to_string(),
-                    )
-                })?;
-                if parent != project_dir.as_path() {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session file does not belong to the requested project".to_string(),
-                    ));
-                }
-                let file_stem = resolved
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .ok_or_else(|| {
-                        (
-                            StatusCode::BAD_REQUEST,
-                            "Invalid session file name".to_string(),
-                        )
-                    })?;
-                if file_stem != body.session_id {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "Session id does not match the requested Claude session file".to_string(),
-                    ));
-                }
-                Ok(resolved)
-            })
-            .transpose()?
-    } else {
-        None
-    };
-
     tokio::task::spawn_blocking(move || {
-        if body.source == "claude" {
-            if let Some(path) = validated_file_path.as_deref() {
-                session_core::parser::jsonl::append_custom_title(
-                    path,
-                    &body.session_id,
-                    body.alias.as_deref(),
-                )?;
-            }
-            metadata::update_session_meta(
-                &body.source,
-                &body.project_id,
-                &body.session_id,
-                None,
-                body.tags,
-            )
-        } else {
-            metadata::update_session_meta(
-                &body.source,
-                &body.project_id,
-                &body.session_id,
-                body.alias,
-                body.tags,
-            )
-        }
+        sources::update_session_meta(
+            &body.source,
+            &body.project_id,
+            &body.session_id,
+            body.alias,
+            body.tags,
+            body.file_path.as_deref(),
+        )
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
-    Ok(Json(()))
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]
@@ -373,22 +131,18 @@ pub struct RenameChatBody {
 pub async fn rename_chat_session(
     Json(body): Json<RenameChatBody>,
 ) -> Result<Json<()>, (StatusCode, String)> {
-    SessionSource::parse(&body.source).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
     tokio::task::spawn_blocking(move || {
-        metadata::rename_chat_session(
+        sources::rename_chat_session(
             &body.source,
             &body.project_path,
             &body.session_id,
             body.alias.as_deref(),
         )
-        .map(|_| ())
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
-    Ok(Json(()))
+    .map(Json)
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]

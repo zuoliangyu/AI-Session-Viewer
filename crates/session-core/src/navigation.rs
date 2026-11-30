@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::SystemTime;
 
 use lru::LruCache;
 use parking_lot::Mutex;
 use serde::Serialize;
+
+use crate::state::FileSignature;
 
 use crate::models::message::{
     question_index_from_navigation, NavigationMessage, QuestionIndexEntry,
@@ -48,18 +49,8 @@ impl NavigationIndex {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileSignature {
-    modified: SystemTime,
-    length: u64,
-}
-
 fn signature(path: &Path) -> Result<FileSignature, String> {
-    let metadata = std::fs::metadata(path).map_err(|error| error.to_string())?;
-    Ok(FileSignature {
-        modified: metadata.modified().map_err(|error| error.to_string())?,
-        length: metadata.len(),
-    })
+    FileSignature::of(path).ok_or_else(|| format!("Failed to read {}", path.display()))
 }
 
 struct CachedIndex {
@@ -113,13 +104,7 @@ fn read_index(source: &str, path: &Path) -> Result<Arc<NavigationIndex>, String>
                 return Ok(entry.index.clone());
             }
         }
-        let messages = match source {
-            "claude" => crate::parser::jsonl::parse_navigation_messages(path),
-            "codex" => crate::provider::codex::parse_navigation_messages(path),
-            "grok" => crate::provider::grok::parse_navigation_messages(path),
-            "omp" => crate::provider::omp::parse_navigation_messages(path),
-            _ => return Err(format!("Unknown source: {source}")),
-        }?;
+        let messages = crate::sources::parse_navigation(source, path)?;
         if signature(path)? != before {
             continue;
         }

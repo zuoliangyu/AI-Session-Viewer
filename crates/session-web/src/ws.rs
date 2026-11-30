@@ -17,10 +17,9 @@ const DEBOUNCE_DURATION: Duration = Duration::from_millis(1000);
 const MAX_BATCH_DURATION: Duration = Duration::from_secs(2);
 const WATCH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
-use session_core::parser::path_encoder::get_projects_dir;
-use session_core::provider::{claude, codex, grok, omp};
 use session_core::watcher_batch::{
-    collect_until_quiet, is_session_file_change, sync_root_watches, RootWatchAction, RootWatchState,
+    absorb_event, collect_until_quiet, dispatch_invalidation, provider_roots, sync_root_watches,
+    RootWatchAction, RootWatchState, ROOT_COUNT,
 };
 
 /// Shared broadcast sender for file change events
@@ -63,13 +62,8 @@ fn run_file_watcher_once(tx_clone: &broadcast::Sender<Vec<String>>) {
         }
     };
 
-    let directories = [
-        get_projects_dir(),
-        codex::get_sessions_dir(),
-        grok::get_sessions_dir(),
-        omp::get_sessions_dir(),
-    ];
-    let mut watched = [RootWatchState::default(); 4];
+    let directories = provider_roots();
+    let mut watched = [RootWatchState::default(); ROOT_COUNT];
     let mut changed = HashSet::new();
     let mut invalidated = HashSet::new();
 
@@ -96,54 +90,7 @@ fn run_file_watcher_once(tx_clone: &broadcast::Sender<Vec<String>>) {
             let paths: Vec<PathBuf> = changed.drain().collect();
             // Ordinary file events stay incremental. A changed root needs a
             // full provider refresh for files missed while it was unwatched.
-            if let Some(dir) = &directories[0] {
-                let claude_paths: Vec<std::path::PathBuf> = paths
-                    .iter()
-                    .filter(|p| p.starts_with(dir))
-                    .cloned()
-                    .collect();
-                if changed_roots.contains(dir) {
-                    claude::invalidate_cache();
-                } else if !claude_paths.is_empty() {
-                    claude::invalidate_paths(&claude_paths);
-                }
-            }
-            if let Some(dir) = &directories[1] {
-                let codex_paths: Vec<std::path::PathBuf> = paths
-                    .iter()
-                    .filter(|p| p.starts_with(dir))
-                    .cloned()
-                    .collect();
-                if changed_roots.contains(dir) {
-                    codex::invalidate_sessions_cache();
-                } else if !codex_paths.is_empty() {
-                    codex::invalidate_paths(&codex_paths);
-                }
-            }
-            if let Some(dir) = &directories[2] {
-                let grok_paths: Vec<PathBuf> = paths
-                    .iter()
-                    .filter(|path| path.starts_with(dir))
-                    .cloned()
-                    .collect();
-                if changed_roots.contains(dir) {
-                    grok::invalidate_sessions_cache();
-                } else if !grok_paths.is_empty() {
-                    grok::invalidate_paths(&grok_paths);
-                }
-            }
-            if let Some(dir) = &directories[3] {
-                let omp_paths: Vec<PathBuf> = paths
-                    .iter()
-                    .filter(|path| path.starts_with(dir))
-                    .cloned()
-                    .collect();
-                if changed_roots.contains(dir) {
-                    omp::invalidate_sessions_cache();
-                } else if !omp_paths.is_empty() {
-                    omp::invalidate_paths(&omp_paths);
-                }
-            }
+            dispatch_invalidation(&directories, &paths, &changed_roots);
 
             let paths: Vec<String> = paths
                 .iter()
@@ -166,20 +113,13 @@ fn run_file_watcher_once(tx_clone: &broadcast::Sender<Vec<String>>) {
         for event in events {
             match event {
                 Ok(event) => {
-                    if matches!(
+                    // A root can be recreated before the next poll. Its
+                    // old watch is still invalid even if the path exists.
+                    let resets = matches!(
                         event.kind,
                         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-                    ) {
-                        // A root can be recreated before the next poll. Its
-                        // old watch is still invalid even if the path exists.
-                        invalidated.extend(event.paths.iter().cloned());
-                    }
-                    changed.extend(
-                        event
-                            .paths
-                            .into_iter()
-                            .filter(|path| is_session_file_change(path)),
                     );
+                    absorb_event(event.paths, resets, &mut changed, &mut invalidated);
                 }
                 Err(error) => tracing::warn!("Watch error: {error}"),
             }

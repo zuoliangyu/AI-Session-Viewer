@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::metadata;
 use crate::models::message::{DisplayContentBlock, DisplayMessage};
 use crate::parser::jsonl as claude_parser;
-use crate::provider::{claude, codex, grok, omp};
+use crate::provider::common::truncate_ellipsis;
+use crate::provider::{claude, codex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
@@ -84,16 +85,6 @@ fn push_search_alias(search_aliases: &mut Vec<String>, alias: Option<String>) {
     }
 }
 
-/// Safely truncate a string to approximately `max_chars` characters
-fn safe_truncate(s: &str, max_chars: usize) -> String {
-    let truncated: String = s.chars().take(max_chars).collect();
-    if truncated.len() < s.len() {
-        format!("{}...", truncated)
-    } else {
-        truncated
-    }
-}
-
 /// Extract a context window around a match, operating on characters (not
 /// bytes). Implementation note: the previous version materialized two full
 /// `Vec<char>` copies of the input (one lowercased), which on a 10MB tool
@@ -109,10 +100,10 @@ fn extract_context(text: &str, query_lower: &str, context_chars: usize) -> Strin
     // index in the original `text` (lowercasing in Rust is per-codepoint
     // and doesn't change byte alignment for ASCII queries; for non-ASCII
     // queries that change length when lowercased, we fall back to
-    // safe_truncate below).
+    // truncate_ellipsis below).
     let match_byte = match text_lower.find(query_lower) {
         Some(b) => b,
-        None => return safe_truncate(text, context_chars * 2),
+        None => return truncate_ellipsis(text, context_chars * 2),
     };
 
     // Bail out if the lowercase transformation shifted byte alignments
@@ -120,7 +111,7 @@ fn extract_context(text: &str, query_lower: &str, context_chars: usize) -> Strin
     // doesn't correspond to a valid char boundary in `text`, so we
     // degrade to a safe truncation rather than risk a slicing panic.
     if !text.is_char_boundary(match_byte) {
-        return safe_truncate(text, context_chars * 2);
+        return truncate_ellipsis(text, context_chars * 2);
     }
 
     // Walk back `context_chars` chars from the match start.
@@ -265,7 +256,7 @@ fn search_messages_for_session(
         if msg.role == "user" && first_prompt.is_none() {
             for block in &msg.content {
                 if let DisplayContentBlock::Text { text } = block {
-                    first_prompt = Some(safe_truncate(text, 100));
+                    first_prompt = Some(truncate_ellipsis(text, 100));
                     if scope.includes_session()
                         && !session_name_matched
                         && text.to_lowercase().contains(query_lower)
@@ -284,7 +275,7 @@ fn search_messages_for_session(
                                 thread_name: ctx.thread_name.clone(),
                                 alias: ctx.alias.clone(),
                                 tags: ctx.tags.clone(),
-                                matched_text: safe_truncate(text, 100),
+                                matched_text: truncate_ellipsis(text, 100),
                                 role: "session".to_string(),
                                 timestamp: msg.timestamp.clone(),
                                 file_path: ctx.file_path.clone(),
@@ -357,21 +348,111 @@ pub fn global_search(
     let results: Vec<SearchResult> = match source {
         "claude" => search_claude(&query_lower, max_results, scope),
         "codex" => search_codex(&query_lower, max_results, scope),
-        "grok" => search_grok(&query_lower, max_results, scope),
-        "omp" => search_omp(&query_lower, max_results, scope),
-        _ => return Err(format!("Unknown source: {}", source)),
+        _ => {
+            crate::sources::Source::parse(source)?;
+            search_listed_sessions(source, &query_lower, max_results, scope)
+        }
     };
 
     Ok(results)
 }
 
-fn search_claude(query_lower: &str, max_results: usize, scope: SearchScope) -> Vec<SearchResult> {
+/// Search a provider that lists projects and sessions and parses a whole
+/// transcript at once (Grok, Oh My Pi, Gemini CLI, Antigravity).
+fn search_listed_sessions(
+    source: &str,
+    query_lower: &str,
+    max_results: usize,
+    scope: SearchScope,
+) -> Vec<SearchResult> {
     if max_results == 0 {
         return Vec::new();
     }
 
-    let jsonl_files = claude::collect_all_jsonl_files();
+    let mut sessions = Vec::new();
+    for project in crate::sources::get_projects(source).unwrap_or_default() {
+        let meta = metadata::load_metadata(source, &project.id);
+        for session in crate::sources::list_sessions(
+            source,
+            &project.id,
+            crate::sources::SessionListing::Current,
+        )
+        .unwrap_or_default()
+        {
+            let (alias, tags) = alias_and_tags(meta.sessions.get(&session.session_id));
+            sessions.push((project.id.clone(), project.short_name.clone(), session, alias, tags));
+        }
+    }
+
+    search_in_parallel(&sessions, max_results, |(project_id, project_name, session, alias, tags), count| {
+        let mut search_aliases = Vec::with_capacity(2);
+        push_search_alias(&mut search_aliases, session.thread_name.clone());
+        push_search_alias(&mut search_aliases, alias.clone());
+        let path = std::path::Path::new(&session.file_path);
+        if !may_match(path, query_lower, &search_aliases, tags.as_ref()) {
+            return Vec::new();
+        }
+        let Ok(messages) = crate::sources::parse_all(source, path) else {
+            return Vec::new();
+        };
+        let ctx = SearchSessionContext {
+            source: source.to_string(),
+            project_id: project_id.clone(),
+            project_name: project_name.clone(),
+            session_id: session.session_id.clone(),
+            thread_name: session.thread_name.clone(),
+            alias: alias.clone(),
+            search_aliases,
+            tags: tags.clone(),
+            file_path: session.file_path.clone(),
+        };
+        search_messages_for_session(&ctx, &messages, query_lower, scope, count, max_results)
+    })
+}
+
+/// Run `search` over `items` in parallel, stopping new work once
+/// `max_results` hits were found, and keep at most `max_results`.
+fn search_in_parallel<T: Sync>(
+    items: &[T],
+    max_results: usize,
+    search: impl Fn(&T, &AtomicUsize) -> Vec<SearchResult> + Sync + Send,
+) -> Vec<SearchResult> {
+    if max_results == 0 {
+        return Vec::new();
+    }
     let result_count = AtomicUsize::new(0);
+    let mut results: Vec<SearchResult> = items
+        .par_iter()
+        .flat_map(|item| {
+            if result_count.load(Ordering::Relaxed) >= max_results {
+                return Vec::new();
+            }
+            search(item, &result_count)
+        })
+        .collect();
+    results.truncate(max_results);
+    results
+}
+
+/// A session's alias and (non-empty) tags from its metadata.
+fn alias_and_tags(meta: Option<&metadata::SessionMeta>) -> (Option<String>, Option<Vec<String>>) {
+    (
+        meta.and_then(|meta| meta.alias.clone()),
+        meta.map(|meta| meta.tags.clone()).filter(|tags| !tags.is_empty()),
+    )
+}
+
+/// Cheap check before a full parse: an alias/title or tag mentions the
+/// query, or the raw file text does (an unreadable file never matches).
+fn may_match(path: &std::path::Path, query_lower: &str, names: &[String], tags: Option<&Vec<String>>) -> bool {
+    let mentions = |text: &String| text.to_lowercase().contains(query_lower);
+    names.iter().any(mentions)
+        || tags.is_some_and(|tags| tags.iter().any(mentions))
+        || fs::read_to_string(path).is_ok_and(|content| content.to_lowercase().contains(query_lower))
+}
+
+fn search_claude(query_lower: &str, max_results: usize, scope: SearchScope) -> Vec<SearchResult> {
+    let jsonl_files = claude::collect_all_jsonl_files();
 
     // Pre-load metadata per project for alias lookup
     let mut meta_cache: std::collections::HashMap<String, metadata::MetadataFile> =
@@ -382,307 +463,92 @@ fn search_claude(query_lower: &str, max_results: usize, scope: SearchScope) -> V
             .or_insert_with(|| metadata::load_metadata("claude", encoded_name));
     }
 
-    let results: Vec<SearchResult> = jsonl_files
-        .par_iter()
-        .flat_map(|(encoded_name, project_name, file_path)| {
-            if result_count.load(Ordering::Relaxed) >= max_results {
-                return Vec::new();
-            }
-
-            let session_id = file_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-
-            let content = match fs::read_to_string(file_path) {
-                Ok(c) => c,
-                Err(_) => return Vec::new(),
-            };
-
-            // Lookup alias and tags from metadata
-            let session_meta = meta_cache
+    search_in_parallel(&jsonl_files, max_results, |(encoded_name, project_name, file_path), count| {
+        let session_id = file_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let (metadata_alias, tags) = alias_and_tags(
+            meta_cache
                 .get(encoded_name)
-                .and_then(|m| m.sessions.get(&session_id));
-            let metadata_alias = session_meta.and_then(|s| s.alias.clone());
-            let tags = session_meta
-                .map(|s| s.tags.clone())
-                .filter(|t| !t.is_empty());
-            // The custom title is a record inside this same file, so a title
-            // match is already a content match. Decide on the content we have
-            // before paying for the title scan and full parse (two more reads).
-            let content_has_query = content.to_lowercase().contains(query_lower);
-            drop(content);
-            let metadata_alias_has_query = metadata_alias
-                .as_ref()
-                .is_some_and(|alias| alias.to_lowercase().contains(query_lower));
-            let tags_has_query = tags
-                .as_ref()
-                .map(|t| t.iter().any(|tag| tag.to_lowercase().contains(query_lower)))
-                .unwrap_or(false);
+                .and_then(|m| m.sessions.get(&session_id)),
+        );
+        // The custom title is a record inside this same file, so a title
+        // match is already a content match: decide before the title scan.
+        let names: Vec<String> = metadata_alias.iter().cloned().collect();
+        if !may_match(file_path, query_lower, &names, tags.as_ref()) {
+            return Vec::new();
+        }
 
-            if !content_has_query && !metadata_alias_has_query && !tags_has_query {
-                return Vec::new();
-            }
+        let custom_title =
+            claude_parser::scan_session_file_once(file_path).and_then(|scan| scan.custom_title);
+        let alias = custom_title.clone().or(metadata_alias.clone());
+        let mut search_aliases = Vec::with_capacity(2);
+        push_search_alias(&mut search_aliases, custom_title);
+        push_search_alias(&mut search_aliases, metadata_alias);
 
-            let custom_title =
-                claude_parser::scan_session_file_once(file_path).and_then(|scan| scan.custom_title);
-            let alias = custom_title.clone().or(metadata_alias.clone());
-            let mut search_aliases = Vec::with_capacity(2);
-            push_search_alias(&mut search_aliases, custom_title);
-            push_search_alias(&mut search_aliases, metadata_alias);
-
-            if let Ok(messages) = claude_parser::parse_all_messages_for_search(file_path) {
-                let ctx = SearchSessionContext {
-                    source: "claude".to_string(),
-                    project_id: encoded_name.clone(),
-                    project_name: project_name.clone(),
-                    session_id,
-                    thread_name: None,
-                    alias,
-                    search_aliases,
-                    tags,
-                    file_path: file_path.to_string_lossy().to_string(),
-                };
-                return search_messages_for_session(
-                    &ctx,
-                    &messages,
-                    query_lower,
-                    scope,
-                    &result_count,
-                    max_results,
-                );
-            }
-
-            Vec::new()
-        })
-        .collect();
-
-    let mut results = results;
-    results.truncate(max_results);
-    results
+        let Ok(messages) = claude_parser::parse_all_messages_for_search(file_path) else {
+            return Vec::new();
+        };
+        let ctx = SearchSessionContext {
+            source: "claude".to_string(),
+            project_id: encoded_name.clone(),
+            project_name: project_name.clone(),
+            session_id,
+            thread_name: None,
+            alias,
+            search_aliases,
+            tags,
+            file_path: file_path.to_string_lossy().to_string(),
+        };
+        search_messages_for_session(&ctx, &messages, query_lower, scope, count, max_results)
+    })
 }
 
 fn search_codex(query_lower: &str, max_results: usize, scope: SearchScope) -> Vec<SearchResult> {
-    if max_results == 0 {
-        return Vec::new();
-    }
-
     let files = codex::scan_all_session_files();
-    let result_count = AtomicUsize::new(0);
-
     // Pre-load codex metadata (single file for all sessions)
     let codex_meta = metadata::load_metadata("codex", "");
     // Pre-load Codex Desktop thread titles (session_index.jsonl, one small file)
     let thread_names = codex::load_thread_names();
 
-    let results: Vec<SearchResult> = files
-        .par_iter()
-        .flat_map(|file_path| {
-            if result_count.load(Ordering::Relaxed) >= max_results {
-                return Vec::new();
-            }
-
-            let content = match fs::read_to_string(file_path) {
-                Ok(c) => c,
-                Err(_) => return Vec::new(),
-            };
-
-            let meta = codex::extract_session_meta(file_path);
-            let (session_id, cwd) = match &meta {
-                Some(m) => (m.id.clone(), m.cwd.clone()),
-                None => {
-                    let stem = file_path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("")
-                        .to_string();
-                    (stem, String::new())
-                }
-            };
-            let short_name = cwd
-                .rsplit(['/', '\\'])
-                .find(|s| !s.is_empty())
-                .unwrap_or(&cwd)
-                .to_string();
-
-            let session_meta = codex_meta.sessions.get(&session_id);
-            let alias = session_meta.and_then(|s| s.alias.clone());
-            let tags = session_meta
-                .map(|s| s.tags.clone())
-                .filter(|t| !t.is_empty());
-            let mut search_aliases = Vec::with_capacity(1);
-            push_search_alias(&mut search_aliases, alias.clone());
-            let content_has_query = content.to_lowercase().contains(query_lower);
-            drop(content);
-            let alias_has_query = search_aliases
-                .iter()
-                .any(|candidate| candidate.to_lowercase().contains(query_lower));
-            let tags_has_query = tags
-                .as_ref()
-                .map(|t| t.iter().any(|tag| tag.to_lowercase().contains(query_lower)))
-                .unwrap_or(false);
-
-            if !content_has_query && !alias_has_query && !tags_has_query {
-                return Vec::new();
-            }
-
-            if let Ok(messages) = codex::parse_all_messages_for_search(file_path) {
-                let thread_name = thread_names.get(&session_id).cloned();
-                let ctx = SearchSessionContext {
-                    source: "codex".to_string(),
-                    project_id: cwd,
-                    project_name: short_name,
-                    session_id,
-                    thread_name,
-                    alias,
-                    search_aliases,
-                    tags,
-                    file_path: file_path.to_string_lossy().to_string(),
-                };
-                return search_messages_for_session(
-                    &ctx,
-                    &messages,
-                    query_lower,
-                    scope,
-                    &result_count,
-                    max_results,
-                );
-            }
-
-            Vec::new()
-        })
-        .collect();
-
-    let mut results = results;
-    results.truncate(max_results);
-    results
-}
-
-fn search_grok(query_lower: &str, max_results: usize, scope: SearchScope) -> Vec<SearchResult> {
-    if max_results == 0 {
-        return Vec::new();
-    }
-
-    let mut sessions = Vec::new();
-    for project in grok::get_projects().unwrap_or_default() {
-        let meta = metadata::load_metadata("grok", &project.id);
-        for session in grok::get_sessions(&project.id).unwrap_or_default() {
-            let session_meta = meta.sessions.get(&session.session_id);
-            sessions.push((
-                project.id.clone(),
-                project.short_name.clone(),
-                session,
-                session_meta.and_then(|item| item.alias.clone()),
-                session_meta
-                    .map(|item| item.tags.clone())
-                    .filter(|tags| !tags.is_empty()),
-            ));
+    search_in_parallel(&files, max_results, |file_path, count| {
+        let (session_id, cwd) = match codex::extract_session_meta(file_path) {
+            Some(meta) => (meta.id, meta.cwd),
+            None => (
+                file_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string(),
+                String::new(),
+            ),
+        };
+        let (alias, tags) = alias_and_tags(codex_meta.sessions.get(&session_id));
+        let thread_name = thread_names.get(&session_id).cloned();
+        let mut search_aliases = Vec::with_capacity(1);
+        push_search_alias(&mut search_aliases, alias.clone());
+        let names: Vec<String> = search_aliases.iter().chain(&thread_name).cloned().collect();
+        if !may_match(file_path, query_lower, &names, tags.as_ref()) {
+            return Vec::new();
         }
-    }
 
-    let result_count = AtomicUsize::new(0);
-    let results: Vec<SearchResult> = sessions
-        .par_iter()
-        .flat_map(|(project_id, project_name, session, alias, tags)| {
-            if result_count.load(Ordering::Relaxed) >= max_results {
-                return Vec::new();
-            }
-
-            let Ok(messages) = grok::parse_all_messages(std::path::Path::new(&session.file_path))
-            else {
-                return Vec::new();
-            };
-            let mut search_aliases = Vec::with_capacity(2);
-            push_search_alias(&mut search_aliases, session.thread_name.clone());
-            push_search_alias(&mut search_aliases, alias.clone());
-            let ctx = SearchSessionContext {
-                source: "grok".to_string(),
-                project_id: project_id.clone(),
-                project_name: project_name.clone(),
-                session_id: session.session_id.clone(),
-                thread_name: session.thread_name.clone(),
-                alias: alias.clone(),
-                search_aliases,
-                tags: tags.clone(),
-                file_path: session.file_path.clone(),
-            };
-
-            search_messages_for_session(
-                &ctx,
-                &messages,
-                query_lower,
-                scope,
-                &result_count,
-                max_results,
-            )
-        })
-        .collect();
-
-    let mut results = results;
-    results.truncate(max_results);
-    results
+        let Ok(messages) = codex::parse_all_messages_for_search(file_path) else {
+            return Vec::new();
+        };
+        let ctx = SearchSessionContext {
+            source: "codex".to_string(),
+            project_name: crate::provider::common::project_short_name(&cwd),
+            project_id: cwd,
+            session_id,
+            thread_name,
+            alias,
+            search_aliases,
+            tags,
+            file_path: file_path.to_string_lossy().to_string(),
+        };
+        search_messages_for_session(&ctx, &messages, query_lower, scope, count, max_results)
+    })
 }
 
-fn search_omp(query_lower: &str, max_results: usize, scope: SearchScope) -> Vec<SearchResult> {
-    if max_results == 0 {
-        return Vec::new();
-    }
-
-    let mut sessions = Vec::new();
-    for project in omp::get_projects().unwrap_or_default() {
-        let meta = metadata::load_metadata("omp", &project.id);
-        for session in omp::get_sessions(&project.id).unwrap_or_default() {
-            let session_meta = meta.sessions.get(&session.session_id);
-            sessions.push((
-                project.id.clone(),
-                project.short_name.clone(),
-                session,
-                session_meta.and_then(|item| item.alias.clone()),
-                session_meta
-                    .map(|item| item.tags.clone())
-                    .filter(|tags| !tags.is_empty()),
-            ));
-        }
-    }
-
-    let result_count = AtomicUsize::new(0);
-    let results: Vec<SearchResult> = sessions
-        .par_iter()
-        .flat_map(|(project_id, project_name, session, alias, tags)| {
-            if result_count.load(Ordering::Relaxed) >= max_results {
-                return Vec::new();
-            }
-            let Ok(messages) = omp::parse_all_messages(std::path::Path::new(&session.file_path))
-            else {
-                return Vec::new();
-            };
-            let mut search_aliases = Vec::with_capacity(2);
-            push_search_alias(&mut search_aliases, session.thread_name.clone());
-            push_search_alias(&mut search_aliases, alias.clone());
-            let ctx = SearchSessionContext {
-                source: "omp".to_string(),
-                project_id: project_id.clone(),
-                project_name: project_name.clone(),
-                session_id: session.session_id.clone(),
-                thread_name: session.thread_name.clone(),
-                alias: alias.clone(),
-                search_aliases,
-                tags: tags.clone(),
-                file_path: session.file_path.clone(),
-            };
-            search_messages_for_session(
-                &ctx,
-                &messages,
-                query_lower,
-                scope,
-                &result_count,
-                max_results,
-            )
-        })
-        .collect();
-
-    let mut results = results;
-    results.truncate(max_results);
-    results
-}

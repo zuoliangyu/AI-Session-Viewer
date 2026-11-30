@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -12,27 +12,19 @@ use crate::models::message::{
     DisplayContentBlock, DisplayMessage, PaginatedMessages, RangeMessages,
 };
 use crate::models::project::ProjectEntry;
-use crate::models::session::{SessionIndexEntry, SessionStatus};
-use crate::state::{
-    file_modified_key, get_cached_page, get_cached_range, paginate_from_range, store_full_messages,
+use crate::models::session::SessionIndexEntry;
+
+use super::common::{
+    cached_page, cached_range, first_user_prompt, group_projects, invalid_only,
+    project_short_name, recycle_project_group, status_for, ProjectLabel, SnapshotCache,
 };
+use crate::state::FileSignature;
 
-const DISK_CACHE_VERSION: u32 = 1;
+/// v2: the shared `SnapshotCache` layout.
+const DISK_CACHE_VERSION: u32 = 2;
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct OmpDiskCache {
-    version: u32,
-    sessions_by_file: HashMap<String, CachedOmpSession>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct CachedOmpSession {
-    modified_key: u64,
-    size: u64,
-    entry: SessionIndexEntry,
-}
+/// Session file → its entry.
+type OmpDiskCache = SnapshotCache<FileSignature, SessionIndexEntry>;
 
 #[derive(Debug, Clone)]
 pub struct SessionMeta {
@@ -54,42 +46,19 @@ fn sessions_cache() -> &'static Mutex<Option<OmpDiskCache>> {
 }
 
 fn disk_cache_path() -> Option<PathBuf> {
-    let dir = dirs::config_dir()?.join("ai-session-viewer");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("omp-list-cache.json"))
+    crate::app_dir::cache_file("omp-list-cache.json")
 }
 
 fn read_disk_cache() -> OmpDiskCache {
-    let Some(path) = disk_cache_path() else {
-        return OmpDiskCache::default();
-    };
-    let Ok(content) = fs::read_to_string(path) else {
-        return OmpDiskCache::default();
-    };
-    let Ok(cache) = serde_json::from_str::<OmpDiskCache>(&content) else {
-        return OmpDiskCache::default();
-    };
-    if cache.version == DISK_CACHE_VERSION {
-        cache
-    } else {
-        OmpDiskCache::default()
-    }
+    disk_cache_path()
+        .and_then(|path| crate::app_dir::read_json_cache::<OmpDiskCache>(&path))
+        .filter(|cache| cache.version == DISK_CACHE_VERSION)
+        .unwrap_or_default()
 }
 
 fn save_disk_cache(cache: &OmpDiskCache) {
-    let Some(path) = disk_cache_path() else {
-        return;
-    };
-    let Ok(content) = serde_json::to_string(cache) else {
-        return;
-    };
-    let temporary = path.with_extension("json.tmp");
-    if fs::write(&temporary, content).is_err() {
-        return;
-    }
-    if fs::rename(&temporary, &path).is_err() {
-        let _ = fs::copy(&temporary, &path);
-        let _ = fs::remove_file(&temporary);
+    if let Some(path) = disk_cache_path() {
+        let _ = crate::app_dir::write_json_cache(&path, cache);
     }
 }
 
@@ -519,20 +488,14 @@ fn file_modified_iso(path: &Path) -> Option<String> {
 fn session_entry(path: &Path) -> Option<SessionIndexEntry> {
     let header = parse_session_header(path)?;
     let messages = parse_all_messages(path).ok()?;
-    let first_prompt = messages.iter().find_map(|message| {
-        (message.role == "user").then_some(())?;
-        message.content.iter().find_map(|block| match block {
-            DisplayContentBlock::Text { text } => Some(text.chars().take(200).collect()),
-            _ => None,
-        })
-    });
 
     Some(SessionIndexEntry {
         source: "omp".to_string(),
         session_id: header.id,
         file_path: path.to_string_lossy().into_owned(),
-        first_prompt,
+        first_prompt: first_user_prompt(&messages),
         thread_name: header.title,
+        // OMP counts every message, tool-only turns included.
         message_count: messages.len() as u32,
         created: header.timestamp,
         modified: file_modified_iso(path),
@@ -544,120 +507,38 @@ fn session_entry(path: &Path) -> Option<SessionIndexEntry> {
         cli_version: None,
         alias: None,
         tags: None,
-        status: if messages.is_empty() {
-            SessionStatus::Empty
-        } else {
-            SessionStatus::Valid
-        },
+        status: status_for(messages.len() as u32),
     })
 }
 
-fn cached_session(path: &Path) -> Option<CachedOmpSession> {
-    Some(CachedOmpSession {
-        modified_key: file_modified_key(path).ok()?,
-        size: fs::metadata(path).ok()?.len(),
-        entry: session_entry(path)?,
-    })
-}
-
-fn reconcile_cache(mut cache: OmpDiskCache, files: Vec<PathBuf>) -> (OmpDiskCache, bool) {
-    let mut old = std::mem::take(&mut cache.sessions_by_file);
-    let mut sessions_by_file = HashMap::with_capacity(files.len());
-    let mut changed = cache.version != DISK_CACHE_VERSION;
-    cache.version = DISK_CACHE_VERSION;
-
-    for path in files {
-        let key = path.to_string_lossy().into_owned();
-        let modified_key = file_modified_key(&path).ok();
-        let size = fs::metadata(&path).ok().map(|metadata| metadata.len());
-        match (old.remove(&key), modified_key, size) {
-            (Some(cached), Some(modified_key), Some(size))
-                if cached.modified_key == modified_key && cached.size == size =>
-            {
-                sessions_by_file.insert(key, cached);
-            }
-            _ => {
-                changed = true;
-                if let Some(session) = cached_session(&path) {
-                    sessions_by_file.insert(key, session);
-                }
-            }
-        }
-    }
-
-    if !old.is_empty() {
-        changed = true;
-    }
-    cache.sessions_by_file = sessions_by_file;
-    (cache, changed)
+fn reconcile_cache(cache: &mut OmpDiskCache, files: Vec<PathBuf>) -> bool {
+    cache.reconcile(DISK_CACHE_VERSION, files, FileSignature::of, session_entry)
 }
 
 fn load_all_sessions() -> Vec<SessionIndexEntry> {
     let mut state = sessions_cache().lock();
-    let cache = state.take().unwrap_or_else(read_disk_cache);
-    let (cache, changed) = reconcile_cache(cache, session_files());
-    if changed {
+    let mut cache = state.take().unwrap_or_else(read_disk_cache);
+    if reconcile_cache(&mut cache, session_files()) {
         save_disk_cache(&cache);
     }
-    let sessions = cache
-        .sessions_by_file
-        .values()
-        .map(|cached| cached.entry.clone())
-        .collect();
+    let sessions = cache.values().cloned().collect();
     *state = Some(cache);
     sessions
 }
 
 fn rebuild_all_sessions() -> Vec<SessionIndexEntry> {
-    let (cache, _) = reconcile_cache(OmpDiskCache::default(), session_files());
+    let mut cache = OmpDiskCache::default();
+    reconcile_cache(&mut cache, session_files());
     save_disk_cache(&cache);
-    let sessions = cache
-        .sessions_by_file
-        .values()
-        .map(|cached| cached.entry.clone())
-        .collect();
+    let sessions = cache.values().cloned().collect();
     *sessions_cache().lock() = Some(cache);
     sessions
 }
 
 fn projects_from_sessions(sessions: Vec<SessionIndexEntry>) -> Vec<ProjectEntry> {
-    let mut grouped: BTreeMap<String, Vec<SessionIndexEntry>> = BTreeMap::new();
-    for session in sessions {
-        let Some(cwd) = session.cwd.clone() else {
-            continue;
-        };
-        grouped.entry(cwd).or_default().push(session);
-    }
-
-    grouped
-        .into_iter()
-        .map(|(id, sessions)| {
-            let short_name = Path::new(&id)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .filter(|name| !name.is_empty())
-                .unwrap_or(&id)
-                .to_string();
-            ProjectEntry {
-                source: "omp".to_string(),
-                id: id.clone(),
-                display_path: id.clone(),
-                short_name,
-                session_count: sessions
-                    .iter()
-                    .filter(|session| session.status == SessionStatus::Valid)
-                    .count(),
-                last_modified: sessions
-                    .iter()
-                    .filter_map(|session| session.modified.clone())
-                    .max(),
-                model_provider: None,
-                alias: None,
-                path_exists: Path::new(&id).exists(),
-                is_virtual: false,
-            }
-        })
-        .collect()
+    group_projects("omp", sessions, |session| session.cwd.clone(), |id, _| {
+        ProjectLabel::directory(id)
+    })
 }
 
 pub fn get_projects() -> Result<Vec<ProjectEntry>, String> {
@@ -713,27 +594,17 @@ pub fn refresh_sessions_cache(project_id: &str) -> Result<Vec<SessionIndexEntry>
 }
 
 pub fn get_invalid_sessions(project_id: &str) -> Result<Vec<SessionIndexEntry>, String> {
-    Ok(get_sessions(project_id)?
-        .into_iter()
-        .filter(|session| session.status != SessionStatus::Valid)
-        .collect())
+    Ok(invalid_only(get_sessions(project_id)?))
 }
 
 pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, String> {
     if project_id.trim().is_empty() {
         return Err("Invalid project id".to_string());
     }
-    let project_name = Path::new(project_id)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(project_id)
-        .to_string();
     // OMP sessions of one project may sit next to other projects' files, so
     // collect them (plus artifact dirs) into one grouped recycle-bin entry
     // instead of one "session" row each.
-    let mut paths = Vec::new();
-    let mut session_ids = Vec::new();
+    let mut sessions = Vec::new();
     for session in get_sessions(project_id)? {
         let path = match crate::paths::validate_session_file("omp", &session.file_path) {
             Ok(path) => path,
@@ -748,29 +619,13 @@ pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, S
         let Ok(artifact_dir) = crate::recyclebin::session_artifact_dir(&path) else {
             continue;
         };
-        paths.push(path);
+        let mut paths = vec![path];
         paths.extend(artifact_dir);
-        session_ids.push(session.session_id);
+        sessions.push((paths, session.session_id));
     }
-    let sessions_deleted = session_ids.len();
-    if sessions_deleted > 0 {
-        crate::recyclebin::move_group_to_recyclebin(
-            &paths,
-            "omp",
-            project_id,
-            None,
-            Some(project_name),
-        )?;
-        for session_id in &session_ids {
-            let _ = crate::metadata::remove_session_meta("omp", project_id, session_id);
-        }
-    }
+    let result = recycle_project_group("omp", project_id, project_short_name(project_id), sessions);
     invalidate_sessions_cache();
-    Ok(super::claude::DeleteResult {
-        sessions_deleted,
-        config_cleaned: false,
-        bookmarks_removed: 0,
-    })
+    result
 }
 
 pub fn parse_session_messages(
@@ -779,13 +634,7 @@ pub fn parse_session_messages(
     page_size: usize,
     from_end: bool,
 ) -> Result<PaginatedMessages, String> {
-    if let Some(cached) = get_cached_page(path, page, page_size, from_end)? {
-        return Ok(cached);
-    }
-    let messages = parse_all_messages(path)?;
-    store_full_messages(path, &messages)?;
-    paginate_from_range(&messages, messages.len(), page, page_size, from_end, 0)
-        .ok_or_else(|| "Requested message page is outside OMP session range".to_string())
+    cached_page(path, page, page_size, from_end, parse_all_messages)
 }
 
 pub fn parse_messages_range(
@@ -793,25 +642,148 @@ pub fn parse_messages_range(
     start: usize,
     end: usize,
 ) -> Result<RangeMessages, String> {
-    if let Some((messages, total)) = get_cached_range(path, start, end)? {
-        return Ok(RangeMessages {
-            messages,
-            total,
-            start: start.min(total),
-            end: end.min(total),
+    cached_range(path, start, end, parse_all_messages)
+}
+
+// ── Usage (cc-switch rules) ──
+
+/// A session's sub-agents write `<session>/<agent>.jsonl` next to it; their
+/// requests are billed to the parent session.
+fn subagent_files(session_file: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(session_file.with_extension("")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect()
+}
+
+pub(crate) fn usage_session_for_file(path: &Path) -> Option<crate::transcript_stats::SessionRef> {
+    let meta = extract_session_meta(path)?;
+    let mut usage_paths = vec![path.to_path_buf()];
+    usage_paths.extend(subagent_files(path));
+    Some(crate::transcript_stats::SessionRef {
+        project_id: meta.cwd,
+        session_id: meta.id,
+        file_path: path.to_string_lossy().into_owned(),
+        usage_paths,
+    })
+}
+
+pub(crate) fn usage_sessions() -> Vec<crate::transcript_stats::SessionRef> {
+    session_files()
+        .iter()
+        .filter_map(|path| usage_session_for_file(path))
+        .collect()
+}
+
+/// Requests of one Oh My Pi transcript. Usage rides on assistant and
+/// tool-result `message` entries, `compaction` / `branch_summary` entries,
+/// and top-level `model_usage` entries (auto-thinking judges, job widgets).
+/// `input` excludes cache reads/writes; the logged `cost` (its `total`, or the
+/// sum of its parts) is preferred over local pricing. An entry repeated with
+/// the same id and timestamp is billed once.
+pub(crate) fn transcript_usage(
+    path: &Path,
+) -> Result<Vec<crate::transcript_stats::TranscriptUsage>, String> {
+    use crate::models::pricing::TokenCounts;
+    use crate::transcript_stats::TranscriptUsage;
+
+    let file = fs::File::open(path).map_err(|error| format!("Failed to open OMP session: {error}"))?;
+    let mut usage = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let entry_type = entry.get("type").and_then(Value::as_str).unwrap_or("");
+        // `carrier` holds provider/model/duration: the nested message for
+        // message entries, the entry itself for `model_usage`.
+        let (kind, counters, carrier) = match entry_type {
+            "message" => {
+                let Some(message) = entry.get("message") else { continue };
+                match message.get("role").and_then(Value::as_str) {
+                    Some("assistant") => ("assistant", message.get("usage"), Some(message)),
+                    Some("toolResult") => ("tool_result", message.get("usage"), None),
+                    _ => continue,
+                }
+            }
+            "compaction" | "branch_summary" => (entry_type, entry.get("usage"), None),
+            "model_usage" => ("model_usage", entry.get("usage"), Some(&entry)),
+            _ => continue,
+        };
+        let Some(counters) = counters.filter(|counters| counters.is_object()) else {
+            continue;
+        };
+
+        let number = |key: &str| counters.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let tokens = TokenCounts {
+            input: number("input"),
+            cache_read: number("cacheRead"),
+            cache_write_5m: number("cacheWrite"),
+            cache_write_1h: 0,
+            output: number("output"),
+        };
+        let cost = |key: &str| {
+            counters
+                .get("cost")
+                .and_then(|cost| cost.get(key))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(0.0)
+        };
+        let reported = match cost("total") {
+            total if total > 0.0 => total,
+            _ => cost("input") + cost("output") + cost("cacheRead") + cost("cacheWrite"),
+        };
+        if tokens.prompt_tokens() + tokens.output == 0 && reported <= 0.0 {
+            continue;
+        }
+
+        let id = entry.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let timestamp = super::common::rfc3339_from_json(entry.get("timestamp"))
+            .or_else(|| super::common::rfc3339_from_json(carrier.and_then(|c| c.get("timestamp"))))
+            .unwrap_or_default();
+        if !id.is_empty() && !seen.insert((kind.to_string(), id.clone(), timestamp.clone())) {
+            continue;
+        }
+
+        let text = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(ToString::to_string)
+        };
+        let model = carrier
+            .and_then(|carrier| {
+                text(carrier.get("responseModel")).or_else(|| text(carrier.get("model")))
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let duration_ms = carrier
+            .and_then(|carrier| carrier.get("duration"))
+            .and_then(Value::as_f64)
+            .filter(|ms| *ms > 0.0)
+            .map(|ms| ms.round() as u64);
+
+        usage.push(TranscriptUsage {
+            message_uuid: (!id.is_empty()).then_some(id),
+            timestamp,
+            model,
+            tokens,
+            reported_cost_usd: (reported > 0.0).then_some(reported),
+            reported_cost_partial: false,
+            duration_ms,
         });
     }
-    let messages = parse_all_messages(path)?;
-    let total = messages.len();
-    store_full_messages(path, &messages)?;
-    let start = start.min(total);
-    let end = end.min(total).max(start);
-    Ok(RangeMessages {
-        messages: messages[start..end].to_vec(),
-        total,
-        start,
-        end,
-    })
+    Ok(usage)
 }
 
 #[cfg(test)]
@@ -975,6 +947,51 @@ mod tests {
         let xdg_data = root.join("data");
 
         assert_eq!(xdg_sessions_dir(None, Some(xdg_data), true), None);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn usage_carriers_prefer_logged_cost_and_skip_repeats() {
+        let root = std::env::temp_dir().join(format!(
+            "ai-session-viewer-omp-usage-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.jsonl");
+        let assistant = serde_json::json!({"type": "message", "id": "a1", "timestamp": "2026-10-29T13:26:00.000Z",
+            "message": {"role": "assistant", "provider": "openai", "model": "gpt-4o", "duration": 1234.4,
+                "usage": {"input": 100, "output": 20, "cacheRead": 50, "cacheWrite": 5, "totalTokens": 175,
+                    "cost": {"input": 0.1, "output": 0.2, "cacheRead": 0, "cacheWrite": 0, "total": 0}}}});
+        let rows = [
+            serde_json::json!({"type": "session", "id": "s", "cwd": "/w"}),
+            assistant.clone(),
+            assistant,
+            serde_json::json!({"type": "model_usage", "id": "judge-1", "timestamp": "2026-10-29T13:26:53.160Z",
+                "provider": "workbuddy", "model": "deepseek-v4.1-flash",
+                "usage": {"input": 312, "output": 110, "cacheRead": 2432, "cacheWrite": 0, "cost": {"total": 0.000240192}}}),
+            serde_json::json!({"type": "compaction", "id": "c1", "timestamp": "2026-10-29T13:29:00.000Z",
+                "usage": {"input": 11, "output": 12, "cacheRead": 2, "cacheWrite": 3, "cost": {"total": 0}}}),
+            serde_json::json!({"type": "message", "message": {"role": "user", "usage": {"input": 9}}}),
+        ];
+        fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let sub_dir = root.join("session");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("agent.jsonl"), "").unwrap();
+
+        let usage = transcript_usage(&path).unwrap();
+        assert_eq!(usage.len(), 3);
+        let first = &usage[0];
+        assert_eq!(first.model, "gpt-4o");
+        assert_eq!((first.tokens.input, first.tokens.cache_read, first.tokens.cache_write_5m), (100, 50, 5));
+        assert!((first.reported_cost_usd.unwrap() - 0.3).abs() < 1e-12);
+        assert_eq!(first.duration_ms, Some(1234));
+        assert_eq!(usage[1].model, "deepseek-v4.1-flash");
+        assert_eq!(usage[2].model, "unknown");
+        assert_eq!(usage[2].reported_cost_usd, None);
+
+        let session = usage_session_for_file(&path).unwrap();
+        assert_eq!(session.project_id, "/w");
+        assert_eq!(session.usage_paths.len(), 2);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -4,11 +4,16 @@ import { stripTypeScriptTypes as stripTypes } from "node:module";
 
 // Exercise the real transport module with an in-memory WebSocket and fetch.
 // No server, CLI, credentials or network connection is used.
+// The data: URL modules below cannot resolve relative imports, so the shared
+// id helper is imported by absolute file URL.
+const idImport = 'import { generateUUID } from "../utils/id";';
+const idModuleImport = `import { generateUUID } from ${JSON.stringify(new URL("../src/utils/id.ts", import.meta.url).href)};`;
 let source = stripTypes(await readFile(new URL("../src/services/webApi.ts", import.meta.url), "utf8"));
 source = source
   .replace('import { t } from "../i18n/index.js";', 'const t = (text) => text;')
   .replace('import { getApiBaseUrl, getApiToken } from "./nodeConfig";',
-    'const getApiBaseUrl = () => "http://mock.invalid"; const getApiToken = () => null;');
+    'const getApiBaseUrl = () => "http://mock.invalid"; const getApiToken = () => null;')
+  .replace(idImport, idModuleImport);
 
 class MockWebSocket extends EventTarget {
   static OPEN = 1;
@@ -135,7 +140,8 @@ let storeSource = stripTypes(await readFile(new URL("../src/stores/chatStore.ts"
 storeSource = storeSource
   .replace('import { t } from "../i18n/index.js";', 'const t = (text) => text;')
   .replace('import { create } from "zustand";', 'const create = globalThis.__chatLifecycleCreate;')
-  .replace('import { api } from "../services/api";', 'const api = globalThis.__chatLifecycleApi;');
+  .replace('import { api } from "../services/api";', 'const api = globalThis.__chatLifecycleApi;')
+  .replace(idImport, idModuleImport);
 const { useChatStore } = await import(`data:text/javascript;base64,${Buffer.from(storeSource).toString("base64")}`);
 const state = () => useChatStore.getState();
 

@@ -3,6 +3,8 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use crate::provider::common::truncate_ellipsis;
+
 use crate::models::message::{
     ContentBlock, ContentValue, DisplayContentBlock, DisplayMessage, PaginatedMessages, RawRecord,
 };
@@ -398,52 +400,6 @@ pub fn append_custom_title(
     Ok(())
 }
 
-/// Extract the first user prompt from a JSONL file
-pub fn extract_first_prompt(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("\"type\":\"user\"") {
-            continue;
-        }
-
-        let record: RawRecord = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-
-        if record.record_type == "user" {
-            if let Some(msg) = &record.message {
-                if msg.role == "user" {
-                    match &msg.content {
-                        ContentValue::Text(s) => {
-                            if !s.is_empty() {
-                                return Some(truncate_string(s, 200));
-                            }
-                        }
-                        ContentValue::Blocks(blocks) => {
-                            for block in blocks {
-                                if let ContentBlock::Text { text } = block {
-                                    if !text.is_empty() {
-                                        return Some(truncate_string(text, 200));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Extract session metadata (session_id, git_branch, etc.) from the first few lines
 pub fn extract_session_metadata(path: &Path) -> Option<(String, Option<String>, Option<String>)> {
     let file = File::open(path).ok()?;
@@ -641,7 +597,7 @@ pub fn scan_session_file_once(path: &Path) -> Option<SessionFileScan> {
                                 if let Some(text) =
                                     extract_first_text_from_json_content(msg.get("content"))
                                 {
-                                    scan.first_prompt = Some(truncate_string(&text, 200));
+                                    scan.first_prompt = Some(truncate_ellipsis(&text, 200));
                                 }
                             }
                         }
@@ -715,11 +671,3 @@ fn extract_first_text_from_json_content(content: Option<&serde_json::Value>) -> 
     }
 }
 
-fn truncate_string(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max_len).collect();
-        format!("{}...", truncated)
-    }
-}

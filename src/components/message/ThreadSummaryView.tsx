@@ -12,6 +12,8 @@ import { formatTime } from "./utils";
 import { useAppStore } from "../../stores/appStore";
 import { useSessionFork } from "./useSessionFork";
 import { questionDepths } from "./questionDepths";
+import { sourceSupportsFork } from "../layout/sourceOptions";
+import { getAssistantName } from "../../utils/sources";
 
 interface ThreadSummaryViewProps {
   questions: QuestionIndexEntry[];
@@ -96,10 +98,10 @@ export const ThreadSummaryView = memo(function ThreadSummaryView({
     () => questions.some((question) => question.parentMessageIndex !== null),
     [questions],
   );
-  const assistantName = source === "codex" ? "Codex" : source === "omp" ? "Oh My Pi" : source === "grok" ? "Grok" : "Claude";
+  const assistantName = getAssistantName(source);
 
   const { fork: handleFork, pendingMessageId: forkingMsgId, error: forkError } = useSessionFork(source, filePath);
-  const canFork = Boolean(filePath);
+  const canFork = Boolean(filePath) && sourceSupportsFork(source);
 
   if (items.length === 0) {
     return (

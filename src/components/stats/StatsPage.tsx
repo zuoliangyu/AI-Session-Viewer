@@ -3,9 +3,11 @@ import { useTranslation } from "react-i18next";
 import { useEffect, useState, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
+import { getSourceLabel, type SessionSource } from "../layout/sourceOptions";
 import { api } from "../../services/api";
 import type { RequestRecord } from "../../types";
 import { formatDateOnly, formatDateTime, getSystemTimeZone } from "../../utils/dateTime";
+import { formatCost, formatTokens } from "../../utils/format";
 import {
   BarChart,
   Bar,
@@ -76,19 +78,15 @@ function getDateRange(
   }
 }
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toString();
-}
-
-function formatCost(usd: number): string {
-  if (usd >= 100) return `$${usd.toFixed(0)}`;
-  if (usd >= 1) return `$${usd.toFixed(2)}`;
-  if (usd >= 0.01) return `$${usd.toFixed(3)}`;
-  if (usd > 0) return `$${usd.toFixed(4)}`;
-  return "$0";
-}
+/** Hint shown when a source has no stats (functions so the active language is used). */
+const EMPTY_STATS_HINT: Record<SessionSource, () => string> = {
+  claude: () => t("请确认 ~/.claude/ 目录下存在统计数据。"),
+  codex: () => t("请确认 ~/.codex/sessions/ 目录下存在会话数据。"),
+  grok: () => t("请确认 ~/.grok/sessions/ 下的会话目录中存在 updates.jsonl 用量记录。"),
+  omp: () => t("请确认 Oh My Pi 的会话目录中存在带用量的会话。"),
+  gemini: () => t("请确认 ~/.gemini/tmp/ 目录下存在 Gemini CLI 会话数据。"),
+  antigravity: () => t("请确认 ~/.gemini/antigravity*/brain/ 目录下存在 Antigravity 会话数据。"),
+};
 
 // Stable color per model so the cache-hit and cost-by-model charts agree.
 const MODEL_COLORS = [
@@ -399,10 +397,7 @@ export function StatsPage() {
   }
 
   if (!tokenSummary) {
-    const hint =
-      source === "claude"
-        ? t("请确认 ~/.claude/ 目录下存在统计数据。")
-        : t("请确认 ~/.codex/sessions/ 目录下存在会话数据。");
+    const hint = EMPTY_STATS_HINT[source]();
     return (
       <div className="p-6 text-muted-foreground">
         {t("未找到统计数据。")}{hint}
@@ -459,7 +454,7 @@ export function StatsPage() {
       <div className="workspace-page-header">
         <h1 className="workspace-page-title">
           {t("使用统计")}<span className="text-sm font-normal text-muted-foreground ml-2">
-            ({source === "claude" ? "Claude" : "Codex"})
+            ({getSourceLabel(source)})
           </span>
         </h1>
         <button

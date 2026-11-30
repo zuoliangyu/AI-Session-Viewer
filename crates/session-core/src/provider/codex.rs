@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 
 mod usage_cache;
 
@@ -13,10 +13,13 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use super::common::{system_time_rfc3339, truncate_ellipsis};
+use crate::parser::path_encoder::short_name_from_path;
+
 use crate::models::message::{DisplayContentBlock, DisplayMessage, PaginatedMessages};
 use crate::models::project::ProjectEntry;
 use crate::models::session::{SessionIndexEntry, SessionStatus};
-use crate::models::stats::{DailyTokenEntry, TokenUsageSummary};
+use crate::models::stats::TokenUsageSummary;
 use crate::state::{
     clear_message_cache, clear_message_cache_for_path, file_modified_key, get_cached_full_messages,
     get_cached_page, paginate_from_range, store_full_messages, store_partial_messages,
@@ -173,30 +176,16 @@ struct CachedSessions {
 }
 
 fn disk_cache_path() -> Option<PathBuf> {
-    let dir = dirs::config_dir()?.join("ai-session-viewer");
-    let _ = fs::create_dir_all(&dir);
-    Some(dir.join("codex-list-cache.json"))
+    crate::app_dir::cache_file("codex-list-cache.json")
 }
 
 fn read_disk_cache() -> CodexDiskCache {
-    let path = match disk_cache_path() {
-        Some(path) => path,
-        None => return CodexDiskCache::default(),
-    };
-
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(_) => return CodexDiskCache::default(),
-    };
-
-    let mut cache: CodexDiskCache = match serde_json::from_str(&content) {
-        Ok(cache) => cache,
-        Err(_) => return CodexDiskCache::default(),
-    };
-
-    if cache.version != DISK_CACHE_VERSION {
+    let Some(mut cache) = disk_cache_path()
+        .and_then(|path| crate::app_dir::read_json_cache::<CodexDiskCache>(&path))
+        .filter(|cache| cache.version == DISK_CACHE_VERSION)
+    else {
         return CodexDiskCache::default();
-    }
+    };
 
     if cache.session_cache_version != SESSION_CACHE_VERSION {
         cache.session_cache_version = SESSION_CACHE_VERSION;
@@ -247,15 +236,7 @@ where
 
 fn save_disk_cache(cache: &CodexDiskCache) {
     if let Some(path) = disk_cache_path() {
-        if let Ok(json) = serde_json::to_string(cache) {
-            let tmp_path = path.with_extension("json.tmp");
-            if fs::write(&tmp_path, json).is_err() {
-                return;
-            }
-            if fs::rename(&tmp_path, &path).is_err() && fs::copy(&tmp_path, &path).is_ok() {
-                let _ = fs::remove_file(tmp_path);
-            }
-        }
+        let _ = crate::app_dir::write_json_cache(&path, cache);
     }
 }
 
@@ -589,14 +570,6 @@ pub fn cleanup_all_orphan_dirs() -> Result<usize, String> {
     ))
 }
 
-fn short_name_from_path(path: &str) -> String {
-    let path = path.trim_end_matches(['/', '\\']);
-    if let Some(pos) = path.rfind(['/', '\\']) {
-        path[pos + 1..].to_string()
-    } else {
-        path.to_string()
-    }
-}
 
 pub(crate) fn extract_date_from_path(path: &Path) -> Option<String> {
     let components: Vec<&str> = path
@@ -815,7 +788,7 @@ fn scan_session_file(path: &Path) -> SessionFileScan {
                     if role != "developer" && role != "system" {
                         if first_prompt.is_none() && role == "user" {
                             first_prompt = extract_first_prompt_text(payload)
-                                .map(|text| truncate_string(&text, 200));
+                                .map(|text| truncate_ellipsis(&text, 200));
                         }
                         if !extract_message_content(payload).is_empty() {
                             message_count += 1;
@@ -895,12 +868,6 @@ fn value_has_visible_content(value: &Value) -> bool {
     }
 }
 
-fn systemtime_to_rfc3339(t: std::time::SystemTime) -> String {
-    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    chrono::DateTime::from_timestamp(d.as_secs() as i64, 0)
-        .map(|dt| dt.to_rfc3339())
-        .unwrap_or_default()
-}
 
 /// Read one rollout file's `session_meta` + timestamps into an index entry.
 /// `None` when the file has no `session_meta` row (or can't be read).
@@ -916,11 +883,11 @@ fn file_meta_for(path: &Path) -> Option<CodexFileMeta> {
     let modified = file_meta
         .as_ref()
         .and_then(|m| m.modified().ok())
-        .map(systemtime_to_rfc3339);
+        .map(system_time_rfc3339);
     let created = file_meta
         .as_ref()
         .and_then(|m| m.created().ok())
-        .map(systemtime_to_rfc3339);
+        .map(system_time_rfc3339);
     Some(CodexFileMeta {
         path: path.to_string_lossy().to_string(),
         modified_key: file_modified_key(path).unwrap_or_default(),
@@ -1333,10 +1300,7 @@ pub fn get_sessions(cwd: &str) -> Result<Vec<SessionIndexEntry>, String> {
 }
 
 pub fn get_invalid_sessions(cwd: &str) -> Result<Vec<SessionIndexEntry>, String> {
-    Ok(get_sessions(cwd)?
-        .into_iter()
-        .filter(|entry| entry.status != SessionStatus::Valid)
-        .collect())
+    Ok(super::common::invalid_only(get_sessions(cwd)?))
 }
 
 // ── Message parsing ──
@@ -1670,7 +1634,7 @@ fn display_message_from_row(row: &Value) -> Option<DisplayMessage> {
                 model: None,
                 content: vec![DisplayContentBlock::FunctionCall {
                     name,
-                    arguments: truncate_string(&arguments, MAX_ARGS_SIZE),
+                    arguments: truncate_ellipsis(&arguments, MAX_ARGS_SIZE),
                     call_id,
                 }],
             })
@@ -1700,7 +1664,7 @@ fn display_message_from_row(row: &Value) -> Option<DisplayMessage> {
                 model: None,
                 content: vec![DisplayContentBlock::FunctionCallOutput {
                     call_id,
-                    output: truncate_string(&output, MAX_OUTPUT_BLOCK_SIZE),
+                    output: truncate_ellipsis(&output, MAX_OUTPUT_BLOCK_SIZE),
                 }],
             })
         }
@@ -1751,7 +1715,7 @@ fn extract_message_content(payload: &Value) -> Vec<DisplayContentBlock> {
                         let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
                         if !text.trim().is_empty() {
                             blocks.push(DisplayContentBlock::Text {
-                                text: truncate_string(text, MAX_TEXT_BLOCK_SIZE),
+                                text: truncate_ellipsis(text, MAX_TEXT_BLOCK_SIZE),
                             });
                         }
                     }
@@ -1759,7 +1723,7 @@ fn extract_message_content(payload: &Value) -> Vec<DisplayContentBlock> {
                         let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
                         if !text.trim().is_empty() {
                             blocks.push(DisplayContentBlock::Reasoning {
-                                text: truncate_string(text, MAX_TEXT_BLOCK_SIZE),
+                                text: truncate_ellipsis(text, MAX_TEXT_BLOCK_SIZE),
                             });
                         }
                     }
@@ -1769,7 +1733,7 @@ fn extract_message_content(payload: &Value) -> Vec<DisplayContentBlock> {
         } else if let Some(s) = content.as_str() {
             if !s.trim().is_empty() {
                 blocks.push(DisplayContentBlock::Text {
-                    text: truncate_string(s, MAX_TEXT_BLOCK_SIZE),
+                    text: truncate_ellipsis(s, MAX_TEXT_BLOCK_SIZE),
                 });
             }
         }
@@ -1778,165 +1742,138 @@ fn extract_message_content(payload: &Value) -> Vec<DisplayContentBlock> {
     blocks
 }
 
-pub fn extract_first_prompt(path: &Path) -> Option<String> {
-    let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !trimmed.contains("\"role\"") || !trimmed.contains("\"user\"") {
-            continue;
-        }
-
-        let row: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let row_type = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if row_type != "response_item" {
-            continue;
-        }
-
-        if let Some(payload) = row.get("payload") {
-            let payload_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if payload_type != "message" {
-                continue;
+/// Every rollout that carries usage: `sessions/<y>/<m>/<d>/` and
+/// `archived_sessions/`, plain `.jsonl` or `.jsonl.zst` (written by Codex's
+/// local thread-store compression for idle threads). A thread present in
+/// several forms is read once, preferring the plain file, then `sessions/`.
+pub(crate) fn usage_session_files() -> Vec<PathBuf> {
+    fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                if depth > 0 {
+                    collect(&path, depth - 1, out);
+                }
+            } else if is_usage_rollout(&path) {
+                out.push(path);
             }
-            let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role != "user" {
-                continue;
-            }
+        }
+    }
 
-            if let Some(content) = payload.get("content").and_then(|c| c.as_array()) {
-                for item in content {
-                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if item_type == "input_text" || item_type == "text" {
-                        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                            if !text.is_empty() {
-                                return Some(truncate_string(text, 200));
-                            }
-                        }
-                    }
+    let Some(sessions_dir) = get_sessions_dir() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::new();
+    collect(&sessions_dir, 3, &mut candidates);
+    if let Some(archived) = sessions_dir.parent().map(|home| home.join("archived_sessions")) {
+        collect(&archived, 3, &mut candidates);
+    }
+
+    let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    for path in candidates {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        let logical = name.trim_end_matches(".zst").to_string();
+        match index_by_name.get(&logical) {
+            Some(&index) => {
+                if is_zstd_rollout(&files[index]) && !is_zstd_rollout(&path) {
+                    files[index] = path;
                 }
             }
-        }
-    }
-    None
-}
-
-pub fn count_messages(path: &Path) -> u32 {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return 0,
-    };
-    let reader = BufReader::new(file);
-    let mut count: u32 = 0;
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-
-        // More precise matching: check type field value, not arbitrary string position
-        if (trimmed.contains("\"type\":\"response_item\"")
-            || trimmed.contains("\"type\": \"response_item\""))
-            && (trimmed.contains("\"type\":\"message\"")
-                || trimmed.contains("\"type\": \"message\""))
-            && !trimmed.contains("\"developer\"")
-            && !trimmed.contains("\"system\"")
-        {
-            count += 1;
-        }
-    }
-    count
-}
-
-// ── Token info ──
-
-pub struct TokenInfo {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_tokens: u64,
-}
-
-pub fn extract_token_info(path: &Path) -> Option<TokenInfo> {
-    let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-    let mut last_token_info: Option<TokenInfo> = None;
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() || !trimmed.contains("\"token_count\"") {
-            continue;
-        }
-
-        let row: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let row_type = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if row_type != "event_msg" {
-            continue;
-        }
-
-        if let Some(payload) = row.get("payload") {
-            let payload_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if payload_type != "token_count" {
-                continue;
-            }
-
-            if let Some(info) = payload.get("info").and_then(|i| i.get("total_token_usage")) {
-                let input = info
-                    .get("input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let output = info
-                    .get("output_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let total = info
-                    .get("total_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(input + output);
-
-                last_token_info = Some(TokenInfo {
-                    input_tokens: input,
-                    output_tokens: output,
-                    total_tokens: total,
-                });
+            None => {
+                index_by_name.insert(logical, files.len());
+                files.push(path);
             }
         }
     }
-
-    last_token_info
+    files
 }
 
-/// Extract per-turn token deltas from a Codex rollout. The rollout emits
-/// cumulative `total_token_usage` after each turn, so the per-turn cost is
-/// the delta between consecutive events. The first event's delta equals its
-/// own totals (everything up to that turn).
-fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
+fn is_usage_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+}
+
+fn is_zstd_rollout(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+/// A line reader over a plain or zstd-compressed rollout; compressed
+/// rollouts are decoded as they are read.
+fn open_rollout(path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let reader = BufReader::new(file);
+    if is_zstd_rollout(path) {
+        let frames = super::common::ZstdFrames::new(BufReader::with_capacity(256 * 1024, file));
+        Ok(Box::new(BufReader::with_capacity(256 * 1024, frames)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
+/// Codex model ids as priced: lowercase, without a `provider/` prefix or a
+/// `-YYYY-MM-DD` / `-YYYYMMDD` snapshot suffix.
+fn normalize_model(raw: &str) -> String {
+    let mut name = raw.trim().to_lowercase();
+    if let Some(position) = name.rfind('/') {
+        name = name[position + 1..].to_string();
+    }
+    let is_digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    let has_iso_date = name.len() > 11
+        && name.is_char_boundary(name.len() - 11)
+        && name[name.len() - 11..].starts_with('-')
+        && {
+            let parts: Vec<&str> = name[name.len() - 10..].split('-').collect();
+            parts.len() == 3
+                && parts[0].len() == 4
+                && parts[1].len() == 2
+                && parts[2].len() == 2
+                && parts.iter().all(|part| is_digits(part))
+        };
+    if has_iso_date {
+        name.truncate(name.len() - 11);
+        return name;
+    }
+    let compact_base = name
+        .rsplit_once('-')
+        .filter(|(base, suffix)| !base.is_empty() && suffix.len() == 8 && is_digits(suffix))
+        .map(|(base, _)| base.to_string());
+    compact_base.unwrap_or(name)
+}
+
+fn model_field(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(normalize_model)
+}
+
+/// Extract per-request token usage from a Codex rollout, following the
+/// cc-switch rules:
+/// - `last_token_usage` is the exact per-request usage; without it the delta
+///   of `total_token_usage` against the high-water mark is used, and the mark
+///   advances on every snapshot that has a total.
+/// - Rate-limit refreshes re-emit an unchanged snapshot; a (total, last)
+///   signature equal to the same `rate_limits.limit_id`'s previous one or to
+///   the immediately preceding event counts as zero.
+/// - Remote compaction writes its usage only in a top-level
+///   `token_usage_record`; it is billed when the next `token_count` carries
+///   an all-zero `last` that doesn't already match it.
+/// - The model comes from `turn_context`, `thread_settings_applied`, or the
+///   snapshot's own `info.model`.
+fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
+    let reader = open_rollout(path)?;
     let mut events: Vec<TokenEvent> = Vec::new();
+    let mut signatures: Vec<(String, TokenSignature)> = Vec::new();
     let mut model = "unknown".to_string();
-    let mut previous_total = RawUsage::default();
-    let mut session_meta: Option<(String, String)> = None;
+    let mut high_water: Option<RawUsage> = None;
+    let mut last_signature_by_source: HashMap<Option<String>, TokenSignature> = HashMap::new();
+    let mut previous_signature: Option<TokenSignature> = None;
+    let mut pending_record: Option<TokenEvent> = None;
+    let mut session_meta: Option<SessionMetaFields> = None;
 
     for (line_index, line) in reader.lines().enumerate() {
         let line = line.map_err(|error| error.to_string())?;
@@ -1945,6 +1882,8 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
         if trimmed.is_empty()
             || !(trimmed.contains("\"token_count\"")
                 || trimmed.contains("\"turn_context\"")
+                || trimmed.contains("\"thread_settings_applied\"")
+                || trimmed.contains("\"token_usage_record\"")
                 || (needs_meta && trimmed.contains("\"session_meta\"")))
         {
             continue;
@@ -1954,101 +1893,325 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
             Ok(v) => v,
             Err(_) => continue,
         };
+        let timestamp = row
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
 
-        let row_type = row.get("type").and_then(|v| v.as_str());
-        if needs_meta && row_type == Some("session_meta") {
-            if let Some(payload) = row.get("payload") {
-                session_meta = Some((
-                    payload.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                    payload.get("cwd").and_then(Value::as_str).unwrap_or("").to_string(),
-                ));
+        match row.get("type").and_then(Value::as_str) {
+            Some("session_meta") if needs_meta => {
+                if let Some(payload) = row.get("payload") {
+                    session_meta = Some(SessionMetaFields::from_payload(payload, &timestamp));
+                }
+                continue;
             }
-        }
-        if row_type == Some("turn_context") {
-            // Provider names (such as "openai") are not model identifiers.
-            // Capture each turn's model so /model changes split usage correctly.
-            model = row
-                .get("payload")
-                .and_then(|payload| payload.get("model"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .unwrap_or("unknown")
-                .to_string();
-            continue;
-        }
-        if row_type != Some("event_msg") {
-            continue;
+            Some("turn_context") => {
+                // Provider names (such as "openai") are not model identifiers.
+                // Capture each turn's model so /model changes split usage correctly.
+                model = model_field(row.get("payload").and_then(|payload| payload.get("model")))
+                    .unwrap_or_else(|| "unknown".to_string());
+                continue;
+            }
+            Some("token_usage_record") => {
+                pending_record = row
+                    .get("payload")
+                    .and_then(|payload| payload.get("usage"))
+                    .filter(|usage| usage.is_object())
+                    .map(RawUsage::from_json)
+                    .filter(|usage| !usage.is_zero())
+                    .map(|usage| TokenEvent {
+                        timestamp: timestamp.clone(),
+                        model: model.clone(),
+                        usage,
+                        replay_offset: None,
+                    });
+                continue;
+            }
+            Some("event_msg") => {}
+            _ => continue,
         }
 
         let Some(payload) = row.get("payload") else {
             continue;
         };
-        if payload.get("type").and_then(|v| v.as_str()) != Some("token_count") {
-            continue;
+        match payload.get("type").and_then(Value::as_str) {
+            Some("thread_settings_applied") => {
+                // Resumed/Desktop threads may switch models without a new
+                // turn_context; only attribution changes.
+                if let Some(next) =
+                    model_field(payload.get("thread_settings").and_then(|settings| settings.get("model")))
+                {
+                    model = next;
+                }
+                continue;
+            }
+            Some("token_count") => {}
+            _ => continue,
         }
-
-        // Prefer the per-turn `last_token_usage` field when present; otherwise
-        // derive deltas from cumulative totals.
-        let timestamp = row
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let info = payload.get("info");
-        let last = info.and_then(|i| i.get("last_token_usage"));
-        let total = info.and_then(|i| i.get("total_token_usage"));
-
-        let usage = if let Some(last) = last {
-            RawUsage::from_json(last)
-        } else if let Some(total) = total {
-            let current = RawUsage::from_json(total);
-            let delta = current.saturating_sub(&previous_total);
-            previous_total = current;
-            delta
-        } else {
+        let Some(info) = payload.get("info").filter(|info| !info.is_null()) else {
             continue;
         };
+        if let Some(next) = model_field(
+            info.get("model")
+                .or_else(|| info.get("model_name"))
+                .or_else(|| payload.get("model")),
+        ) {
+            model = next;
+        }
 
-        if usage.input == 0 && usage.output == 0 {
+        let usage_object = |key: &str| info.get(key).filter(|value| value.is_object()).map(RawUsage::from_json);
+        let total = usage_object("total_token_usage");
+        let last = usage_object("last_token_usage");
+
+        if let Some(record) = pending_record.take() {
+            let covered = last == Some(record.usage);
+            if !covered && last.is_some_and(|last| last.is_zero()) {
+                events.push(record);
+            }
+        }
+        if total.is_none() && last.is_none() {
             continue;
         }
 
+        let signature = TokenSignature { total, last };
+        let source = payload
+            .get("rate_limits")
+            .and_then(|limits| limits.get("limit_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let duplicate = total.is_some()
+            && (last_signature_by_source.get(&source) == Some(&signature)
+                || previous_signature == Some(signature));
+        if total.is_some() {
+            last_signature_by_source.insert(source, signature);
+        }
+        previous_signature = Some(signature);
+
+        let usage = match (duplicate, last, total) {
+            (true, _, _) => RawUsage::default(),
+            (false, Some(last), _) => last,
+            (false, None, Some(total)) => high_water.map_or(total, |mark| total.saturating_sub(&mark)),
+            (false, None, None) => continue,
+        };
+        if let Some(total) = total {
+            high_water = Some(high_water.map_or(total, |mark| mark.max(&total)));
+        }
+
+        let offset = signatures.len();
+        signatures.push((timestamp.clone(), signature));
+        if usage.is_zero() {
+            continue;
+        }
         events.push(TokenEvent {
             timestamp,
             model: model.clone(),
             usage,
+            replay_offset: Some(offset),
         });
     }
 
-    let (session_id, project_id) = session_meta.map(|(id, cwd)| {
-        let project_id = if cwd.is_empty() {
-            virtual_project_id(&extract_date_from_path(path).unwrap_or_else(|| "unknown".to_string()))
-        } else {
-            cwd
+    let has_meta = session_meta.is_some();
+    let meta = session_meta.unwrap_or_default();
+    let project_id = if !has_meta {
+        String::new()
+    } else if meta.cwd.is_empty() {
+        virtual_project_id(&extract_date_from_path(path).unwrap_or_else(|| "unknown".to_string()))
+    } else {
+        meta.cwd
+    };
+    Ok(UsageFile {
+        session_id: meta.id,
+        project_id,
+        parent_thread_id: meta.parent_thread_id,
+        started_at: meta.started_at,
+        signatures,
+        events,
+    })
+}
+
+#[derive(Default)]
+struct SessionMetaFields {
+    id: String,
+    cwd: String,
+    parent_thread_id: Option<String>,
+    started_at: Option<String>,
+}
+
+impl SessionMetaFields {
+    fn from_payload(payload: &Value, row_timestamp: &str) -> Self {
+        let text = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
         };
-        (id, project_id)
-    }).unwrap_or_default();
-    Ok(UsageFile { session_id, project_id, events })
+        Self {
+            id: text(payload.get("id")).unwrap_or_default(),
+            cwd: text(payload.get("cwd")).unwrap_or_default(),
+            // Forks and spawned sub-agents replay the parent's history.
+            parent_thread_id: text(payload.get("forked_from_id")).or_else(|| {
+                text(
+                    payload
+                        .get("source")
+                        .and_then(|source| source.get("subagent"))
+                        .and_then(|subagent| subagent.get("thread_spawn"))
+                        .and_then(|spawn| spawn.get("parent_thread_id")),
+                )
+            }),
+            started_at: text(payload.get("timestamp"))
+                .or_else(|| (!row_timestamp.is_empty()).then(|| row_timestamp.to_string())),
+        }
+    }
 }
 
 /// Time-zone-independent data shared by every Codex cost/statistics endpoint.
+/// Persisted by `usage_cache` with short field names, so compressed
+/// rollouts are not decoded again after a restart.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct UsageFile {
+    #[serde(rename = "s")]
     session_id: String,
+    #[serde(rename = "p")]
     project_id: String,
+    /// The thread this one was forked or spawned from.
+    #[serde(rename = "f", default, skip_serializing_if = "Option::is_none")]
+    parent_thread_id: Option<String>,
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<String>,
+    /// Every non-empty `token_count` snapshot in order, with its timestamp.
+    #[serde(rename = "g", default)]
+    signatures: Vec<(String, TokenSignature)>,
+    #[serde(rename = "e", default)]
     events: Vec<TokenEvent>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct TokenEvent {
+    #[serde(rename = "t")]
     timestamp: String,
+    #[serde(rename = "m")]
     model: String,
+    #[serde(rename = "u")]
     usage: RawUsage,
+    /// Index into `UsageFile::signatures`; `None` for `token_usage_record`.
+    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
+    replay_offset: Option<usize>,
+}
+
+/// `(total_token_usage, last_token_usage)` of one snapshot. Equal signatures
+/// mark a re-emitted snapshot, and a fork replays its parent's in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct TokenSignature {
+    #[serde(rename = "t", default, skip_serializing_if = "Option::is_none")]
+    total: Option<RawUsage>,
+    #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
+    last: Option<RawUsage>,
+}
+
+/// A computed replay prefix, valid while both rollouts' parsed usage (the
+/// `Arc`s handed out by `usage_cache`) are unchanged.
+struct CachedReplayPrefix {
+    child: Weak<UsageFile>,
+    parent: Option<Weak<UsageFile>>,
+    prefix: usize,
+}
+
+fn replay_prefix_cache() -> &'static Mutex<HashMap<PathBuf, CachedReplayPrefix>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedReplayPrefix>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The rollout of thread `thread_id` (its UUID ends the file name).
+fn thread_rollout<'a>(thread_id: &str, exclude: &Path, files: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    files.iter().find(|path| {
+        path.as_path() != exclude
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(thread_id))
+    })
+}
+
+/// How many leading snapshots of a forked/spawned rollout replay its
+/// parent's history (already billed by the parent): the longest prefix that
+/// matches, in order, a subsequence of the parent's snapshots up to the
+/// fork. Without a readable parent nothing is skipped, so the history is
+/// still billed exactly once.
+fn replay_prefix(child: &Arc<UsageFile>, child_path: &Path, parent: Option<&Arc<UsageFile>>) -> usize {
+    if child.parent_thread_id.is_none() {
+        return 0;
+    }
+    let same = |weak: &Weak<UsageFile>, current: &Arc<UsageFile>| {
+        weak.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, current))
+    };
+    if let Some(cached) = replay_prefix_cache().lock().get(child_path) {
+        let parent_unchanged = match (&cached.parent, parent) {
+            (Some(weak), Some(current)) => same(weak, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if same(&cached.child, child) && parent_unchanged {
+            return cached.prefix;
+        }
+    }
+
+    let prefix = parent.map_or(0, |parent| matching_replay_prefix(child, parent));
+    replay_prefix_cache().lock().insert(
+        child_path.to_path_buf(),
+        CachedReplayPrefix {
+            child: Arc::downgrade(child),
+            parent: parent.map(Arc::downgrade),
+            prefix,
+        },
+    );
+    prefix
+}
+
+fn matching_replay_prefix(child: &UsageFile, parent: &UsageFile) -> usize {
+    let cutoff = child.started_at.as_deref();
+    let parent_signatures: Vec<&TokenSignature> = parent
+        .signatures
+        .iter()
+        .filter(|(timestamp, _)| cutoff.is_none_or(|cutoff| timestamp.is_empty() || timestamp.as_str() <= cutoff))
+        .map(|(_, signature)| signature)
+        .collect();
+    let mut parent_offset = 0;
+    let mut matched = 0;
+    for (_, signature) in &child.signatures {
+        let Some(position) = parent_signatures[parent_offset..]
+            .iter()
+            .position(|parent| *parent == signature)
+        else {
+            break;
+        };
+        parent_offset += position + 1;
+        matched += 1;
+    }
+    matched
+}
+
+/// The events a rollout bills itself, without its replayed parent prefix.
+fn own_events<'a>(
+    usage: &'a Arc<UsageFile>,
+    path: &Path,
+    parent: Option<&Arc<UsageFile>>,
+) -> Vec<&'a TokenEvent> {
+    let prefix = replay_prefix(usage, path, parent);
+    usage
+        .events
+        .iter()
+        .filter(|event| event.replay_offset.is_none_or(|offset| offset >= prefix))
+        .collect()
 }
 
 /// One `token_count` usage object. OpenAI counts cached and cache-written
 /// prompt tokens inside `input_tokens`; reasoning is inside `output_tokens`.
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+/// Persisted as `[input, cached_input, cache_write_input, output]`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "[u64; 4]", into = "[u64; 4]")]
 struct RawUsage {
     input: u64,
     cached_input: u64,
@@ -2056,14 +2219,42 @@ struct RawUsage {
     output: u64,
 }
 
+impl From<[u64; 4]> for RawUsage {
+    fn from([input, cached_input, cache_write_input, output]: [u64; 4]) -> Self {
+        Self { input, cached_input, cache_write_input, output }
+    }
+}
+
+impl From<RawUsage> for [u64; 4] {
+    fn from(usage: RawUsage) -> Self {
+        [usage.input, usage.cached_input, usage.cache_write_input, usage.output]
+    }
+}
+
 impl RawUsage {
     fn from_json(value: &Value) -> Self {
-        let field = |name: &str| value.get(name).and_then(Value::as_u64).unwrap_or(0);
+        let field = |name: &str| value.get(name).and_then(Value::as_u64);
         Self {
-            input: field("input_tokens"),
-            cached_input: field("cached_input_tokens"),
-            cache_write_input: field("cache_write_input_tokens"),
-            output: field("output_tokens"),
+            input: field("input_tokens").unwrap_or(0),
+            cached_input: field("cached_input_tokens")
+                .or_else(|| field("cache_read_input_tokens"))
+                .unwrap_or(0),
+            cache_write_input: field("cache_write_input_tokens").unwrap_or(0),
+            output: field("output_tokens").unwrap_or(0),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.input == 0 && self.output == 0
+    }
+
+    /// Field-wise maximum: the cumulative high-water mark.
+    fn max(&self, other: &Self) -> Self {
+        Self {
+            input: self.input.max(other.input),
+            cached_input: self.cached_input.max(other.cached_input),
+            cache_write_input: self.cache_write_input.max(other.cache_write_input),
+            output: self.output.max(other.output),
         }
     }
 
@@ -2105,15 +2296,46 @@ impl RawUsage {
     }
 }
 
-fn request_records_for_file(path: &Path) -> Result<Vec<crate::models::stats::RequestRecord>, String> {
+/// Every readable rollout's parsed usage, loaded in parallel and indexed by
+/// thread id so fork parents resolve without touching the filesystem.
+struct UsageSet {
+    rollouts: Vec<(PathBuf, Arc<UsageFile>)>,
+    by_thread: HashMap<String, usize>,
+}
+
+impl UsageSet {
+    fn load(files: &[PathBuf]) -> Self {
+        let rollouts: Vec<(PathBuf, Arc<UsageFile>)> = files
+            .par_iter()
+            .filter_map(|path| Some((path.clone(), usage_cache::get(path).ok()?)))
+            .collect();
+        let mut by_thread = HashMap::with_capacity(rollouts.len());
+        for (index, (_, usage)) in rollouts.iter().enumerate() {
+            if !usage.session_id.is_empty() {
+                by_thread.entry(usage.session_id.clone()).or_insert(index);
+            }
+        }
+        usage_cache::persist();
+        Self { rollouts, by_thread }
+    }
+
+    fn parent_of(&self, usage: &Arc<UsageFile>) -> Option<&Arc<UsageFile>> {
+        let parent = &self.rollouts[*self.by_thread.get(usage.parent_thread_id.as_deref()?)?].1;
+        (!Arc::ptr_eq(parent, usage)).then_some(parent)
+    }
+}
+
+fn request_records(
+    path: &Path,
+    usage: &Arc<UsageFile>,
+    parent: Option<&Arc<UsageFile>>,
+) -> Vec<crate::models::stats::RequestRecord> {
     use crate::models::pricing;
     use crate::models::stats::RequestRecord;
 
-    let usage = usage_cache::get(path)?;
     let file_path = path.to_string_lossy().into_owned();
-
-    Ok(usage.events
-        .iter()
+    own_events(usage, path, parent)
+        .into_iter()
         .map(|event| {
             let tokens = event.usage.token_counts();
             RequestRecord {
@@ -2134,156 +2356,64 @@ fn request_records_for_file(path: &Path) -> Result<Vec<crate::models::stats::Req
                 message_uuid: None,
             }
         })
-        .collect())
+        .collect()
+}
+
+/// Requests of one rollout; its fork parent is looked up among `files`.
+fn request_records_for_file(
+    path: &Path,
+    files: &[PathBuf],
+) -> Result<Vec<crate::models::stats::RequestRecord>, String> {
+    let usage = usage_cache::get(path)?;
+    let parent = usage
+        .parent_thread_id
+        .as_deref()
+        .and_then(|parent_id| thread_rollout(parent_id, path, files))
+        .and_then(|parent_path| usage_cache::get(parent_path).ok());
+    Ok(request_records(path, &usage, parent.as_ref()))
 }
 
 /// Collect request records for one validated Codex rollout.
 pub fn collect_requests_for_file(path: &Path) -> Result<Vec<crate::models::stats::RequestRecord>, String> {
-    request_records_for_file(path)
+    request_records_for_file(path, &usage_session_files())
 }
 
 /// Collect per-turn request records across all rollouts. Codex reports
 /// cached prompt tokens inside `input_tokens`; records split them out into
-/// `cache_read_tokens` / `cache_creation_tokens` like Claude's.
+/// `cache_read_tokens` / `cache_creation_tokens` like Claude's. A rollout
+/// that cannot be read right now (being written, corrupt archive) is left
+/// out instead of failing the whole report.
 pub fn collect_requests() -> Result<Vec<crate::models::stats::RequestRecord>, String> {
     usage_cache::prune_missing();
-    let mut all = Vec::new();
-    for file_path in scan_all_session_files() {
-        all.extend(request_records_for_file(&file_path)?);
-    }
-
-    Ok(all)
+    let set = UsageSet::load(&usage_session_files());
+    Ok(set
+        .rollouts
+        .iter()
+        .flat_map(|(path, usage)| request_records(path, usage, set.parent_of(usage)))
+        .collect())
 }
 
 // ── Stats ──
 
 pub fn get_stats(time_zone: Tz) -> Result<TokenUsageSummary, String> {
     usage_cache::prune_missing();
-    let files = scan_all_session_files();
+    let files = usage_session_files();
     stats_for_files(&files, time_zone)
 }
 
 fn stats_for_files(files: &[PathBuf], time_zone: Tz) -> Result<TokenUsageSummary, String> {
-    use crate::models::pricing;
-
-    let mut summary = crate::stats::empty_summary();
-    let mut tokens_by_model: HashMap<String, u64> = HashMap::new();
-    let mut cost_by_model: HashMap<String, f64> = HashMap::new();
-    let mut daily_map: HashMap<String, DailyAccum> = HashMap::new();
-    let mut unpriced_models: HashSet<String> = HashSet::new();
-    let mut session_count: u64 = 0;
-
-    for file_path in files {
-        session_count += 1;
-
-        let session_date = extract_date_from_path(file_path);
-        let usage = usage_cache::get(file_path)?;
-        for ev in &usage.events {
-            let model = &ev.model;
-            let tokens = ev.usage.token_counts();
-            let total = ev.usage.total();
-            let cost = pricing::compute_cost(model, &tokens);
-            summary.total_input_tokens += tokens.input;
-            summary.total_output_tokens += tokens.output;
-            summary.total_cache_read_tokens += tokens.cache_read;
-            summary.total_cache_creation_tokens += tokens.cache_write_5m;
-            summary.total_tokens += total;
-            summary.total_cost_usd += cost;
-            summary.message_count += 1;
-            *tokens_by_model.entry(model.clone()).or_insert(0) += total;
-            *cost_by_model.entry(model.clone()).or_insert(0.0) += cost;
-            let priced = pricing::is_priced(model);
-            if !priced {
-                unpriced_models.insert(model.clone());
-            }
-
-            let date = crate::stats::date_in_time_zone(&ev.timestamp, time_zone)
-                .or_else(|| session_date.clone());
-            if let Some(date) = date {
-                let entry = daily_map.entry(date).or_default();
-                entry.messages += 1;
-                entry.input += tokens.input;
-                entry.output += tokens.output;
-                entry.cache_read += tokens.cache_read;
-                entry.cache_creation += tokens.cache_write_5m;
-                entry.cost += cost;
-                *entry
-                    .tokens_by_model
-                    .entry(model.clone())
-                    .or_insert(0) += total;
-                *entry
-                    .cost_by_model
-                    .entry(model.clone())
-                    .or_insert(0.0) += cost;
-                let ratio = entry.cache_ratio_by_model.entry(model.clone()).or_default();
-                ratio.0 += tokens.cache_read;
-                ratio.1 += ev.usage.input;
-                if !priced {
-                    entry.unpriced_models.insert(model.clone());
-                }
-            }
-        }
-    }
-
-    let mut daily_tokens: Vec<DailyTokenEntry> = daily_map
-        .into_iter()
-        .map(|(date, b)| DailyTokenEntry {
-            date,
-            input_tokens: b.input,
-            output_tokens: b.output,
-            cache_read_tokens: b.cache_read,
-            cache_creation_tokens: b.cache_creation,
-            total_tokens: b.input + b.output + b.cache_read + b.cache_creation,
-            cost_usd: b.cost,
-            tokens_by_model: b.tokens_by_model,
-            cost_by_model: b.cost_by_model,
-            unpriced_models: {
-                let mut models: Vec<String> = b.unpriced_models.into_iter().collect();
-                models.sort();
-                models
-            },
-            message_count: b.messages,
-            cache_hit_ratio_by_model: b
-                .cache_ratio_by_model
-                .into_iter()
-                .filter(|(_, (_, prompt))| *prompt > 0)
-                .map(|(model, (cached, prompt))| (model, cached as f64 / prompt as f64))
-                .collect(),
-        })
+    let set = UsageSet::load(files);
+    let records: Vec<_> = set
+        .rollouts
+        .iter()
+        .flat_map(|(path, usage)| request_records(path, usage, set.parent_of(usage)))
         .collect();
-    daily_tokens.sort_by(|a, b| a.date.cmp(&b.date));
-
-    summary.tokens_by_model = tokens_by_model;
-    summary.cost_by_model = cost_by_model;
-    summary.unpriced_models = unpriced_models.into_iter().collect();
-    summary.unpriced_models.sort();
-    summary.daily_tokens = daily_tokens;
-    summary.session_count = session_count;
+    // Events without a usable timestamp fall back to the rollout's date dir.
+    let mut summary = crate::stats::summarise_records(&records, time_zone, |record| {
+        extract_date_from_path(Path::new(&record.file_path))
+    });
+    summary.session_count = files.len() as u64;
     Ok(summary)
-}
-
-#[derive(Default, Clone)]
-struct DailyAccum {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_creation: u64,
-    cost: f64,
-    messages: u64,
-    tokens_by_model: HashMap<String, u64>,
-    cost_by_model: HashMap<String, f64>,
-    /// Per model: (cached prompt tokens, all prompt tokens).
-    cache_ratio_by_model: HashMap<String, (u64, u64)>,
-    unpriced_models: HashSet<String>,
-}
-
-fn truncate_string(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        let truncated: String = s.chars().take(max_len).collect();
-        format!("{}...", truncated)
-    }
 }
 
 #[cfg(test)]
@@ -2332,7 +2462,7 @@ mod tests {
         assert_eq!(tokens.output, 150);
         assert_eq!(event.usage.total(), 29289);
 
-        let records = request_records_for_file(&rollout.0).unwrap();
+        let records = request_records_for_file(&rollout.0, &[]).unwrap();
         assert_eq!(records[0].input_tokens, 29139 - 11904);
         assert_eq!(records[0].cache_read_tokens, 11904);
         assert_eq!(records[0].total_tokens, 29289);
@@ -2354,6 +2484,116 @@ mod tests {
             usage.events[1].usage,
             RawUsage { input: 1500, cached_input: 1000, cache_write_input: 0, output: 20 }
         );
+    }
+
+    fn snapshot(total: (u64, u64), last: Option<(u64, u64)>, limit_id: &str) -> Value {
+        let usage = |(input, output): (u64, u64)| serde_json::json!({"input_tokens": input, "output_tokens": output});
+        let mut info = serde_json::json!({ "total_token_usage": usage(total) });
+        if let Some(last) = last {
+            info["last_token_usage"] = usage(last);
+        }
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-11-01T00:00:00Z",
+            "payload": { "type": "token_count", "info": info, "rate_limits": { "limit_id": limit_id } }
+        })
+    }
+
+    #[test]
+    fn re_emitted_snapshots_count_once_and_high_water_advances_with_last() {
+        let rollout = ModelRollout::new(&[
+            snapshot((100, 10), Some((100, 10)), "primary"),
+            // Rate-limit refresh re-emits the same snapshot under another lane.
+            snapshot((100, 10), Some((100, 10)), "secondary"),
+            snapshot((100, 10), Some((100, 10)), "primary"),
+            snapshot((250, 30), Some((150, 20)), "primary"),
+            // No `last`: delta against the high-water mark, which advanced
+            // with every total above.
+            snapshot((400, 35), None, "primary"),
+        ]);
+        let usage = parse_usage_file(&rollout.0).unwrap();
+        let deltas: Vec<(u64, u64)> = usage.events.iter().map(|e| (e.usage.input, e.usage.output)).collect();
+        assert_eq!(deltas, vec![(100, 10), (150, 20), (150, 5)]);
+    }
+
+    #[test]
+    fn usage_record_is_billed_when_the_next_snapshot_is_empty() {
+        let rollout = ModelRollout::new(&[
+            serde_json::json!({"type": "turn_context", "payload": {"model": "openai/gpt-5.4-2026-03-05"}}),
+            serde_json::json!({"type": "token_usage_record", "timestamp": "2026-11-01T00:00:00Z",
+                "payload": {"response_id": "r1", "usage": {"input_tokens": 70, "output_tokens": 7}}}),
+            snapshot((70, 7), Some((0, 0)), "primary"),
+            serde_json::json!({"type": "token_usage_record", "payload": {"usage": {"input_tokens": 5, "output_tokens": 1}}}),
+            snapshot((75, 8), Some((5, 1)), "primary"),
+        ]);
+        let usage = parse_usage_file(&rollout.0).unwrap();
+        let billed: Vec<(u64, &str)> = usage.events.iter().map(|e| (e.usage.input, e.model.as_str())).collect();
+        // The first record is billed from the record; the second is covered
+        // by the snapshot's own `last`, so it is not billed twice.
+        assert_eq!(billed, vec![(70, "gpt-5.4"), (5, "gpt-5.4")]);
+    }
+
+    #[test]
+    fn forked_rollout_skips_the_replayed_parent_prefix() {
+        let dir = std::env::temp_dir().join(format!("asv-codex-fork-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let parent_id = "11111111-1111-1111-1111-111111111111";
+        let write = |name: &str, rows: &[Value]| {
+            let path = dir.join(name);
+            fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+            path
+        };
+        let parent = write(
+            &format!("rollout-2026-11-01T00-00-00-{parent_id}.jsonl"),
+            &[
+                serde_json::json!({"type": "session_meta", "payload": {"id": parent_id, "cwd": "/p", "timestamp": "2026-11-01T00:00:00Z"}}),
+                snapshot((100, 10), Some((100, 10)), "primary"),
+                snapshot((250, 30), Some((150, 20)), "primary"),
+            ],
+        );
+        let child = write(
+            "rollout-2026-11-02T00-00-00-22222222-2222-2222-2222-222222222222.jsonl",
+            &[
+                serde_json::json!({"type": "session_meta", "payload": {
+                    "id": "22222222-2222-2222-2222-222222222222", "cwd": "/p",
+                    "forked_from_id": parent_id, "timestamp": "2026-11-02T00:00:00Z"
+                }}),
+                snapshot((100, 10), Some((100, 10)), "primary"),
+                snapshot((250, 30), Some((150, 20)), "primary"),
+                snapshot((300, 33), Some((50, 3)), "primary"),
+            ],
+        );
+        let files = vec![parent.clone(), child.clone()];
+        let records = request_records_for_file(&child, &files).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].total_tokens, 53);
+        // Without its parent the child's whole history is billed once.
+        assert_eq!(request_records_for_file(&child, std::slice::from_ref(&child)).unwrap().len(), 3);
+        assert_eq!(request_records_for_file(&parent, &files).unwrap().len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_names_lose_provider_prefix_and_snapshot_dates() {
+        assert_eq!(normalize_model("OpenAI/GPT-5.4-2026-03-05"), "gpt-5.4");
+        assert_eq!(normalize_model("gpt-5.4-20260305"), "gpt-5.4");
+        assert_eq!(normalize_model("gpt-4o-mini"), "gpt-4o-mini");
+    }
+
+    #[test]
+    fn multi_frame_zstd_is_fully_decoded() {
+        // Two raw-block frames ("ab" and "cd") with a skippable frame between.
+        let frame = |payload: &[u8]| {
+            let mut bytes = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, payload.len() as u8];
+            let header = ((payload.len() as u32) << 3) | 1; // last block, raw
+            bytes.extend_from_slice(&header.to_le_bytes()[..3]);
+            bytes.extend_from_slice(payload);
+            bytes
+        };
+        let mut stream = frame(b"ab");
+        stream.extend_from_slice(&[0x50, 0x2A, 0x4D, 0x18, 2, 0, 0, 0, 9, 9]);
+        stream.extend(frame(b"cd"));
+        assert_eq!(super::super::common::decompress_zstd(&stream).unwrap(), b"abcd");
     }
 
     #[test]
@@ -2389,7 +2629,7 @@ mod tests {
             model_token_event(),
         ]);
 
-        let records = request_records_for_file(&rollout.0).unwrap();
+        let records = request_records_for_file(&rollout.0, &[]).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].model, "gpt-4o");
         assert_eq!(records[1].model, "gpt-4o-mini");
@@ -2418,7 +2658,7 @@ mod tests {
             model_token_event(),
         ]);
 
-        let records = request_records_for_file(&rollout.0).unwrap();
+        let records = request_records_for_file(&rollout.0, &[]).unwrap();
         assert_eq!(records.len(), 3);
         for index in [0, 2] {
             assert_eq!(records[index].model, "unknown");
@@ -2764,7 +3004,7 @@ mod tests {
             .unwrap();
         write_rollout(&other, "other", r"C:\projects\other");
 
-        let records = request_records_for_file(&target).unwrap();
+        let records = request_records_for_file(&target, &[]).unwrap();
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].session_id, "target");
@@ -2773,5 +3013,32 @@ mod tests {
         assert_eq!(records[0].file_path, target.to_string_lossy().into_owned());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn usage_round_trips_through_the_compact_disk_form() {
+        let usage = UsageFile {
+            session_id: "s".to_string(),
+            project_id: "/p".to_string(),
+            parent_thread_id: Some("parent".to_string()),
+            started_at: None,
+            signatures: vec![(
+                "2026-11-01T00:00:00Z".to_string(),
+                TokenSignature { total: Some(RawUsage { input: 9, cached_input: 4, cache_write_input: 1, output: 2 }), last: None },
+            )],
+            events: vec![TokenEvent {
+                timestamp: "2026-11-01T00:00:00Z".to_string(),
+                model: "gpt-5.4".to_string(),
+                usage: RawUsage { input: 9, cached_input: 4, cache_write_input: 1, output: 2 },
+                replay_offset: Some(0),
+            }],
+        };
+        let json = serde_json::to_string(&usage).unwrap();
+        assert!(json.contains(r#""u":[9,4,1,2]"#));
+        let back: UsageFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.parent_thread_id.as_deref(), Some("parent"));
+        assert_eq!(back.signatures[0].1, usage.signatures[0].1);
+        assert_eq!(back.events[0].usage, usage.events[0].usage);
+        assert_eq!(back.events[0].replay_offset, Some(0));
     }
 }

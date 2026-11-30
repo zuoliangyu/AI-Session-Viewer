@@ -5,7 +5,6 @@ use serde::Deserialize;
 use session_core::models::message::{
     PaginatedMessages, QuestionIndexEntry, RangeMessages,
 };
-use session_core::provider::{claude, codex, grok, omp};
 
 use crate::resolve_session_file_path;
 
@@ -36,12 +35,8 @@ pub async fn get_messages(
     let page_size = params.page_size;
     let from_end = params.from_end;
 
-    let result = tokio::task::spawn_blocking(move || match source.as_str() {
-        "claude" => claude::parse_session_messages(&resolved_path, page, page_size, from_end),
-        "codex" => codex::parse_session_messages(&resolved_path, page, page_size, from_end),
-        "grok" => grok::parse_session_messages(&resolved_path, page, page_size, from_end),
-        "omp" => omp::parse_session_messages(&resolved_path, page, page_size, from_end),
-        _ => Err(format!("Unknown source: {}", source)),
+    let result = tokio::task::spawn_blocking(move || {
+        session_core::sources::parse_page(&source, &resolved_path, page, page_size, from_end)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -69,12 +64,8 @@ pub async fn get_messages_range(
     let start = params.start;
     let end = params.end;
 
-    let result = tokio::task::spawn_blocking(move || match source.as_str() {
-        "claude" => claude::parse_messages_range(&resolved_path, start, end),
-        "codex" => codex::parse_messages_range(&resolved_path, start, end),
-        "grok" => grok::parse_messages_range(&resolved_path, start, end),
-        "omp" => omp::parse_messages_range(&resolved_path, start, end),
-        _ => Err(format!("Unknown source: {}", source)),
+    let result = tokio::task::spawn_blocking(move || {
+        session_core::sources::parse_range(&source, &resolved_path, start, end)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

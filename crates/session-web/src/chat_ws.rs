@@ -3,17 +3,13 @@ use axum::response::Response;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, watch, Mutex};
 
 use session_core::chat_cli;
 use session_core::cli;
 use session_core::cli_config;
-use session_core::codex_app_server::CodexAppServer;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,6 +241,40 @@ async fn cancel_connection_tasks(
 fn chat_error(routing_id: Option<&str>, error: String) -> String {
     serde_json::json!({ "type": "error", "data": error, "sessionId": routing_id }).to_string()
 }
+
+/// Forwards a turn's events to the socket, tagged with the routing id. A
+/// closed socket stops the turn.
+#[derive(Clone)]
+struct SocketSink {
+    tx: mpsc::Sender<String>,
+    routing_id: String,
+}
+
+impl chat_cli::ChatSink for SocketSink {
+    fn send(&self, event: chat_cli::ChatEvent) -> impl std::future::Future<Output = bool> + Send {
+        use chat_cli::ChatEvent;
+        let id = &self.routing_id;
+        let message = match event {
+            ChatEvent::SessionId(thread_id) => {
+                serde_json::json!({ "type": "session_id", "data": thread_id, "sessionId": id })
+            }
+            ChatEvent::History(turns) => {
+                serde_json::json!({ "type": "history", "data": turns, "sessionId": id })
+            }
+            ChatEvent::Notification { method, params } => serde_json::json!({
+                "type": "output",
+                "data": serde_json::json!({ "type": "notification", "method": method, "params": params }).to_string(),
+                "sessionId": id,
+            }),
+            ChatEvent::Stdout(line) => serde_json::json!({ "type": "output", "data": line, "sessionId": id }),
+            ChatEvent::Stderr(line) => serde_json::json!({ "type": "error", "data": line, "sessionId": id }),
+        }
+        .to_string();
+        let tx = self.tx.clone();
+        async move { tx.send(message).await.is_ok() }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_cli_process(
     source: &str,
@@ -274,121 +304,20 @@ async fn run_cli_process(
     let cli_path = cli::find_cli(source)?;
     let credentials =
         cli_config::resolve_credentials(source, Some(api_key_override), Some(base_url_override))?;
-    let mut cmd = Command::new(&cli_path);
-    cmd.args(chat_cli::claude_print_args(
-        prompt,
-        model,
-        skip_permissions,
-        resume_session_id,
-    ));
-
-    // Web mode: no interactive terminal, close stdin so CLI doesn't hang
-    // waiting for permission confirmation or other interactive prompts
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    // Same whitelist as the desktop app (the web copy used to inherit the
-    // whole server environment).
-    chat_cli::apply_cli_env(&mut cmd, source, &cli_path, &credentials)?;
-    cmd.current_dir(project_dir);
-
-    if *cancel_rx.borrow() {
-        return Ok(false);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn CLI: {}", e))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-
-    let tx_stdout = tx.clone();
-    let routing_stdout = routing_id.clone();
-    let mut stdout_task = tokio::spawn(async move {
-        if let Some(stdout) = stdout {
-            let reader = BufReader::new(stdout);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let msg = serde_json::json!({
-                    "type": "output",
-                    "data": line,
-                    "sessionId": &routing_stdout,
-                })
-                .to_string();
-                if tx_stdout.send(msg).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    let tx_stderr = tx.clone();
-    let routing_stderr = routing_id.clone();
-    let mut stderr_task = tokio::spawn(async move {
-        if let Some(stderr) = stderr {
-            let reader = BufReader::new(stderr);
-            let mut lines = reader.lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let msg = serde_json::json!({
-                    "type": "error",
-                    "data": line,
-                    "sessionId": &routing_stderr,
-                })
-                .to_string();
-                if tx_stderr.send(msg).await.is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    let success = tokio::select! {
-        status = child.wait() => status.map(|status| status.success()).unwrap_or(false),
-        _ = cancel_rx.changed() => {
-            terminate_cli_tree(&mut child).await;
-            false
-        }
-    };
-    for task in [&mut stdout_task, &mut stderr_task] {
-        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut *task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-    Ok(success)
-}
-
-async fn terminate_cli_tree(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        #[cfg(windows)]
-        {
-            let mut command = Command::new("taskkill");
-            command.args(["/PID", &pid.to_string(), "/T", "/F"]);
-            command.creation_flags(0x0800_0000);
-            let _ = command.status().await;
-        }
-        #[cfg(unix)]
-        {
-            let group = format!("-{pid}");
-            let _ = Command::new("kill")
-                .args(["-TERM", "--", &group])
-                .status()
-                .await;
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &group])
-                .status()
-                .await;
-        }
-    }
-    let _ = child.kill().await;
+    chat_cli::run_claude_turn(
+        chat_cli::ClaudeTurn {
+            cli_path: &cli_path,
+            project_dir: &project_dir,
+            prompt,
+            model,
+            skip_permissions,
+            resume_session_id,
+            credentials: &credentials,
+        },
+        SocketSink { tx, routing_id },
+        cancel_rx,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,82 +336,21 @@ async fn run_codex_chat_via_app_server(
         return Ok(false);
     }
     let project_dir = resolve_project_dir("codex", project_path)?;
-    let project_dir_str = project_dir.to_string_lossy().to_string();
     let credentials =
         cli_config::resolve_credentials("codex", Some(api_key_override), Some(base_url_override))?;
-    let server = CodexAppServer::global();
-    let model = (!model.is_empty()).then_some(model);
-    let opened = server
-        .open_thread(&credentials, &project_dir_str, model, resume_session_id)
-        .await?;
-    if *cancel_rx.borrow() {
-        return Ok(false);
-    }
-    let thread_id = opened.thread_id;
-    if tx
-        .send(
-            serde_json::json!({ "type": "session_id", "data": thread_id, "sessionId": routing_id })
-                .to_string(),
-        )
-        .await
-        .is_err()
-    {
-        return Ok(false);
-    }
-    if !opened.history_turns.is_null()
-        && tx
-            .send(
-                serde_json::json!({
-                    "type": "history", "data": opened.history_turns, "sessionId": routing_id,
-                })
-                .to_string(),
-            )
-            .await
-            .is_err()
-    {
-        return Ok(false);
-    }
-    let Some(mut turn) = server
-        .start_turn(
-            &credentials,
-            &thread_id,
-            prompt,
-            model,
-            Some(&project_dir_str),
-            cancel_rx,
-        )
-        .await?
-    else {
-        return Ok(false);
-    };
-    if *cancel_rx.borrow() {
-        turn.interrupt().await?;
-        return Ok(false);
-    }
-    loop {
-        let notification = tokio::select! {
-            result = turn.recv() => match result {
-                Ok(notification) => notification,
-                Err(error) => { let _ = turn.interrupt().await; return Err(error); }
-            },
-            _ = cancel_rx.changed() => {
-                turn.interrupt().await?;
-                return Ok(false);
-            }
-        };
-        let envelope = serde_json::json!({
-            "type": "output", "data": serde_json::json!({
-                "type": "notification", "method": notification.method, "params": notification.params,
-            }).to_string(), "sessionId": routing_id,
-        }).to_string();
-        if tx.send(envelope).await.is_err() {
-            turn.interrupt().await?;
-            return Ok(false);
-        }
-        if let Some(success) = notification.turn_outcome() {
-            return Ok(success);
-        }
-    }
+    chat_cli::run_codex_turn(
+        &credentials,
+        &project_dir.to_string_lossy(),
+        prompt,
+        model,
+        resume_session_id,
+        SocketSink {
+            tx: tx.clone(),
+            routing_id: routing_id.to_string(),
+        },
+        cancel_rx,
+    )
+    .await
 }
 
 #[cfg(test)]

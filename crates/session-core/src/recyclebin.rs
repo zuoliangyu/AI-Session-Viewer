@@ -149,6 +149,9 @@ pub fn recycle_session(
     project_id: &str,
 ) -> Result<(), String> {
     match source {
+        "antigravity" => {
+            return Err("Antigravity 会话暂不支持删除，请在 Antigravity 中删除".to_string());
+        }
         "omp" => {
             move_omp_session_to_recyclebin(session_path, project_id, None, None)?;
         }
@@ -183,13 +186,7 @@ pub fn recycle_session(
 
 /// Drop the in-memory session caches of one source after its files changed.
 pub fn invalidate_source_cache(source: &str) {
-    match source {
-        "claude" => crate::provider::claude::invalidate_cache(),
-        "codex" => crate::provider::codex::invalidate_sessions_cache(),
-        "grok" => crate::provider::grok::invalidate_sessions_cache(),
-        "omp" => crate::provider::omp::invalidate_sessions_cache(),
-        _ => {}
-    }
+    crate::sources::invalidate_all(source);
 }
 
 /// Move several paths (e.g. every session file and artifact directory of one

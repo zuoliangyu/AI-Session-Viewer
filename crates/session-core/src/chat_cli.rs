@@ -180,6 +180,213 @@ pub fn claude_print_args(
     args
 }
 
+// ── Running one turn (shared by the desktop and web chat) ──
+
+/// What a chat turn emits; each front end forwards it its own way.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChatEvent {
+    /// The thread a Codex turn runs in (known once the thread is open).
+    SessionId(String),
+    /// Earlier turns of a resumed Codex thread.
+    History(serde_json::Value),
+    /// One Codex app-server notification.
+    Notification {
+        method: String,
+        params: serde_json::Value,
+    },
+    /// One stdout line of the Claude CLI (stream-json).
+    Stdout(String),
+    /// One stderr line of the Claude CLI.
+    Stderr(String),
+}
+
+/// Where a turn's events go. `send` resolves to `false` once the client is
+/// gone, which stops the turn.
+pub trait ChatSink: Clone + Send + Sync + 'static {
+    fn send(&self, event: ChatEvent) -> impl std::future::Future<Output = bool> + Send;
+}
+
+/// One headless Claude CLI turn.
+pub struct ClaudeTurn<'a> {
+    pub cli_path: &'a str,
+    pub project_dir: &'a Path,
+    pub prompt: &'a str,
+    pub model: &'a str,
+    pub skip_permissions: bool,
+    pub resume_session_id: Option<&'a str>,
+    pub credentials: &'a ResolvedCliCredentials,
+}
+
+/// Run a Claude turn: spawn the CLI with the shared arguments and
+/// environment, stream its stdout/stderr lines to `sink`, and kill its
+/// whole process tree when `cancel` fires. Returns whether it succeeded.
+pub async fn run_claude_turn(
+    turn: ClaudeTurn<'_>,
+    sink: impl ChatSink,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<bool, String> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    let mut cmd = Command::new(turn.cli_path);
+    cmd.args(claude_print_args(
+        turn.prompt,
+        turn.model,
+        turn.skip_permissions,
+        turn.resume_session_id,
+    ));
+    apply_cli_env(&mut cmd, "claude", turn.cli_path, turn.credentials)?;
+    cmd.current_dir(turn.project_dir);
+    // No interactive terminal: a closed stdin keeps the CLI from waiting on
+    // permission prompts.
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|error| format!("Failed to spawn CLI process: {error}"))?;
+
+    fn forward<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
+        stream: Option<R>,
+        sink: impl ChatSink,
+        event: fn(String) -> ChatEvent,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let Some(stream) = stream else { return };
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if !sink.send(event(line)).await {
+                    break;
+                }
+            }
+        })
+    }
+    let mut stdout_task = forward(child.stdout.take(), sink.clone(), ChatEvent::Stdout);
+    let mut stderr_task = forward(child.stderr.take(), sink, ChatEvent::Stderr);
+
+    let success = tokio::select! {
+        status = child.wait() => status.map(|status| status.success()).unwrap_or(false),
+        _ = cancel.changed() => {
+            kill_process_tree(&mut child).await;
+            false
+        }
+    };
+    for task in [&mut stdout_task, &mut stderr_task] {
+        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut *task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    Ok(success)
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Terminate a CLI and everything it started (it may spawn helpers).
+async fn kill_process_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("taskkill");
+            command.args(["/PID", &pid.to_string(), "/T", "/F"]);
+            command.creation_flags(CREATE_NO_WINDOW);
+            let _ = command.status().await;
+        }
+        #[cfg(unix)]
+        {
+            let group = format!("-{pid}");
+            let _ = Command::new("kill").args(["-TERM", "--", &group]).status().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = Command::new("kill").args(["-KILL", "--", &group]).status().await;
+        }
+    }
+    let _ = child.kill().await;
+}
+
+/// Run a Codex turn through the shared `codex app-server`: open (or resume)
+/// the thread, report its id and history, then stream notifications until
+/// the turn ends. Cancellation or a gone client interrupts the turn.
+pub async fn run_codex_turn(
+    credentials: &ResolvedCliCredentials,
+    project_dir: &str,
+    prompt: &str,
+    model: &str,
+    resume_thread_id: Option<&str>,
+    sink: impl ChatSink,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<bool, String> {
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    let server = crate::codex_app_server::CodexAppServer::global();
+    let model = (!model.is_empty()).then_some(model);
+    let opened = server
+        .open_thread(credentials, project_dir, model, resume_thread_id)
+        .await?;
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    let thread_id = opened.thread_id;
+    if !sink.send(ChatEvent::SessionId(thread_id.clone())).await {
+        return Ok(false);
+    }
+    if !opened.history_turns.is_null() && !sink.send(ChatEvent::History(opened.history_turns)).await {
+        return Ok(false);
+    }
+    let Some(mut turn) = server
+        .start_turn(credentials, &thread_id, prompt, model, Some(project_dir), cancel)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if *cancel.borrow() {
+        turn.interrupt().await?;
+        return Ok(false);
+    }
+    loop {
+        let notification = tokio::select! {
+            result = turn.recv() => match result {
+                Ok(notification) => notification,
+                Err(error) => {
+                    let _ = turn.interrupt().await;
+                    return Err(error);
+                }
+            },
+            _ = cancel.changed() => {
+                turn.interrupt().await?;
+                return Ok(false);
+            }
+        };
+        let outcome = notification.turn_outcome();
+        let delivered = sink
+            .send(ChatEvent::Notification {
+                method: notification.method,
+                params: notification.params,
+            })
+            .await;
+        if !delivered {
+            turn.interrupt().await?;
+            return Ok(false);
+        }
+        if let Some(success) = outcome {
+            return Ok(success);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -16,11 +16,14 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::parser::path_encoder::get_projects_dir;
+use crate::provider::antigravity;
 use crate::provider::codex;
+use crate::provider::gemini;
 use crate::provider::grok;
 use crate::provider::omp;
 
-/// A supported session source carried over the wire.
+/// A writable session source (fork and transfer only handle these; the
+/// read-only Gemini CLI and Antigravity are rejected as unknown).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionSourceKind {
     Claude,
@@ -31,14 +34,53 @@ pub enum SessionSourceKind {
 
 impl SessionSourceKind {
     pub fn parse(source: &str) -> Result<Self, String> {
-        match source {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "grok" => Ok(Self::Grok),
-            "omp" => Ok(Self::Omp),
-            _ => Err(format!("Unknown source: {}", source)),
+        crate::sources::Source::parse(source)
+            .ok()
+            .and_then(crate::sources::Source::writable_kind)
+            .ok_or_else(|| format!("Unknown source: {}", source))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Grok => "grok",
+            Self::Omp => "omp",
         }
     }
+}
+
+/// Whether `value` is exactly one plain path component (no separators,
+/// `..`, roots or prefixes) — the shape of project and session ids.
+pub fn is_single_normal_component(value: &str) -> bool {
+    let mut components = Path::new(value).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// The canonical directory of a Claude project id (an encoded directory name
+/// directly under `~/.claude/projects/`).
+pub fn resolve_claude_project_dir(project_id: &str) -> Result<PathBuf, String> {
+    if !is_single_normal_component(project_id) {
+        return Err(format!("Invalid project id: {}", project_id));
+    }
+    let base = canonical_claude_root()?;
+    let candidate = base.join(project_id);
+    if !candidate.exists() {
+        return Err(format!("Project directory not found: {}", project_id));
+    }
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve project directory: {}", e))?;
+    if !canonical.is_dir() {
+        return Err(format!("Project directory not found: {}", project_id));
+    }
+    let relative = canonical
+        .strip_prefix(&base)
+        .map_err(|_| format!("Invalid project id: {}", project_id))?;
+    if relative.components().count() != 1 {
+        return Err(format!("Invalid project id: {}", project_id));
+    }
+    Ok(canonical)
 }
 
 fn canonicalize_dir(path: PathBuf, label: &str) -> Result<PathBuf, String> {
@@ -171,11 +213,83 @@ fn validate_omp_layout(path: &Path, base: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Gemini CLI: `~/.gemini/tmp/<project>/chats/session-*.jsonl` (or the
+/// legacy `session-*.json`).
+fn validate_gemini_file(path: &Path) -> Result<(), String> {
+    let base = gemini::get_sessions_dir()
+        .ok_or_else(|| "Could not find Gemini CLI tmp directory".to_string())?;
+    let base = canonicalize_dir(base, "Gemini CLI tmp directory")?;
+    let relative = path
+        .strip_prefix(&base)
+        .map_err(|_| "Session file is outside the Gemini CLI tmp directory".to_string())?;
+    let components: Vec<_> = relative.components().collect();
+    let valid = matches!(
+        components.as_slice(),
+        [Component::Normal(_), Component::Normal(chats), Component::Normal(name)]
+            if *chats == "chats"
+                && name.to_str().is_some_and(gemini::is_session_file_name)
+    );
+    if !valid {
+        return Err(
+            "Gemini session file must be tmp/<project>/chats/session-*.jsonl".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Antigravity: `<app>/brain/<id>/.system_generated/logs/transcript*.jsonl`
+/// under the IDE or CLI app directory.
+fn validate_antigravity_file(path: &Path) -> Result<(), String> {
+    let roots: Vec<PathBuf> = antigravity::get_sessions_dirs()
+        .into_iter()
+        .flatten()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    if roots.is_empty() {
+        return Err("Could not find Antigravity brain directory".to_string());
+    }
+    let relative = roots
+        .iter()
+        .find_map(|root| path.strip_prefix(root).ok())
+        .ok_or_else(|| "Session file is outside the Antigravity brain directory".to_string())?;
+    let components: Vec<_> = relative.components().collect();
+    let valid = matches!(
+        components.as_slice(),
+        [Component::Normal(_), Component::Normal(generated), Component::Normal(logs), Component::Normal(name)]
+            if *generated == ".system_generated"
+                && *logs == "logs"
+                && name.to_str().is_some_and(|name| antigravity::TRANSCRIPT_FILES.contains(&name))
+    );
+    if !valid {
+        return Err(
+            "Antigravity session file must be brain/<id>/.system_generated/logs/transcript_full.jsonl"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Canonicalize and validate a user-supplied session file path. Returns the
 /// canonical path on success; returns an error if anything looks suspicious.
 pub fn validate_session_file(source: &str, file_path: &str) -> Result<PathBuf, String> {
     if file_path.trim().is_empty() {
         return Err("Session file path is required".to_string());
+    }
+    // Read-only sources outside `SessionSourceKind`: fork and transfer reject
+    // them by construction because they parse the kind themselves.
+    if source == gemini::SOURCE || source == antigravity::SOURCE {
+        let canonical = PathBuf::from(file_path)
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve session file: {}", e))?;
+        if !canonical.is_file() {
+            return Err(format!("Session file not found: {}", file_path));
+        }
+        if source == gemini::SOURCE {
+            validate_gemini_file(&canonical)?;
+        } else {
+            validate_antigravity_file(&canonical)?;
+        }
+        return Ok(canonical);
     }
     let kind = SessionSourceKind::parse(source)?;
     let requested = PathBuf::from(file_path);

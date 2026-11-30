@@ -6,10 +6,10 @@ import type {
   ModelInfo,
   ChatMessage,
   ChatContentBlock,
+  ChatSource,
 } from "../types/chat";
 import { api } from "../services/api";
-
-type ChatSource = "claude" | "codex" | "omp";
+import { generateUUID } from "../utils/id";
 
 export const DEFAULT_CHAT_PANE_ID = "default";
 // Resume calls reuse session IDs, so a separate identity protects each
@@ -281,20 +281,6 @@ function applyPaneStateUpdate(
   }
 
   return { panes };
-}
-
-function generateUUID(): string {
-  if (typeof crypto !== "undefined" && crypto.randomUUID) {
-    return crypto.randomUUID();
-  }
-  // Fallback for non-secure contexts (HTTP + non-localhost)
-  // crypto.getRandomValues() is still available in non-secure contexts
-  return "10000000-1000-4000-8000-100000000000".replace(/[018]/g, (c) =>
-    (
-      +c ^
-      (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (+c / 4)))
-    ).toString(16)
-  );
 }
 
 function waitForNextPaint(): Promise<void> {

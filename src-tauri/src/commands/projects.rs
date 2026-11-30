@@ -1,44 +1,33 @@
 use session_core::models::project::ProjectEntry;
 use session_core::provider::claude::{DeleteLevel, DeleteResult};
-use session_core::provider::{claude, codex, grok, omp};
+use session_core::sources;
 
 #[tauri::command]
 pub async fn get_projects(source: String) -> Result<Vec<ProjectEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || match source.as_str() {
-        "claude" => claude::get_projects(),
-        "codex" => codex::get_projects(),
-        "grok" => grok::get_projects(),
-        "omp" => omp::get_projects(),
-        _ => Err(format!("Unknown source: {}", source)),
-    })
-    .await
-    .map_err(|error| format!("项目列表读取任务失败: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || sources::get_projects(&source))
+        .await
+        .map_err(|error| format!("项目列表读取任务失败: {error}"))?
+}
+
+#[tauri::command]
+pub async fn get_source_locations() -> Result<Vec<sources::SourceLocation>, String> {
+    tauri::async_runtime::spawn_blocking(sources::source_locations)
+        .await
+        .map_err(|error| format!("数据目录读取任务失败: {error}"))
 }
 
 #[tauri::command]
 pub async fn refresh_projects_cache(source: String) -> Result<Vec<ProjectEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || match source.as_str() {
-        "claude" => claude::refresh_projects_cache(),
-        "codex" => codex::get_projects(),
-        "grok" => grok::refresh_projects_cache(),
-        "omp" => omp::refresh_projects_cache(),
-        _ => Err(format!("Unknown source: {}", source)),
-    })
-    .await
-    .map_err(|error| format!("项目缓存刷新任务失败: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || sources::refresh_projects(&source))
+        .await
+        .map_err(|error| format!("项目缓存刷新任务失败: {error}"))?
 }
 
 #[tauri::command]
 pub async fn rebuild_projects_cache(source: String) -> Result<Vec<ProjectEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || match source.as_str() {
-        "claude" => claude::refresh_projects_cache(),
-        "codex" => codex::rebuild_projects_cache(),
-        "grok" => grok::rebuild_projects_cache(),
-        "omp" => omp::rebuild_projects_cache(),
-        _ => Err(format!("Unknown source: {}", source)),
-    })
-    .await
-    .map_err(|error| format!("项目缓存重建任务失败: {error}"))?
+    tauri::async_runtime::spawn_blocking(move || sources::rebuild_projects(&source))
+        .await
+        .map_err(|error| format!("项目缓存重建任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -47,26 +36,11 @@ pub async fn delete_project(
     project_id: String,
     level: DeleteLevel,
 ) -> Result<DeleteResult, String> {
-    tauri::async_runtime::spawn_blocking(move || delete_project_sync(source, project_id, level))
-        .await
-        .map_err(|error| format!("项目删除任务失败: {error}"))?
-}
-
-fn delete_project_sync(
-    source: String,
-    project_id: String,
-    level: DeleteLevel,
-) -> Result<DeleteResult, String> {
-    match source.as_str() {
-        "claude" => claude::delete_project(&project_id, level),
-        "codex" => codex::delete_project(&project_id),
-        "grok" => grok::delete_project(&project_id),
-        "omp" => omp::delete_project(&project_id),
-        _ => Err(format!(
-            "Delete project not supported for source: {}",
-            source
-        )),
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        sources::delete_project(&source, &project_id, level)
+    })
+    .await
+    .map_err(|error| format!("项目删除任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -75,11 +49,5 @@ pub fn set_project_alias(
     project_id: String,
     alias: Option<String>,
 ) -> Result<(), String> {
-    match source.as_str() {
-        "claude" => claude::set_project_alias(&project_id, alias),
-        _ => Err(format!(
-            "set_project_alias not supported for source: {}",
-            source
-        )),
-    }
+    sources::set_project_alias(&source, &project_id, alias)
 }

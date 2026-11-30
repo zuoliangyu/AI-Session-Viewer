@@ -215,7 +215,7 @@ Web 服务器暴露以下 REST API，可供自定义客户端调用：
 ## 路线图
 
 - [x] 中英文界面切换（默认中文）与双语 README
-- [x] 四数据源支持（Claude Code + Codex CLI + Grok CLI + Oh My Pi）
+- [x] 六数据源支持（Claude Code + Codex CLI + Grok CLI + Oh My Pi + Gemini CLI + Antigravity）
 - [x] 消息详情渲染（Markdown / 代码高亮 / 工具调用 / 思考过程）
 - [x] Resume 会话（跨平台终端启动）
 - [x] 全局搜索 + Token 统计面板

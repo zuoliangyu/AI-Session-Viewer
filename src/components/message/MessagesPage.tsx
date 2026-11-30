@@ -32,10 +32,12 @@ import { SessionPositionRail, type RailMarker } from "./SessionPositionRail";
 import { ChatInput, type ChatInputHandle } from "../chat/ChatInput";
 import { StreamingMessage, getLinkedToolUseIds } from "../chat/StreamingMessage";
 import { useActiveUserMessage } from "../../hooks/useActiveUserMessage";
-import { copyTextToClipboard, formatTime } from "./utils";
+import { formatTime } from "./utils";
 import { getResumeCommand } from "../../utils/resumeCommand";
 import { api } from "../../services/api";
 import { subscribeToChatWebSocketMessages } from "../../services/webApi";
+import { isActualChatError } from "../chat/chatError";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { SessionMetaEditor } from "../session/SessionMetaEditor";
 import { ScrollArea } from "../ScrollArea";
 import type { DisplayMessage, QuestionIndexEntry, SessionIndexEntry } from "../../types";
@@ -43,6 +45,7 @@ import type { ChatMessage } from "../../types/chat";
 import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { SessionCostBadge } from "./SessionCostBadge";
+import { getAssistantName, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats, type SessionSource } from "../../utils/sources";
 import { EmptyState, ErrorState, LoadingState } from "../common/StateViews";
 import { Breadcrumbs } from "../common/PageHeader";
 import { TrajectoryView } from "./TrajectoryView";
@@ -59,7 +62,6 @@ import {
 
 declare const __IS_TAURI__: boolean;
 const USE_TAURI_TRANSPORT = __IS_TAURI__ && !isRemoteNodeActive();
-type MessageSource = "claude" | "codex" | "grok" | "omp";
 type SplitDirection = "horizontal" | "vertical";
 
 const SPLIT_PANE_MESSAGES_PAGE_SIZE = 50;
@@ -190,17 +192,6 @@ function useHorizontalDragScroll(enabled: boolean) {
 
 function getMessagesPaneId(filePath: string) {
   return `messages:${filePath || "unknown"}`;
-}
-
-function isActualChatError(line: string): boolean {
-  const lower = line.toLowerCase().trim();
-  if (!lower) return false;
-  if (lower.startsWith("[request interrupted")) return false;
-  if (lower.startsWith("warning:")) return false;
-  if (lower.startsWith("info:")) return false;
-  if (lower.startsWith("debug:")) return false;
-  if (lower.includes("error") || lower.includes("fatal") || lower.includes("panic")) return true;
-  return true;
 }
 
 function handlePaneWebChatMessage(
@@ -434,10 +425,11 @@ export function MessagesPage() {
       refreshInBackground: state.refreshInBackground,
     })),
   );
-  const supportsCli = source === "claude" || source === "codex" || source === "omp";
   // In-app continue only drives the local Claude / Codex CLIs.
-  const supportsInlineChat = source === "claude" || source === "codex";
-  const supportsResume = supportsCli || source === "grok";
+  const supportsInlineChat = sourceSupportsInlineChat(source);
+  // Grok / Gemini / Antigravity CLI resume only via the CLI command;
+  // Antigravity IDE conversations cannot be resumed from a terminal.
+  const supportsResume = sessionSupportsResume(source, filePath);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -538,7 +530,7 @@ export function MessagesPage() {
   // Sync source from appStore into chatStore, then refresh model list
   useEffect(() => {
     setActivePane(mainPaneId);
-    if (source === "claude" || source === "codex") {
+    if (sourceSupportsInlineChat(source)) {
       setPaneSource(mainPaneId, source);
       fetchChatModelList(mainPaneId);
     }
@@ -997,7 +989,7 @@ export function MessagesPage() {
     });
   }, [jumpToMessageIndex, questionIndex]);
 
-  const assistantName = assistantNameFromSource(source);
+  const assistantName = getAssistantName(source);
 
 
   const latestReply = useMemo(() => {
@@ -1037,7 +1029,7 @@ export function MessagesPage() {
     clearUnreadReplies();
   }, [filePath, clearUnreadReplies]);
 
-  const [copied, setCopied] = useState(false);
+  const { copied, copy: copyWithFeedback } = useCopyFeedback();
 
   useEffect(() => {
     if (filePath && resolvedSessionId && resolvedSessionTitle) {
@@ -1048,12 +1040,9 @@ export function MessagesPage() {
   const handleCopyCommand = async (e: React.MouseEvent) => {
     e.preventDefault();
     const command = resolvedSessionId ? getResumeCommand(source, resolvedSessionId) : "";
-    if (!await copyTextToClipboard(command)) {
+    if (!await copyWithFeedback(command)) {
       setResumeError(t("复制失败，请手动复制：{{v0}}", { v0: command }));
-      return;
     }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
   };
 
   const terminalShell = useAppStore((state) => state.terminalShell);
@@ -1075,12 +1064,9 @@ export function MessagesPage() {
       }
     } else {
       const cmd = resolvedSessionId ? getResumeCommand(source, resolvedSessionId) : "";
-      if (!await copyTextToClipboard(cmd)) {
+      if (!await copyWithFeedback(cmd)) {
         setResumeError(t("复制失败，请手动复制：{{v0}}", { v0: cmd }));
-        return;
       }
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
     }
   };
 
@@ -1228,7 +1214,7 @@ export function MessagesPage() {
           </ActionMenu>
           <ActionMenu label={t("详情")}>
             <p>{t("会话信息")}</p>
-            {supportsCli && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
+            {sourceSupportsStats(source) && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
             {resolvedSessionId && <button onClick={() => setEditingSession(true)}><Tag className="h-4 w-4" />{t("编辑标签和别名")}</button>}
             {supportsResume && <button onClick={handleCopyCommand}><Copy className="h-4 w-4" />{copied ? t("已复制") : t("复制续聊命令")}</button>}
             {supportsResume && USE_TAURI_TRANSPORT && <button onClick={handleResume}><Play className="h-4 w-4" />{t("在终端打开")}</button>}
@@ -1634,7 +1620,7 @@ function SplitSessionPane({
   splitDirection,
   onClose,
 }: {
-  source: MessageSource;
+  source: SessionSource;
   filePath: string;
   showTimestamp: boolean;
   showModel: boolean;
@@ -1742,7 +1728,7 @@ function SplitSessionPane({
   }, [loadMessages]);
 
   useEffect(() => {
-    if (source === "claude" || source === "codex") {
+    if (sourceSupportsInlineChat(source)) {
       setPaneSource(paneId, source);
     }
   }, [paneId, setPaneSource, source]);
@@ -1943,7 +1929,7 @@ const ChatMessagesBlock = memo(function ChatMessagesBlock({
   onSubmitAnswers,
 }: {
   messages: ChatMessage[];
-  source: MessageSource;
+  source: SessionSource;
   onSubmitAnswers: (answers: string) => void;
 }) {
   useTranslation();
@@ -1987,16 +1973,6 @@ const ChatMessagesBlock = memo(function ChatMessagesBlock({
   prevProps.source === nextProps.source &&
   prevProps.onSubmitAnswers === nextProps.onSubmitAnswers
 ));
-
-function assistantNameFromSource(source: MessageSource) {
-  return source === "codex"
-    ? "Codex"
-    : source === "grok"
-      ? "Grok"
-      : source === "omp"
-        ? "Oh My Pi"
-        : "Claude";
-}
 
 function extractUserQuestionPreview(message: DisplayMessage) {
   const text = message.content

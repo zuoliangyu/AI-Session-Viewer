@@ -16,6 +16,7 @@ import { api } from "../../services/api";
 import { MarkdownContent } from "../message/MarkdownContent";
 import type { SkillEntry } from "../../types";
 import { EscapeToClose } from "../common/EscapeToClose";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 
 /** Strip the leading YAML frontmatter block so the rendered Markdown body
  *  doesn't start with a raw `--- name: ... ---` dump. */
@@ -218,7 +219,7 @@ export function SkillDetailModal({
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const { copied, markCopied } = useCopyFeedback(1500);
 
   useEffect(() => {
     let cancelled = false;
@@ -291,8 +292,7 @@ export function SkillDetailModal({
             <button
               onClick={() => {
                 navigator.clipboard.writeText(skill.path);
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1500);
+                markCopied();
               }}
               className="mt-1 flex items-center gap-1 text-[10px] text-muted-foreground/60 hover:text-foreground font-mono transition-colors max-w-full"
               title={t("复制路径")}
