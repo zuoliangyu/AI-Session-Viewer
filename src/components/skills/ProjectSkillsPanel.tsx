@@ -16,9 +16,10 @@ import type { SkillEntry, SkillsResult, SkillScope } from "../../types";
 import { SkillSection, SkillDetailModal, SkillDeleteConfirm } from "./SkillsView";
 
 /**
- * Collapsible Skills panel for the sessions page. Shows the current project's
- * project-level skills plus global skills. Fetches lazily on first expand so
- * navigating between projects doesn't trigger a plugins-tree scan every time.
+ * Collapsible Claude Code Skills panel for the sessions page. Shows the
+ * current project's `.claude/skills` plus `~/.claude/skills`. Fetches lazily
+ * on first expand so navigating between projects doesn't trigger a
+ * plugins-tree scan every time.
  */
 export function ProjectSkillsPanel({ projectPath }: { projectPath: string | null }) {
   const { t } = useTranslation();
@@ -46,6 +47,7 @@ export function ProjectSkillsPanel({ projectPath }: { projectPath: string | null
     try {
       const scope = deleteTarget.scope as SkillScope;
       await api.deleteSkill(
+        "claude",
         scope,
         scope === "project" ? projectPath : null,
         deleteTarget.slug,
@@ -67,7 +69,7 @@ export function ProjectSkillsPanel({ projectPath }: { projectPath: string | null
     setLoading(true);
     setError(null);
     api
-      .listSkills(projectPath)
+      .listSkills("claude", projectPath)
       .then((d) => {
         if (!cancelled) {
           setData(d);

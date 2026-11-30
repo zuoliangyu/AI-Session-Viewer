@@ -37,12 +37,14 @@ const SCOPE_LABEL: Record<SkillEntry["scope"], string> = {
   get global() { return t("全局"); },
   get project() { return t("项目"); },
   get plugin() { return t("插件"); },
+  get shared() { return t("共享"); },
 };
 
 const SCOPE_BADGE_CLASS: Record<SkillEntry["scope"], string> = {
   global: "bg-info/15 text-info",
   project: "bg-success/15 text-success",
   plugin: "bg-purple-500/15 text-purple-500",
+  shared: "bg-warning/15 text-warning",
 };
 
 export function SkillCard({

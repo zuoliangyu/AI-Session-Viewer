@@ -34,6 +34,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 内部重构：按数据源分发、文件监听、应用内对话进程、统计汇总、只读型来源的项目列表与缓存、磁盘缓存读写等在桌面端与 Web 端各有一份的代码合并为共用模块（`session_core::sources`、`chat_cli`、`stats`、`provider::common` 等），前端的数据源名称、能力判断与格式化函数统一到 `src/utils/`。功能不变，两端行为从此保持一致。
 - Grok / Oh My Pi 列表缓存、统计缓存与 Codex 用量缓存格式升级，首次打开会重新扫描一次。
 - 依赖：新增纯 Rust 实现的 `ruzstd` 用于解压 Codex 压缩会话（无需 C 编译器）；移除桌面端不再使用的 `libc`。
+- 侧栏改为二重列表：左侧窄栏是一级入口（六个来源、工具、设置、机器），每个图标下都有名称；右侧面板是当前入口的二级内容——来源的页面、最近浏览与项目列表，或工具列表（回收站、会话迁移、应用）；进入设置时右侧面板隐藏。侧栏可收起为只剩左侧窄栏，状态会记住。主题切换移到「设置 → 显示设置」。
+- 新增「应用」页（工具 → 应用）：列出各来源在当前机器上的会话目录与是否检测到，并在此选择侧栏显示哪些来源（取代设置里的勾选列表）。
+- Skills 按来源区分：每个来源读取各自的目录（`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.grok/skills`、`~/.omp/agent/skills`，与 cc-switch 一致），均支持查看、导入 zip 与删除；`~/.agents/skills` 共享目录作为只读一组显示。插件 Skills、项目级 Skills 与跨机同步仍只适用于 Claude；会话页的 Skills 面板只在 Claude 下显示（此前在其他来源下也会显示 Claude 的 skills）。
+- 来源图标改用 cc-switch 收录的 lobe-icons 官方图形（`src/icons/extracted/`），带渐变或滤镜的图标以图片方式加载，避免同页多个图标的 id 冲突。
 
 ---
 

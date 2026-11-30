@@ -1,9 +1,17 @@
-//! Discovery of Claude Code skills for the viewer.
+//! Discovery and management of agent skills (`<skill>/SKILL.md` directories).
 //!
-//! Scans three sources:
-//!   - **global**  — `~/.claude/skills/<skill>/SKILL.md` (entries may be symlinks)
-//!   - **plugin**  — `~/.claude/plugins/{marketplaces,cache}/**/<skill>/SKILL.md`
-//!   - **project** — `<project_path>/.claude/skills/<skill>/SKILL.md`
+//! Every source keeps its own skills directory (the layout cc-switch uses):
+//!   - Claude Code — `~/.claude/skills`, plus plugin skills under
+//!     `~/.claude/plugins/{marketplaces,cache}/**` and project skills under
+//!     `<project>/.claude/skills`
+//!   - Codex — `$CODEX_HOME/skills` (`~/.codex/skills`)
+//!   - Gemini CLI — `~/.gemini/skills`
+//!   - Antigravity — `~/.gemini/config/skills`
+//!   - Grok — `$GROK_HOME/skills` (`~/.grok/skills`)
+//!   - Oh My Pi — `<agent dir>/skills` (`~/.omp/agent/skills`)
+//!
+//! `~/.agents/skills` is the shared store that tools such as cc-switch
+//! distribute to every CLI; it is listed for each source but read-only here.
 //!
 //! Each `SKILL.md` carries a YAML frontmatter block delimited by `---` lines;
 //! we extract `name` and `description` from it (ignoring all other keys).
@@ -16,6 +24,29 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::models::skill::{ImportResult, SkillEntry, SkillsResult};
 use crate::parser::path_encoder::get_claude_home;
+use crate::provider::{codex, gemini, grok, omp};
+
+/// The source whose skills can be synchronised between machines.
+const SYNC_SOURCE: &str = "claude";
+
+/// A source's own skills directory.
+pub fn skills_root(source: &str) -> Result<PathBuf, String> {
+    let root = match source {
+        "claude" => get_claude_home().map(|home| home.join("skills")),
+        "codex" => codex::get_codex_home().map(|home| home.join("skills")),
+        "gemini" => gemini::gemini_home().map(|home| home.join("skills")),
+        "antigravity" => gemini::gemini_home().map(|home| home.join("config").join("skills")),
+        "grok" => grok::get_sessions_dir().and_then(|sessions| Some(sessions.parent()?.join("skills"))),
+        "omp" => omp::get_agent_dir().map(|agent| agent.join("skills")),
+        other => return Err(format!("Unknown source: {other}")),
+    };
+    root.ok_or_else(|| format!("无法定位 {source} 的 skills 目录"))
+}
+
+/// `~/.agents/skills`, the store shared between CLIs.
+fn shared_skills_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".agents").join("skills"))
+}
 
 /// Only the two frontmatter fields we care about. serde ignores every other
 /// key (including nested blocks like `metadata:` and hyphenated ones like
@@ -172,28 +203,36 @@ fn sort_by_name(skills: &mut [SkillEntry]) {
     skills.sort_by_key(|s| s.name.to_lowercase());
 }
 
-/// Scan all skill sources. `project_path` is the real filesystem path of the
-/// project whose `<path>/.claude/skills/` should also be scanned; pass None to
-/// scan only global + plugin skills.
-pub fn scan_skills(project_path: Option<String>) -> Result<SkillsResult, String> {
-    let mut result = SkillsResult::default();
+/// Scan a source's skills. `project_path` is the real filesystem path of the
+/// project whose `<path>/.claude/skills/` should also be scanned (Claude only);
+/// pass None to skip project skills.
+pub fn scan_skills(source: &str, project_path: Option<String>) -> Result<SkillsResult, String> {
+    let root = skills_root(source)?;
+    let mut result = SkillsResult {
+        global: scan_skills_root(&root, "global"),
+        global_root: Some(root.to_string_lossy().into_owned()),
+        ..SkillsResult::default()
+    };
 
-    if let Some(home) = get_claude_home() {
-        result.global = scan_skills_root(&home.join("skills"), "global");
+    if let Some(shared) = shared_skills_root() {
+        result.shared = scan_skills_root(&shared, "shared");
+        result.shared_root = Some(shared.to_string_lossy().into_owned());
     }
 
-    result.plugin = scan_plugin_skills();
-
-    if let Some(pp) = project_path {
-        let trimmed = pp.trim();
-        if !trimmed.is_empty() {
-            let root = Path::new(trimmed).join(".claude").join("skills");
-            result.project = scan_skills_root(&root, "project");
-            result.project_path = Some(trimmed.to_string());
+    if source == "claude" {
+        result.plugin = scan_plugin_skills();
+        if let Some(pp) = project_path {
+            let trimmed = pp.trim();
+            if !trimmed.is_empty() {
+                let root = Path::new(trimmed).join(".claude").join("skills");
+                result.project = scan_skills_root(&root, "project");
+                result.project_path = Some(trimmed.to_string());
+            }
         }
     }
 
     sort_by_name(&mut result.global);
+    sort_by_name(&mut result.shared);
     sort_by_name(&mut result.plugin);
     sort_by_name(&mut result.project);
 
@@ -204,10 +243,14 @@ fn path_has_no_parent_traversal(p: &Path) -> bool {
     !p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_under_claude_home(p: &Path) -> bool {
+/// Under `~/.claude/` (global + plugins), any source's skills directory, or
+/// the shared store.
+fn is_under_skill_roots(p: &Path) -> bool {
     get_claude_home()
-        .map(|home| p.starts_with(home))
-        .unwrap_or(false)
+        .into_iter()
+        .chain(crate::sources::Source::ALL.iter().filter_map(|source| skills_root(source.as_str()).ok()))
+        .chain(shared_skills_root())
+        .any(|root| p.starts_with(root))
 }
 
 /// True if the path contains a consecutive `.claude/skills` segment pair
@@ -230,13 +273,13 @@ fn has_claude_skills_segment(p: &Path) -> bool {
 /// The path is supplied by the client, so we validate it before reading:
 ///   - no `..` traversal components
 ///   - the file name must be `SKILL.md`
-///   - it must live under `~/.claude/` (global + plugins) **or** contain a
-///     `.claude/skills` segment (project skills)
+///   - it must live under `~/.claude/`, a source's skills directory or the
+///     shared store, **or** contain a `.claude/skills` segment (project skills)
 ///
 /// We deliberately validate the *requested* path rather than its canonical form
-/// so symlinked global skills (whose targets live outside `~/.claude`, e.g.
-/// `~/.agents/skills/`) still resolve. `..` is rejected, so this can't be used
-/// to escape the allowed roots.
+/// so symlinked skills (whose targets live elsewhere, e.g. `~/.agents/skills/`)
+/// still resolve. `..` is rejected, so this can't be used to escape the
+/// allowed roots.
 pub fn read_skill_content(path: &str) -> Result<String, String> {
     let requested = PathBuf::from(path);
 
@@ -246,7 +289,7 @@ pub fn read_skill_content(path: &str) -> Result<String, String> {
     if requested.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
         return Err("Not a SKILL.md file".to_string());
     }
-    if !is_under_claude_home(&requested) && !has_claude_skills_segment(&requested) {
+    if !is_under_skill_roots(&requested) && !has_claude_skills_segment(&requested) {
         return Err("Skill file is outside allowed directories".to_string());
     }
     if !requested.is_file() {
@@ -257,17 +300,16 @@ pub fn read_skill_content(path: &str) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Delete / import (global + project scope only — plugin skills are managed by
-// the plugin system and are never touched here).
+// Delete / import (a source's global scope, or Claude's project scope —
+// plugin skills belong to the plugin system and the shared store to the tool
+// that distributes it, so neither is touched here).
 // ---------------------------------------------------------------------------
 
 /// Resolve the skills root directory for a writable scope.
-fn skills_root_for_scope(scope: &str, project_path: Option<&str>) -> Result<PathBuf, String> {
+fn skills_root_for_scope(source: &str, scope: &str, project_path: Option<&str>) -> Result<PathBuf, String> {
     match scope {
-        "global" => get_claude_home()
-            .map(|h| h.join("skills"))
-            .ok_or_else(|| "无法定位 ~/.claude 目录".to_string()),
-        "project" => {
+        "global" => skills_root(source),
+        "project" if source == "claude" => {
             let pp = project_path
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
@@ -369,7 +411,7 @@ pub fn export_skill_to_bytes(
     if !slug_is_safe(slug) {
         return Err(format!("非法的 skill 名称: {}", slug));
     }
-    archive_skill_dir(&skills_root_for_scope(scope, project_path)?.join(slug))
+    archive_skill_dir(&skills_root_for_scope(SYNC_SOURCE, scope, project_path)?.join(slug))
 }
 
 fn persist_skill_backup(slug: &str, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -406,7 +448,7 @@ pub fn apply_synced_global_skill(
     {
         return Err("同步包必须只包含一个根级 SKILL.md".to_string());
     }
-    let root = skills_root_for_scope("global", None)?;
+    let root = skills_root_for_scope(SYNC_SOURCE, "global", None)?;
     let target = root.join(slug);
     let previous = if fs::symlink_metadata(&target).is_ok() {
         if !overwrite {
@@ -421,7 +463,7 @@ pub fn apply_synced_global_skill(
 
     let archive_name = format!("{}.zip", slug);
     let detail =
-        match import_skills_from_bytes(archive, "global", None, overwrite, Some(&archive_name)) {
+        match import_skills_from_bytes(archive, SYNC_SOURCE, "global", None, overwrite, Some(&archive_name)) {
             Ok(result)
                 if result.errors.is_empty() && result.imported.iter().any(|item| item == slug) =>
             {
@@ -441,7 +483,7 @@ pub fn apply_synced_global_skill(
     }
     if let Some(previous) = previous {
         let restored =
-            import_skills_from_bytes(&previous, "global", None, false, Some(&archive_name));
+            import_skills_from_bytes(&previous, SYNC_SOURCE, "global", None, false, Some(&archive_name));
         match restored {
             Ok(restored)
                 if restored.errors.is_empty()
@@ -491,13 +533,14 @@ fn remove_skill_entry(target: &Path) -> Result<(), String> {
     }
 }
 
-/// Permanently delete a global or project skill by slug. Symlinked skills have
-/// only their link removed (the target is preserved).
-pub fn delete_skill(scope: &str, project_path: Option<&str>, slug: &str) -> Result<(), String> {
+/// Permanently delete a skill by slug from a source's global scope (or
+/// Claude's project scope). Symlinked skills have only their link removed
+/// (the target is preserved).
+pub fn delete_skill(source: &str, scope: &str, project_path: Option<&str>, slug: &str) -> Result<(), String> {
     if !slug_is_safe(slug) {
         return Err(format!("非法的 skill 名称: {}", slug));
     }
-    let root = skills_root_for_scope(scope, project_path)?;
+    let root = skills_root_for_scope(source, scope, project_path)?;
     let target = root.join(slug);
     if fs::symlink_metadata(&target).is_err() {
         return Err(format!("skill 不存在: {}", slug));
@@ -533,12 +576,13 @@ fn sanitize_slug(name: &str) -> String {
 /// nested layouts extract correctly. `enclosed_name()` guards against zip-slip.
 pub fn import_skills_from_bytes(
     archive: &[u8],
+    source: &str,
     scope: &str,
     project_path: Option<&str>,
     overwrite: bool,
     archive_name: Option<&str>,
 ) -> Result<ImportResult, String> {
-    let root = skills_root_for_scope(scope, project_path)?;
+    let root = skills_root_for_scope(source, scope, project_path)?;
 
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
         .map_err(|e| format!("无法打开压缩包: {}", e))?;

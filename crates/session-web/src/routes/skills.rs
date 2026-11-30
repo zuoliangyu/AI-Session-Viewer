@@ -6,9 +6,15 @@ use serde::Deserialize;
 use session_core::models::skill::{ImportResult, SkillsResult};
 use session_core::skills;
 
+fn default_source() -> String {
+    "claude".to_string()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsQuery {
+    #[serde(default = "default_source")]
+    pub source: String,
     #[serde(default)]
     pub project_path: Option<String>,
 }
@@ -16,8 +22,7 @@ pub struct SkillsQuery {
 pub async fn list_skills(
     Query(params): Query<SkillsQuery>,
 ) -> Result<Json<SkillsResult>, (StatusCode, String)> {
-    let project_path = params.project_path;
-    let result = tokio::task::spawn_blocking(move || skills::scan_skills(project_path))
+    let result = tokio::task::spawn_blocking(move || skills::scan_skills(&params.source, params.project_path))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -47,6 +52,8 @@ pub async fn get_skill_content(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteSkillQuery {
+    #[serde(default = "default_source")]
+    pub source: String,
     pub scope: String,
     #[serde(default)]
     pub project_path: Option<String>,
@@ -57,7 +64,7 @@ pub async fn delete_skill(
     Query(params): Query<DeleteSkillQuery>,
 ) -> Result<Json<()>, (StatusCode, String)> {
     let res = tokio::task::spawn_blocking(move || {
-        skills::delete_skill(&params.scope, params.project_path.as_deref(), &params.slug)
+        skills::delete_skill(&params.source, &params.scope, params.project_path.as_deref(), &params.slug)
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -72,6 +79,8 @@ pub async fn delete_skill(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportSkillsQuery {
+    #[serde(default = "default_source")]
+    pub source: String,
     pub scope: String,
     #[serde(default)]
     pub project_path: Option<String>,
@@ -91,6 +100,7 @@ pub async fn import_skills(
     let res = tokio::task::spawn_blocking(move || {
         skills::import_skills_from_bytes(
             &body,
+            &params.source,
             &params.scope,
             params.project_path.as_deref(),
             params.overwrite,

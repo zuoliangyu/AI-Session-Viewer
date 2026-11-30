@@ -1105,5 +1105,12 @@
   "在「应用」页面选择侧栏显示的来源，并查看各来源的会话目录。": "Choose the sources shown in the sidebar, and see each source's session directory, on the Apps page.",
   "打开应用页面": "Open Apps",
   "当前机器：{{name}}（{{status}}）": "Current machine: {{name}} ({{status}})",
-  "工具页": "Tools"
+  "工具页": "Tools",
+  "{{name}} Skills": "{{name}} Skills",
+  "{{name}} 的 Skills": "{{name}} skills",
+  "{{path}} 下没有 Skills": "No skills in {{path}}",
+  "全局（{{path}}）": "Global ({{path}})",
+  "共 {{count}} 个": "{{count}} in total",
+  "共享": "Shared",
+  "共享 Skills（{{path}}，只读）": "Shared skills ({{path}}, read-only)"
 }

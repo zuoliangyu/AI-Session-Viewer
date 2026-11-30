@@ -16,12 +16,18 @@ import { EscapeToClose } from "../common/EscapeToClose";
 declare const __IS_TAURI__: boolean;
 
 export function ImportSkillsDialog({
+  source,
+  globalRoot,
   projectPath,
   projectName,
   defaultScope,
   onClose,
   onImported,
 }: {
+  /** Source whose skills directory receives the import. */
+  source: string;
+  /** That source's skills directory, for display. */
+  globalRoot: string | null;
   /** Real path of the selectable project, or null if none is selected. */
   projectPath: string | null;
   projectName: string | null;
@@ -31,7 +37,9 @@ export function ImportSkillsDialog({
   onImported: () => void;
 }) {
   const { t } = useTranslation();
-  const canProject = !!projectPath;
+  // Project-level skills (`<project>/.claude/skills`) are a Claude Code feature.
+  const projectScoped = source === "claude";
+  const canProject = projectScoped && !!projectPath;
   const [scope, setScope] = useState<SkillScope>(
     defaultScope === "project" && canProject ? "project" : "global",
   );
@@ -75,6 +83,7 @@ export function ImportSkillsDialog({
     setResult(null);
     try {
       const res = await api.importSkills(
+        source,
         archive,
         scope,
         scope === "project" ? projectPath : null,
@@ -126,14 +135,15 @@ export function ImportSkillsDialog({
             <div className="flex gap-2">
               <button
                 onClick={() => setScope("global")}
-                className={`flex-1 px-3 py-1.5 text-xs rounded-md border transition-colors ${
+                title={globalRoot ?? undefined}
+                className={`min-w-0 flex-1 truncate px-3 py-1.5 text-xs rounded-md border transition-colors ${
                   scope === "global"
                     ? "border-primary bg-primary/10 text-primary"
                     : "border-border text-muted-foreground hover:text-foreground"
                 }`}
               >
-                {t("全局（~/.claude/skills）")}</button>
-              <button
+                {globalRoot ? t("全局（{{path}}）", { path: globalRoot }) : t("全局")}</button>
+              {projectScoped && <button
                 onClick={() => canProject && setScope("project")}
                 disabled={!canProject}
                 title={canProject ? undefined : t("请先选择一个项目")}
@@ -144,7 +154,7 @@ export function ImportSkillsDialog({
                 }`}
               >
                 {t("项目")}{projectName ? `（${projectName}）` : ""}
-              </button>
+              </button>}
             </div>
           </div>
 

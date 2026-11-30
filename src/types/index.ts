@@ -29,7 +29,7 @@ export interface SkillEntry {
   description: string;
   /** Absolute path to the skill's SKILL.md. */
   path: string;
-  scope: "global" | "project" | "plugin";
+  scope: "global" | "project" | "plugin" | "shared";
   /** For plugin skills: the marketplace / source dir name. */
   sourceLabel: string | null;
   slug: string;
@@ -37,10 +37,17 @@ export interface SkillEntry {
   isSymlink: boolean;
 }
 
-/** Grouped result of a skills scan. Mirrors Rust `SkillsResult`. */
+/** Grouped result of a skills scan for one source. Mirrors Rust `SkillsResult`. */
 export interface SkillsResult {
+  /** The source's own skills directory (e.g. ~/.codex/skills). */
   global: SkillEntry[];
+  globalRoot: string | null;
+  /** The shared store ~/.agents/skills (read-only). */
+  shared: SkillEntry[];
+  sharedRoot: string | null;
+  /** Claude only. */
   plugin: SkillEntry[];
+  /** Claude only. */
   project: SkillEntry[];
   projectPath: string | null;
 }

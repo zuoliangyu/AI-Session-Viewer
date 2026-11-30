@@ -416,10 +416,12 @@ export function SessionsPage() {
         </div>
       )}
 
-      {/* 项目 / 全局 Skills（折叠，展开时才扫描） */}
-      <ProjectSkillsPanel
-        projectPath={project && !project.isVirtual ? project.displayPath : null}
-      />
+      {/* Claude 项目 / 全局 Skills（折叠，展开时才扫描；项目级 skills 是 Claude Code 的功能） */}
+      {source === "claude" && (
+        <ProjectSkillsPanel
+          projectPath={project && !project.isVirtual ? project.displayPath : null}
+        />
+      )}
 
       </div>
 

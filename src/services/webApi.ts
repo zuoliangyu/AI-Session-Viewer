@@ -540,8 +540,8 @@ export async function startProjectRelocate(request: RelocateRequest): Promise<st
 }
 
 // Skills API
-export async function listSkills(projectPath?: string | null): Promise<SkillsResult> {
-  const params: Record<string, string> = {};
+export async function listSkills(source: string, projectPath?: string | null): Promise<SkillsResult> {
+  const params: Record<string, string> = { source };
   if (projectPath) params.projectPath = projectPath;
   return apiFetch("/api/skills", params);
 }
@@ -564,17 +564,19 @@ export async function getSkillContent(path: string): Promise<string> {
 }
 
 export async function deleteSkill(
+  source: string,
   scope: SkillScope,
   projectPath: string | null,
   slug: string,
 ): Promise<void> {
-  const params: Record<string, string> = { scope, slug };
+  const params: Record<string, string> = { source, scope, slug };
   if (projectPath) params.projectPath = projectPath;
   await apiDelete("/api/skills", params);
 }
 
 /** In web mode `archive` must be a File; its raw bytes are POSTed as the body. */
 export async function importSkills(
+  source: string,
   archive: File | string,
   scope: SkillScope,
   projectPath: string | null,
@@ -584,6 +586,7 @@ export async function importSkills(
     throw new Error(t("Web 模式导入需要选择文件"));
   }
   const url = new URL("/api/skills/import", getApiBaseUrl());
+  url.searchParams.set("source", source);
   url.searchParams.set("scope", scope);
   if (projectPath) url.searchParams.set("projectPath", projectPath);
   url.searchParams.set("overwrite", String(overwrite));

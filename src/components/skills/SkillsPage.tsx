@@ -12,20 +12,27 @@ import {
   Upload,
   ArrowLeftRight,
   Plug,
+  Share2,
 } from "lucide-react";
 import { useAppStore } from "../../stores/appStore";
 import { api } from "../../services/api";
 import type { SkillEntry, SkillsResult, SkillScope } from "../../types";
+import { SOURCE_APP_NAMES, getSourceLabel } from "../../utils/sources";
 import { SkillSection, SkillDetailModal, SkillDeleteConfirm } from "./SkillsView";
 import { ImportSkillsDialog } from "./ImportSkillsDialog";
 import { SkillSyncDialog } from "./SkillSyncDialog";
 import { ConfigSyncDialog } from "./ConfigSyncDialog";
 
+/** Skills of the current source: its own directory, the shared store and,
+ *  for Claude, plugin and project skills. */
 export function SkillsPage() {
   const { t } = useTranslation();
+  const source = useAppStore((s) => s.source);
   const projects = useAppStore((s) => s.projects);
   const selectedProject = useAppStore((s) => s.selectedProject);
   const loadProjects = useAppStore((s) => s.loadProjects);
+  const isClaude = source === "claude";
+  const sourceName = SOURCE_APP_NAMES[source] ?? getSourceLabel(source);
 
   const [projectId, setProjectId] = useState<string>(selectedProject ?? "");
   const [data, setData] = useState<SkillsResult | null>(null);
@@ -46,7 +53,7 @@ export function SkillsPage() {
     void loadProjects();
   }, [loadProjects]);
 
-  const project = projects.find((p) => p.id === projectId);
+  const project = isClaude ? projects.find((p) => p.id === projectId) : undefined;
   // Virtual (codex no-cwd) projects have no real path to scan.
   const projectPath = project && !project.isVirtual ? project.displayPath : null;
 
@@ -55,7 +62,7 @@ export function SkillsPage() {
     setLoading(true);
     setError(null);
     api
-      .listSkills(projectPath)
+      .listSkills(source, projectPath)
       .then((d) => {
         if (!cancelled) {
           setData(d);
@@ -71,11 +78,11 @@ export function SkillsPage() {
     return () => {
       cancelled = true;
     };
-  }, [projectPath, refreshKey]);
+  }, [source, projectPath, refreshKey]);
 
   const totalCount = useMemo(
     () =>
-      data ? data.global.length + data.plugin.length + data.project.length : 0,
+      data ? data.global.length + data.plugin.length + data.project.length + data.shared.length : 0,
     [data],
   );
 
@@ -86,6 +93,7 @@ export function SkillsPage() {
     try {
       const scope = deleteTarget.scope as SkillScope;
       await api.deleteSkill(
+        source,
         scope,
         scope === "project" ? projectPath : null,
         deleteTarget.slug,
@@ -106,37 +114,43 @@ export function SkillsPage() {
         <div className="flex items-center gap-3 mb-4 flex-wrap">
           <Sparkles className="w-6 h-6 text-primary" />
           <div>
-            <h1 className="workspace-page-title">Skills</h1>
+            <h1 className="workspace-page-title">{t("{{name}} Skills", { name: sourceName })}</h1>
             <p className="text-sm text-muted-foreground mt-0.5">
-              {t("查看全局、插件与项目级 Skills（")}{totalCount}）
+              {t("共 {{count}} 个", { count: totalCount })}
             </p>
           </div>
           <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-            <select
-              value={projectId}
-              onChange={(e) => setProjectId(e.target.value)}
-              className="bg-muted border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary max-w-[16rem]"
-              title={t("选择项目以查看其项目级 Skills")}
-            >
-              <option value="">{t("（不选项目）")}</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.alias ?? p.shortName}
-                </option>
-              ))}
-            </select>
-            <button
-              onClick={() => setShowSync(true)}
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-border bg-muted text-foreground hover:bg-accent/50 transition-colors"
-            >
-              <ArrowLeftRight className="w-3.5 h-3.5" />
-              {t("跨机同步")}</button>
-            <button
-              onClick={() => setShowConfigSync(true)}
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-border bg-muted text-foreground hover:bg-accent/50 transition-colors"
-            >
-              <Plug className="w-3.5 h-3.5" />
-              {t("MCP / 插件")}</button>
+            {isClaude && (
+              <select
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                className="bg-muted border border-border rounded-md px-2.5 py-1.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary max-w-[16rem]"
+                title={t("选择项目以查看其项目级 Skills")}
+              >
+                <option value="">{t("（不选项目）")}</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.alias ?? p.shortName}
+                  </option>
+                ))}
+              </select>
+            )}
+            {isClaude && (
+              <button
+                onClick={() => setShowSync(true)}
+                className="flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-border bg-muted text-foreground hover:bg-accent/50 transition-colors"
+              >
+                <ArrowLeftRight className="w-3.5 h-3.5" />
+                {t("跨机同步")}</button>
+            )}
+            {(isClaude || source === "codex") && (
+              <button
+                onClick={() => setShowConfigSync(true)}
+                className="flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-border bg-muted text-foreground hover:bg-accent/50 transition-colors"
+              >
+                <Plug className="w-3.5 h-3.5" />
+                {t("MCP / 插件")}</button>
+            )}
             <button
               onClick={() => setShowImport(true)}
               className="flex items-center gap-1 px-2.5 py-1.5 text-xs rounded-md border border-border bg-muted text-foreground hover:bg-accent/50 transition-colors"
@@ -178,20 +192,31 @@ export function SkillsPage() {
               />
             )}
             <SkillSection
-              title={t("全局 Skills")}
+              title={t("{{name}} 的 Skills", { name: sourceName })}
               icon={<Globe className="w-4 h-4 text-info" />}
               skills={data.global}
               onSelect={setActive}
               onDelete={setDeleteTarget}
-              emptyHint={t("~/.claude/skills/ 下没有 Skills")}
+              emptyHint={t("{{path}} 下没有 Skills", { path: data.globalRoot ?? "" })}
             />
-            <SkillSection
-              title={t("插件 Skills")}
-              icon={<Puzzle className="w-4 h-4 text-purple-500" />}
-              skills={data.plugin}
-              onSelect={setActive}
-              emptyHint={t("~/.claude/plugins/ 下没有 Skills")}
-            />
+            {isClaude && (
+              <SkillSection
+                title={t("插件 Skills")}
+                icon={<Puzzle className="w-4 h-4 text-purple-500" />}
+                skills={data.plugin}
+                onSelect={setActive}
+                emptyHint={t("~/.claude/plugins/ 下没有 Skills")}
+              />
+            )}
+            {data.shared.length > 0 && (
+              <SkillSection
+                title={t("共享 Skills（{{path}}，只读）", { path: data.sharedRoot ?? "" })}
+                icon={<Share2 className="w-4 h-4 text-warning" />}
+                skills={data.shared}
+                onSelect={setActive}
+                emptyHint=""
+              />
+            )}
           </>
         ) : null}
       </div>
@@ -215,6 +240,8 @@ export function SkillsPage() {
 
       {showImport && (
         <ImportSkillsDialog
+          source={source}
+          globalRoot={data?.globalRoot ?? null}
           projectPath={projectPath}
           projectName={project ? (project.alias ?? project.shortName) : null}
           defaultScope={projectPath ? "project" : "global"}

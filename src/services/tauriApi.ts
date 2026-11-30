@@ -288,8 +288,8 @@ export async function startProjectRelocate(request: RelocateRequest): Promise<st
 }
 
 // Skills API
-export async function listSkills(projectPath?: string | null): Promise<SkillsResult> {
-  return invoke<SkillsResult>("list_skills", { projectPath: projectPath ?? null });
+export async function listSkills(source: string, projectPath?: string | null): Promise<SkillsResult> {
+  return invoke<SkillsResult>("list_skills", { source, projectPath: projectPath ?? null });
 }
 
 export async function getSkillContent(path: string): Promise<string> {
@@ -297,15 +297,17 @@ export async function getSkillContent(path: string): Promise<string> {
 }
 
 export async function deleteSkill(
+  source: string,
   scope: SkillScope,
   projectPath: string | null,
   slug: string,
 ): Promise<void> {
-  return invoke<void>("delete_skill", { scope, projectPath: projectPath ?? null, slug });
+  return invoke<void>("delete_skill", { source, scope, projectPath: projectPath ?? null, slug });
 }
 
 /** In Tauri mode `archive` is the absolute path to the .zip on disk. */
 export async function importSkills(
+  source: string,
   archive: File | string,
   scope: SkillScope,
   projectPath: string | null,
@@ -313,6 +315,7 @@ export async function importSkills(
 ): Promise<ImportResult> {
   const archivePath = typeof archive === "string" ? archive : "";
   return invoke<ImportResult>("import_skills", {
+    source,
     archivePath,
     scope,
     projectPath: projectPath ?? null,

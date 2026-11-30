@@ -10,7 +10,7 @@ pub struct SkillEntry {
     pub description: String,
     /// Absolute path to the skill's `SKILL.md`.
     pub path: String,
-    /// "global" | "project" | "plugin"
+    /// "global" | "project" | "plugin" | "shared"
     pub scope: String,
     /// For plugin skills: the marketplace / source directory name. None otherwise.
     pub source_label: Option<String>,
@@ -33,16 +33,25 @@ pub struct ImportResult {
     pub errors: Vec<String>,
 }
 
-/// Grouped result of a skills scan.
+/// Grouped result of a skills scan for one source.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillsResult {
-    /// Global skills under `~/.claude/skills/`.
+    /// Skills in the source's own directory (e.g. `~/.claude/skills/`).
     pub global: Vec<SkillEntry>,
-    /// Plugin / marketplace skills under `~/.claude/plugins/`.
+    /// That directory, for display.
+    #[serde(default)]
+    pub global_root: Option<String>,
+    /// Skills in the shared store `~/.agents/skills/` (read-only here).
+    #[serde(default)]
+    pub shared: Vec<SkillEntry>,
+    /// The shared store directory, for display.
+    #[serde(default)]
+    pub shared_root: Option<String>,
+    /// Claude only: plugin / marketplace skills under `~/.claude/plugins/`.
     pub plugin: Vec<SkillEntry>,
-    /// Project-level skills under `<project>/.claude/skills/` (empty when no
-    /// project path was supplied or the project has none).
+    /// Claude only: project-level skills under `<project>/.claude/skills/`
+    /// (empty when no project path was supplied or the project has none).
     pub project: Vec<SkillEntry>,
     /// The project path that was scanned, echoed back for the UI. None when no
     /// project path was supplied.

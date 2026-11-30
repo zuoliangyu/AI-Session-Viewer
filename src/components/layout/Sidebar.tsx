@@ -50,7 +50,7 @@ import { EscapeToClose } from "../common/EscapeToClose";
  */
 
 const SIDEBAR_COLLAPSED_KEY = "asv.sidebarCollapsed";
-const TOOL_PATHS = ["/skills", "/recyclebin", "/transfer", "/apps"];
+const TOOL_PATHS = ["/recyclebin", "/transfer", "/apps"];
 
 function readSidebarCollapsed(): boolean {
   try {
@@ -228,7 +228,7 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
     // Pages every source has keep their place; anything tied to a
     // project/session of the old source goes back to the project list.
     const keep =
-      ["/search", "/bookmarks"].includes(path) ||
+      ["/search", "/bookmarks", "/skills"].includes(path) ||
       (path === "/cleanup" && sourceSupportsDelete(s)) ||
       ((path === "/stats" || path === "/stats/requests") && sourceSupportsStats(s)) ||
       (path === "/provider-sync" && s === "codex");
@@ -243,12 +243,12 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
     { path: "/search", label: t("搜索会话"), icon: Search },
     { path: "/bookmarks", label: t("收藏"), icon: Star, count: sourceBookmarks },
     ...(sourceSupportsStats(source) ? [{ path: "/stats", label: t("使用统计"), icon: BarChart3 }] : []),
+    { path: "/skills", label: "Skills", icon: Sparkles },
     ...(sourceSupportsDelete(source) ? [{ path: "/cleanup", label: t("无效项管理"), icon: FolderX }] : []),
     ...(source === "codex" ? [{ path: "/provider-sync", label: t("Provider 同步"), icon: Repeat }] : []),
   ];
   // Second level of Tools: pages that don't depend on the source.
   const toolLinks = [
-    { path: "/skills", label: "Skills", icon: Sparkles },
     { path: "/recyclebin", label: t("回收站"), icon: Trash2, count: recycledItems.length },
     { path: "/transfer", label: t("会话迁移"), icon: ArrowLeftRight },
     { path: "/apps", label: t("应用页"), icon: LayoutGrid },
@@ -276,7 +276,7 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
         })}
       </div>
       <div className="min-h-2 flex-1" />
-      <RailButton label={t("工具页")} icon={Wrench} active={section === "tools"} onClick={() => { if (section !== "tools") navigate("/skills"); }} />
+      <RailButton label={t("工具页")} icon={Wrench} active={section === "tools"} onClick={() => { if (section !== "tools") navigate("/recyclebin"); }} />
       <RailButton label={t("设置")} icon={Settings} active={section === "settings"} onClick={() => navigate("/settings")} />
       <NodeSelector />
     </div>
