@@ -16,6 +16,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 新增 Antigravity 数据源：读取 Antigravity IDE 与 CLI（`~/.gemini/antigravity*/brain/<id>/.system_generated/logs/transcript_full.jsonl`），标题与工作区取自只读打开的 `conversation_summaries.db`、annotations 和 CLI 历史记录，未关联工作区的会话归入「未关联工作区」。支持浏览、搜索、导出与标签/别名；CLI 会话可用 `agy --resume <会话ID>` 续聊（IDE 会话 `agy` 无法打开，不显示续聊）。会话同时登记在 Antigravity 自己的数据库中，因此暂不支持删除。
 - Gemini CLI 与 Antigravity 支持使用统计、逐请求账单、项目花费排行和会话费用。Gemini CLI 的 `input` 已含缓存命中，统计时拆出按缓存价计费，思考 token 按输出计费；Antigravity 的输入本身不含缓存、输出已含思考，不再重复加减。口径参考了 [cc-switch](https://github.com/farion1231/cc-switch) 的实现，并支持 Gemini 长上下文阶梯价。
 - Grok CLI 与 Oh My Pi 新增使用统计：Grok 读取会话目录（含 `archived_sessions`）中 `updates.jsonl` 的 `turn_completed` 逐轮用量，按模型面值入账，优先采用 CLI 自报的 `costUsdTicks`，`grok-4.x-build` 按 `grok-4.x` 计价；Oh My Pi 读取 assistant / toolResult 消息、compaction、branch_summary 与 `model_usage` 的用量，优先采用会话记录的费用，子代理用量计入所属会话。
+- 会话迁移支持 Gemini CLI 与 Antigravity。Gemini CLI 可完整导出导入：会话放回 `~/.gemini/tmp/<项目>/chats/`，补登记 `.project_root` 与 `~/.gemini/projects.json`，改到其他本机目录时按新路径重算会话的 `projectHash`，`gemini --resume` 可直接找到；别名与标签随包迁移，目录名被其他项目占用时改用 `<名称>-2`。Antigravity 仅可导出备份：它的会话还登记在自己正在使用的数据库和 `conversations/` 目录中，外部写入可能损坏它的数据，只放回转录文件 `agy` 和 IDE 也找不到，因此导出页标注「仅导出备份」，导入预览显示「不可导入」并在界面中说明原因。
+- Skills 按来源区分：每个来源读取各自的目录（`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.grok/skills`、`~/.omp/agent/skills`，与 cc-switch 一致），均支持查看全文、导入 zip 与删除；`~/.agents/skills` 共享目录作为只读一组显示。插件 Skills、项目级 Skills 与跨机同步仍只适用于 Claude。Skills 入口移到各来源的面板中，切换来源时停留在 Skills 页。
+- 新增「应用」页（工具 → 应用）：列出各来源在当前机器上的会话目录与是否检测到，并在此选择侧栏显示哪些来源（取代设置里的勾选列表）。
+- 侧栏可收起为只剩左侧一级入口，状态会记住。
 
 ### Fixed
 
@@ -26,19 +30,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - 统计结果为空时费用显示为 `$0`，不再出现 `-$0.00`。
 - Gemini CLI 删除项目时只清理实际移入回收站的会话元数据；Grok / Gemini CLI / Antigravity 翻页使用共享的消息缓存，不再每页重新解析整个会话；这四个只读型来源的全文搜索先做原文预筛，再解析命中的会话。
 - 修复 Grok / Oh My Pi 会话保存别名或标签时报错「Cannot resolve metadata path」：此前只有 Claude 与 Codex 有元数据存放位置。现在 Grok、Oh My Pi、Gemini CLI、Antigravity 的别名与标签按来源保存在应用目录的 `metadata/<来源>.json`，不写入各工具自己的目录。
+- 会话页的 Skills 面板只在 Claude 下显示：此前在其他来源下也会列出 Claude 的 skills。
 
 ### Changed
 
+- 侧栏改为二重列表：左侧窄栏是一级入口（六个来源、工具、设置、机器），每个图标下都有名称；右侧面板是当前入口的二级内容——来源的页面（项目、搜索、收藏、统计、Skills 等）、最近浏览与项目列表，或工具列表（回收站、会话迁移、应用）；进入设置时右侧面板隐藏。原「工具与管理」折叠区取消，主题切换移到「设置 → 显示设置」。
+- 来源图标改用 cc-switch 收录的 lobe-icons 官方图形（`src/icons/extracted/`），带渐变或滤镜的图标以图片方式加载，避免同页多个图标的 id 冲突。
 - 应用数据目录统一为 `ai-session-viewer`（Windows `%APPDATA%\ai-session-viewer`，Linux `~/.config/ai-session-viewer`，macOS `~/Library/Application Support/ai-session-viewer`）。改名前的 `~/.claude-code-viewer/`（回收站、价格表、迁移备份、写锁等）与 `~/.session-viewer-bookmarks.json`（收藏，现为 `bookmarks.json`）在桌面端或 Web 端启动时自动搬入并删除旧位置；两边都有的回收站清单与收藏逐条合并，其他同名文件保留较新的一份；中途失败不删旧数据，下次启动继续。升级后请勿再同时运行旧版本，旧版本仍会读写旧目录。
 - 统计口径整体对齐 [cc-switch](https://github.com/farion1231/cc-switch)，六种来源都提供使用统计、逐请求账单、项目花费排行与会话费用。由于上述去重与补全，Claude 的历史费用会明显下降，Codex 的历史费用会因计入压缩会话而明显上升。
 - 内部重构：按数据源分发、文件监听、应用内对话进程、统计汇总、只读型来源的项目列表与缓存、磁盘缓存读写等在桌面端与 Web 端各有一份的代码合并为共用模块（`session_core::sources`、`chat_cli`、`stats`、`provider::common` 等），前端的数据源名称、能力判断与格式化函数统一到 `src/utils/`。功能不变，两端行为从此保持一致。
 - Grok / Oh My Pi 列表缓存、统计缓存与 Codex 用量缓存格式升级，首次打开会重新扫描一次。
-- 依赖：新增纯 Rust 实现的 `ruzstd` 用于解压 Codex 压缩会话（无需 C 编译器）；移除桌面端不再使用的 `libc`。
-- 侧栏改为二重列表：左侧窄栏是一级入口（六个来源、工具、设置、机器），每个图标下都有名称；右侧面板是当前入口的二级内容——来源的页面、最近浏览与项目列表，或工具列表（回收站、会话迁移、应用）；进入设置时右侧面板隐藏。侧栏可收起为只剩左侧窄栏，状态会记住。主题切换移到「设置 → 显示设置」。
-- 新增「应用」页（工具 → 应用）：列出各来源在当前机器上的会话目录与是否检测到，并在此选择侧栏显示哪些来源（取代设置里的勾选列表）。
-- Skills 按来源区分：每个来源读取各自的目录（`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/skills`、`~/.gemini/config/skills`、`~/.grok/skills`、`~/.omp/agent/skills`，与 cc-switch 一致），均支持查看、导入 zip 与删除；`~/.agents/skills` 共享目录作为只读一组显示。插件 Skills、项目级 Skills 与跨机同步仍只适用于 Claude；会话页的 Skills 面板只在 Claude 下显示（此前在其他来源下也会显示 Claude 的 skills）。
-- 来源图标改用 cc-switch 收录的 lobe-icons 官方图形（`src/icons/extracted/`），带渐变或滤镜的图标以图片方式加载，避免同页多个图标的 id 冲突。
-- 会话迁移支持 Gemini CLI 与 Antigravity。Gemini CLI 可完整导出导入：会话放回 `~/.gemini/tmp/<项目>/chats/`，补登记 `.project_root` 与 `~/.gemini/projects.json`，改到其他本机目录时按新路径重算会话的 `projectHash`，`gemini --resume` 可直接找到；别名与标签随包迁移。Antigravity 仅可导出备份：它的会话还登记在自己正在使用的数据库和 `conversations/` 目录中，外部写入可能损坏它的数据，只放回转录文件 `agy` 和 IDE 也找不到，因此导出页标注「仅导出备份」，导入预览显示「不可导入」并说明原因。新增依赖 `sha2`（已在依赖树中）。
+- 依赖：新增纯 Rust 实现的 `ruzstd` 用于解压 Codex 压缩会话（无需 C 编译器）、`sha2` 用于计算 Gemini CLI 的项目哈希（已在依赖树中）；移除桌面端不再使用的 `libc`。
 
 ---
 

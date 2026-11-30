@@ -19,9 +19,14 @@ Gemini and Antigravity are read-only sources: browsing, search, export, aliases 
 
 ## Navigation and display
 
-- Switch between Claude, Codex, Grok, Oh My Pi, Gemini, and Antigravity with the row of source icons at the top of the sidebar. Hide unused agents in **Settings → Display**, keeping at least one visible. Source-agnostic pages (search, bookmarks, settings, tools) stay put when you switch; other pages return to the project list. The active source is remembered across reloads.
-- Main navigation provides projects, search, bookmarks, and statistics. Skills, invalid items, the recycle bin, and provider sync are under **Tools & management**; Settings is its own page, linked at the bottom left.
-- The sidebar lists the five most recently viewed sessions (per machine and source) and the eight most recently active projects, with a link to all projects; typing in the filter searches every project.
+- The sidebar has two levels. The narrow rail on the left holds the top-level entries — the six sources (Claude, Codex, Grok, Oh My Pi, Gemini, Antigravity), then **Tools**, **Settings**, and the machine picker at the bottom — each labelled under its icon. The panel on the right shows the second level of the current entry.
+- With a source selected, the panel lists its pages: projects, search, bookmarks, statistics, Skills, plus invalid items and provider sync (Codex only) where they apply; Claude and Codex have **New chat** next to the panel title. Below are the five most recently viewed sessions (per machine and source) and the twelve most recently active projects; typing in the filter searches every project.
+- **Tools** holds the recycle bin, session transfer, and the **Apps** page. Settings hides the panel and uses its own section list.
+- Pages every source has (search, bookmarks, Skills) stay put when you switch sources; other pages return to the project list. Clicking a source from Tools or Settings opens its projects. The active source is remembered across reloads.
+- **«** next to the panel title collapses the sidebar to the rail; **»** at the top of the rail expands it again. The choice is remembered.
+- The machine button shows the current machine and its connection status; click it to switch machines or manage them.
+- **Tools → Apps** chooses which sources appear in the sidebar (at least one) and shows where each keeps its sessions on the current machine.
+- Light, dark, and system themes are chosen in **Settings → Display**.
 - Page headers use a **source › project › session** breadcrumb.
 - Long sessions show a position rail with a tick for every question — hover to preview, click or drag to jump.
 - Load failures show the reason and a Retry button; every dialog closes with Escape.
@@ -29,7 +34,6 @@ Gemini and Antigravity are read-only sources: browsing, search, export, aliases 
 - Below 1024px, navigation becomes a drawer. Below 1280px, the question index overlays the reader and can be dismissed with Escape.
 - Select Chinese or English in **Settings → Display → Language**. The default is Chinese regardless of system locale; language preference is saved per browser or desktop WebView. UI labels, dialogs, application hints, and relative times follow this choice. Raw session text and CLI/server diagnostics remain unchanged.
 - Time zone is configured independently. Choose the system zone or an IANA zone; timestamps and statistics date boundaries follow it without changing stored UTC data.
-- Light, dark, and system themes are available at the bottom of the sidebar.
 
 ## Projects and sessions
 
@@ -124,7 +128,9 @@ Failed or cancelled chats retain their input, received content, and error inform
 
 Skill and MCP previews belong to the selected source and target nodes. Changing either node requires a fresh preview. Node selection stays fixed during synchronization, and stale previews or duplicate submissions cannot start a write.
 
-Browse global, project, and plugin skills, view `SKILL.md`, and import ZIP archives. Plugin skills are read-only. Deleting a symbolic-link skill removes the link only; deleting a real skill directory is permanent.
+Skills for the selected source open from its panel in the sidebar; Claude's session pages also embed a collapsible Skills panel. Each source reads its own directory, as cc-switch does: Claude Code `~/.claude/skills`, Codex `~/.codex/skills`, Gemini CLI `~/.gemini/skills`, Antigravity `~/.gemini/config/skills`, Grok `$GROK_HOME/skills` (`~/.grok/skills`), Oh My Pi `<agent dir>/skills` (`~/.omp/agent/skills`). Each source can view, import ZIP archives, and delete its own skills; `~/.agents/skills`, the shared store that tools such as cc-switch distribute from, is listed separately for every source and is read-only here. Switching sources on the Skills page stays on it, so different CLIs can be compared directly.
+
+Claude only: plugin skills under `~/.claude/plugins/` (read-only), project skills under `<project>/.claude/skills`, and cross-machine sync. In every case, deleting a symbolic-link skill removes the link only and deleting a real skill directory is permanent.
 
 Global Claude skills can be synchronized between two accessible `session-web` nodes after reviewing additions and conflicts. Overwrites are backed up, written files are checked, and failed writes restore the previous version. Backups live in the target's `ai-session-viewer/skill-backups/` configuration directory.
 

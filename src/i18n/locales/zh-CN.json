@@ -1115,5 +1115,10 @@
   "共享 Skills（{{path}}，只读）": "共享 Skills（{{path}}，只读）",
   "Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。": "Antigravity 只支持导出备份，不支持导入：它的会话除了转录文件，还登记在 Antigravity 自己正在使用的数据库（conversation_summaries.db）和 conversations 目录里，这些是它的内部格式，外部写入可能损坏它的数据；只放回转录文件的话，agy --resume 和 IDE 都找不到这些会话。导出的备份可以用来存档，或解压后查看转录内容。",
   "不可导入": "不可导入",
-  "仅导出备份": "仅导出备份"
+  "仅导出备份": "仅导出备份",
+  "左侧窄栏是一级入口：Claude / Codex / Grok / Oh My Pi / Gemini / Antigravity，底部是工具、设置和机器；右侧面板显示当前来源的页面与项目": "左侧窄栏是一级入口：Claude / Codex / Grok / Oh My Pi / Gemini / Antigravity，底部是工具、设置和机器；右侧面板显示当前来源的页面与项目",
+  "面板标题旁「«」收起侧栏，只剩左侧窄栏；左栏顶部「»」重新展开": "面板标题旁「«」收起侧栏，只剩左侧窄栏；左栏顶部「»」重新展开",
+  "Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 不支持删除，只有 CLI 会话支持续聊；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份": "Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 不支持删除，只有 CLI 会话支持续聊；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份",
+  "在「工具 → 应用」中选择侧栏显示哪些来源，并查看各来源的会话目录": "在「工具 → 应用」中选择侧栏显示哪些来源，并查看各来源的会话目录",
+  "在「设置 → 显示设置 → 主题」切换亮色 / 暗色 / 跟随系统": "在「设置 → 显示设置 → 主题」切换亮色 / 暗色 / 跟随系统"
 }

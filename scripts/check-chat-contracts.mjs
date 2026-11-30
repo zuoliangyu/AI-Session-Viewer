@@ -7,7 +7,10 @@ const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const repositoryRoot = resolve(scriptDirectory, "..");
 
 async function readSource(relativePath) {
-  return readFile(resolve(repositoryRoot, relativePath), "utf8");
+  // Git may check files out with CRLF on Windows; the patterns below are
+  // written with LF.
+  const text = await readFile(resolve(repositoryRoot, relativePath), "utf8");
+  return text.replace(/\r\n/g, "\n");
 }
 
 const [chatCli, webChat, desktopChat, cli, ompProvider, messagesPage] = await Promise.all([
