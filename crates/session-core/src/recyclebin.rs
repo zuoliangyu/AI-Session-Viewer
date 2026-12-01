@@ -142,7 +142,8 @@ pub fn move_to_recyclebin(
 
 /// Recycle an already-validated session so desktop and web deletes behave the
 /// same. Claude/Codex sessions are one JSONL file; Grok keeps a session in a
-/// directory, and OMP pairs the JSONL with an artifact directory.
+/// directory, and OMP pairs the JSONL with an artifact directory. Antigravity
+/// CLI conversations are deleted through `agy` instead (not recoverable).
 pub fn recycle_session(
     source: &str,
     session_path: &std::path::Path,
@@ -150,7 +151,9 @@ pub fn recycle_session(
 ) -> Result<(), String> {
     match source {
         "antigravity" => {
-            return Err("Antigravity 会话暂不支持删除，请在 Antigravity 中删除".to_string());
+            // Permanent: `agy` owns the binary store, so it deletes the
+            // conversation itself and nothing goes to the recycle bin.
+            crate::provider::antigravity::delete_cli_conversation(session_path)?;
         }
         "omp" => {
             move_omp_session_to_recyclebin(session_path, project_id, None, None)?;

@@ -52,17 +52,56 @@ pub struct SessionMeta {
 
 // ── Locations ──
 
-/// App data directories, in watch order: IDE, CLI, IDE profile, ACP agent.
-fn app_roots() -> [Option<PathBuf>; 4] {
+const CLI_APP_DIR: &str = "antigravity-cli";
+
+/// The fixed app data directories, in watch order: IDE, CLI, IDE profile, ACP agent.
+fn fixed_app_roots() -> [Option<PathBuf>; 4] {
     let home = super::gemini::gemini_home();
-    ["antigravity", "antigravity-cli", "antigravity-ide", "antigravity-acp"]
+    ["antigravity", CLI_APP_DIR, "antigravity-ide", "antigravity-acp"]
         .map(|name| home.as_ref().map(|home| home.join(name)))
 }
 
-/// The brain directory of every app root, the roots watched for transcript
-/// changes (index-aligned with the watcher tables).
+/// `~/.cc-switch/agy`: cc-switch runs `agy` for API-key providers with a
+/// private `--gemini_dir=~/.cc-switch/agy/<provider>`, so those conversations
+/// live under `<provider>/antigravity-cli/`.
+pub fn cc_switch_profiles_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".cc-switch").join("agy"))
+}
+
+/// `<profile>/antigravity-cli` of every cc-switch agy profile, sorted.
+fn cc_switch_cli_roots() -> Vec<PathBuf> {
+    let Some(profiles) = cc_switch_profiles_dir() else {
+        return Vec::new();
+    };
+    let mut roots: Vec<PathBuf> = fs::read_dir(profiles)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path().join(CLI_APP_DIR))
+        .filter(|root| root.is_dir())
+        .collect();
+    roots.sort();
+    roots
+}
+
+/// Every app data directory: the fixed ones plus cc-switch's agy profiles.
+fn app_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = fixed_app_roots().into_iter().flatten().collect();
+    roots.extend(cc_switch_cli_roots());
+    roots
+}
+
+/// The brain directory of every fixed app root, the roots watched for
+/// transcript changes (index-aligned with the watcher tables). cc-switch
+/// profiles are watched through [`cc_switch_profiles_dir`].
 pub fn get_sessions_dirs() -> [Option<PathBuf>; 4] {
-    app_roots().map(|root| root.map(|root| root.join("brain")))
+    fixed_app_roots().map(|root| root.map(|root| root.join("brain")))
+}
+
+/// The brain directory of every app root, including cc-switch profiles.
+pub fn all_sessions_dirs() -> Vec<PathBuf> {
+    app_roots().into_iter().map(|root| root.join("brain")).collect()
 }
 
 fn transcript_in(conversation_dir: &Path) -> Option<PathBuf> {
@@ -76,7 +115,7 @@ fn transcript_in(conversation_dir: &Path) -> Option<PathBuf> {
 /// `(app root, transcript)` for every conversation that has a transcript.
 fn transcript_files() -> Vec<(PathBuf, PathBuf)> {
     let mut found: HashMap<String, (PathBuf, PathBuf, u64)> = HashMap::new();
-    for root in app_roots().into_iter().flatten() {
+    for root in app_roots() {
         let Ok(entries) = fs::read_dir(root.join("brain")) else {
             continue;
         };
@@ -108,22 +147,99 @@ fn conversation_id_of(transcript: &Path) -> Option<String> {
     Some(generated.parent()?.file_name()?.to_str()?.to_string())
 }
 
+fn is_cli_root(root: &Path) -> bool {
+    root.file_name().and_then(|name| name.to_str()) == Some(CLI_APP_DIR)
+}
+
+/// `~/.cc-switch/agy/<provider>` for a CLI root inside a cc-switch profile.
+/// Matched by directory names so canonical (`\\?\`) paths match too.
+fn cc_switch_profile_of(root: &Path) -> Option<&Path> {
+    if !is_cli_root(root) {
+        return None;
+    }
+    let profile = root.parent()?;
+    let agy = profile.parent()?;
+    let cc_switch = agy.parent()?;
+    (agy.file_name()? == "agy" && cc_switch.file_name()? == ".cc-switch").then_some(profile)
+}
+
 /// Which app wrote a conversation, shown next to the session.
 fn app_label(root: &Path) -> &'static str {
+    if cc_switch_profile_of(root).is_some() {
+        return "CLI · cc-switch";
+    }
     match root.file_name().and_then(|name| name.to_str()) {
-        Some("antigravity-cli") => "CLI",
+        Some(CLI_APP_DIR) => "CLI",
         Some("antigravity-acp") => "ACP",
         _ => "IDE",
     }
 }
 
+/// `brain/<id>/.system_generated/logs/<file>` → the app root.
+fn app_root_of(transcript: &Path) -> Option<&Path> {
+    transcript.ancestors().nth(5)
+}
+
 /// Whether a transcript belongs to the Antigravity CLI (`agy`), the only
-/// app whose conversations can be resumed from a terminal.
+/// app whose conversations can be resumed or deleted from the app.
 pub fn is_cli_transcript(transcript: &Path) -> bool {
-    transcript
-        .ancestors()
-        .nth(5)
-        .is_some_and(|root| app_label(root) == "CLI")
+    app_root_of(transcript).is_some_and(is_cli_root)
+}
+
+/// Drop a Windows verbatim prefix (`\\?\C:\…`), which `agy` cannot open.
+fn plain_path_string(path: &Path) -> String {
+    crate::provider_sync::global_state::normalize_path_string(&path.to_string_lossy())
+}
+
+/// The private `--gemini_dir` a cc-switch profile conversation must be
+/// resumed with; `None` for the default `~/.gemini/antigravity-cli`.
+pub fn private_gemini_dir(transcript: &Path) -> Option<String> {
+    app_root_of(transcript)
+        .and_then(cc_switch_profile_of)
+        .map(plain_path_string)
+}
+
+/// Delete a CLI conversation the way `agy` itself does, then drop the
+/// transcript directory `agy conversations clean` leaves behind (otherwise
+/// the conversation would keep showing up here). Not recoverable: the
+/// binary conversation store is gone. IDE conversations are refused.
+pub fn delete_cli_conversation(transcript: &Path) -> Result<(), String> {
+    let root = app_root_of(transcript)
+        .filter(|root| is_cli_root(root))
+        .ok_or_else(|| {
+            "这是 Antigravity IDE 创建的会话，只能在 Antigravity IDE 中删除".to_string()
+        })?;
+    let id = conversation_id_of(transcript)
+        .ok_or_else(|| "Invalid Antigravity transcript path".to_string())?;
+    crate::metadata::validate_session_id(&id)?;
+    let conversation_dir = root.join("brain").join(&id);
+
+    // A conversation whose store is already gone only needs its leftovers removed.
+    if root.join("conversations").join(format!("{id}.db")).exists() {
+        let agy = crate::cli::find_agy()
+            .ok_or_else(|| "未找到 Antigravity CLI（agy），无法删除会话".to_string())?;
+        let gemini_dir = root
+            .parent()
+            .ok_or_else(|| "Invalid Antigravity app directory".to_string())?;
+        let output = crate::cli::background_command(&agy)
+            .arg(format!("--gemini_dir={}", plain_path_string(gemini_dir)))
+            .args(["conversations", "clean", "--yes", id.as_str()])
+            .output()
+            .map_err(|e| format!("Failed to run agy: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+            return Err(format!("agy 删除会话失败：{}", detail.trim()));
+        }
+    }
+
+    if conversation_dir.exists() {
+        fs::remove_dir_all(&conversation_dir)
+            .map_err(|e| format!("会话已从 agy 删除，但清理记录目录失败：{e}"))?;
+    }
+    invalidate_sessions_cache();
+    Ok(())
 }
 
 // ── Small decoders ──
@@ -378,7 +494,7 @@ fn cached_metadata(path: PathBuf, read: fn(&Path) -> HashMap<String, Summary>) -
 /// Merged per-conversation metadata from every app root.
 fn load_summaries() -> HashMap<String, Summary> {
     let mut merged: HashMap<String, Summary> = HashMap::new();
-    for root in app_roots().into_iter().flatten() {
+    for root in app_roots() {
         let sources = [
             cached_metadata(root.join("conversation_summaries.db"), read_summaries_db),
             cached_metadata(root.join("history.jsonl"), read_history_workspaces),
@@ -859,10 +975,11 @@ pub fn get_invalid_sessions(project_id: &str) -> Result<Vec<SessionIndexEntry>, 
     Ok(invalid_only(get_sessions(project_id)?))
 }
 
-/// Antigravity also indexes conversations in its own SQLite databases;
-/// removing only the transcript would leave dangling entries in the app.
+/// Whole projects are not deleted: a project can mix IDE conversations (only
+/// deletable in the IDE) with CLI ones, and `agy` deletion is permanent.
+/// CLI conversations are deleted one by one from the session list.
 pub fn delete_project(_project_id: &str) -> Result<super::claude::DeleteResult, String> {
-    Err("Antigravity 会话暂不支持删除，请在 Antigravity 中删除".to_string())
+    Err("Antigravity 不支持整个项目删除，请在会话列表中逐个或批量删除 CLI 会话".to_string())
 }
 
 pub fn parse_session_messages(
@@ -912,6 +1029,23 @@ mod tests {
         assert!(is_cli_transcript(&transcript("antigravity-cli")));
         assert!(!is_cli_transcript(&transcript("antigravity")));
         assert!(!is_cli_transcript(&transcript("antigravity-ide")));
+        assert_eq!(private_gemini_dir(&transcript("antigravity-cli")), None);
+
+        let profile = Path::new("/home/me/.cc-switch/agy/83b3a2d3")
+            .join("antigravity-cli/brain/d87cf4ab/.system_generated/logs/transcript_full.jsonl");
+        assert!(is_cli_transcript(&profile));
+        assert_eq!(
+            private_gemini_dir(&profile).map(|dir| dir.replace('\\', "/")).as_deref(),
+            Some("/home/me/.cc-switch/agy/83b3a2d3")
+        );
+        assert_eq!(app_label(app_root_of(&profile).unwrap()), "CLI · cc-switch");
+    }
+
+    #[test]
+    fn deleting_an_ide_conversation_is_refused() {
+        let transcript = Path::new("/home/me/.gemini/antigravity")
+            .join("brain/d87cf4ab/.system_generated/logs/transcript_full.jsonl");
+        assert!(delete_cli_conversation(&transcript).is_err());
     }
 
     #[test]

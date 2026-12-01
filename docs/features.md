@@ -15,9 +15,9 @@
 | **Grok** | Grok CLI | `$GROK_HOME/sessions/` 或 `~/.grok/sessions/` | Reasoning、文本消息 |
 | **Oh My Pi** | [Oh My Pi](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/` 或已初始化的 `$XDG_DATA_HOME/omp/.../sessions/` | Thinking、工具调用、工具结果 |
 | **Gemini** | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/<项目>/chats/` | 思考摘要、工具调用、工具结果 |
-| **Antigravity** | Antigravity IDE / CLI（`agy`） | `~/.gemini/antigravity*/brain/` | Thinking、工具调用、工具结果 |
+| **Antigravity** | Antigravity IDE / CLI（`agy`） | `~/.gemini/antigravity*/brain/`，以及 cc-switch 的 `~/.cc-switch/agy/<供应商>/antigravity-cli/brain/` | Thinking、工具调用、工具结果 |
 
-Gemini 与 Antigravity 为只读来源：支持浏览、搜索、导出、标签 / 别名、使用统计与终端续聊，不支持应用内对话和分叉。会话迁移中 Gemini CLI 可完整导出导入，Antigravity 仅可导出备份；Antigravity 另不支持删除，续聊仅限 CLI 会话。
+Gemini 与 Antigravity 为只读来源：支持浏览、搜索、导出、标签 / 别名、使用统计与终端续聊，不支持应用内对话和分叉。会话迁移中 Gemini CLI 可完整导出导入，Antigravity 仅可导出备份；Antigravity 的续聊与删除仅限 CLI 会话，删除经 `agy conversations clean` 永久执行、不进回收站，IDE 会话两个按钮置灰并提示到 IDE 中操作。
 
 ## 界面与导航
 
@@ -41,7 +41,7 @@ Gemini 与 Antigravity 为只读来源：支持浏览、搜索、导出、标签
 启动即扫描数据源目录，秒开列出所有项目，按最近活跃时间排序，显示每个项目的会话数和最后活跃时间。
 
 - **增量缓存**：Claude、Codex、Grok、Oh My Pi 均持久化项目/会话摘要，Gemini 与 Antigravity 在内存中缓存，都通过文件修改签名（高精度修改时间 + 文件长度）只重读新增或变化的历史文件；应用关闭期间产生的变化也会在下次启动时自动校验
-- **工程操作菜单**（卡片 / 侧边栏行悬停出现的 `⋯`）：复制工程路径；删除会话数据支持除 Antigravity 外的所有数据源（Codex 含按日期合成的虚拟项目）；设置工程别名和删除源代码仍为 Claude 专属
+- **工程操作菜单**（卡片 / 侧边栏行悬停出现的 `⋯`）：复制工程路径；删除会话数据支持除 Antigravity 外的所有数据源（Codex 含按日期合成的虚拟项目；Antigravity 只能在会话列表中逐个或批量删除 CLI 会话）；设置工程别名和删除源代码仍为 Claude 专属
 - **批量删除项目**：列表右上角「选择」进入多选模式，勾选多个工程后底部操作条一键删除（移入回收站可还原），Claude 可选「同时清理 CC 配置」
 - **工程别名**：设置自定义显示名，不改磁盘目录，删除工程时随目录自动清理
 - **删除源代码保护**：可选连同本地源代码目录一起删，删前自动检查 Git 状态（未提交 / 未推送）并要求输入项目名确认
@@ -104,7 +104,7 @@ Gemini 与 Antigravity 为只读来源：支持浏览、搜索、导出、标签
 
 选中会话一键在系统终端恢复（Claude → `claude --resume {id}`，Codex → `codex resume {id}`，Grok → `grok -r {id}`，Oh My Pi → `omp --resume {id}`，Gemini → `gemini --resume {id}`，Antigravity → `agy --resume {id}`）。终端独立于本应用，关闭 Viewer 后继续运行。Windows / macOS / Linux 均支持，自动适配各平台终端。
 
-Gemini CLI 与 `agy` 只在当前项目中查找会话，因此命令在会话所属的项目目录执行（应用内一键恢复会自动切换目录；复制命令时请先进入该目录）。Antigravity 仅 CLI 产生的会话可用 `agy` 恢复，IDE 会话不显示续聊按钮，请在 Antigravity 中打开。
+Gemini CLI 与 `agy` 只在当前项目中查找会话，因此命令在会话所属的项目目录执行（应用内一键恢复会自动切换目录；复制命令时请先进入该目录）。Antigravity 仅 CLI 产生的会话可用 `agy` 恢复；IDE 会话的续聊按钮置灰，提示这是 IDE 创建的会话、`agy` 无法续聊，请在 Antigravity IDE 中打开。cc-switch 用 API Key 供应商运行 `agy` 产生的会话带上该供应商的 `--gemini_dir`（`agy --gemini_dir=<目录> --resume {id}`），续聊前终端环境需有该供应商的 `GEMINI_API_KEY`。
 
 ## 会话分叉（Fork）
 
@@ -250,7 +250,7 @@ Skills 页面中的「MCP / 插件」支持比较两个 `session-web` 节点的�
 
 侧边栏「无效项管理」按项目分组扫描异常数据（无效项目 = 路径不存在；无效会话 = 消息数为 0），批量勾选后统一清理，桌面端与 Web 端都移入回收站，可恢复。
 
-> Codex 数据源当前仅支持清理无效会话，不支持删除无效项目索引。Antigravity 不支持删除，此入口只读展示。
+> Codex 数据源当前仅支持清理无效会话，不支持删除无效项目索引。Antigravity 的回收站式清理不可用，此入口只读展示；CLI 会话请在会话列表中删除（永久删除）。
 
 ## Codex Provider 同步
 

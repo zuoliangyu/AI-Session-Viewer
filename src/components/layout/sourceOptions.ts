@@ -11,6 +11,9 @@ export {
   sourceSupportsFork,
   sourceSupportsResume,
   sessionSupportsResume,
+  sessionSupportsDelete,
+  sourceDeletesPermanently,
+  isAntigravityIdeSession,
   sourceSupportsStats,
   type SessionSource,
 } from "../../utils/sources";

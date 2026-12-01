@@ -45,7 +45,7 @@ import type { ChatMessage } from "../../types/chat";
 import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { SessionCostBadge } from "./SessionCostBadge";
-import { getAssistantName, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats, type SessionSource } from "../../utils/sources";
+import { antigravityGeminiDir, getAssistantName, isAntigravityIdeSession, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats, type SessionSource } from "../../utils/sources";
 import { EmptyState, ErrorState, LoadingState } from "../common/StateViews";
 import { Breadcrumbs } from "../common/PageHeader";
 import { TrajectoryView } from "./TrajectoryView";
@@ -430,6 +430,8 @@ export function MessagesPage() {
   // Grok / Gemini / Antigravity CLI resume only via the CLI command;
   // Antigravity IDE conversations cannot be resumed from a terminal.
   const supportsResume = sessionSupportsResume(source, filePath);
+  // Antigravity IDE conversations: show resume disabled with the reason.
+  const ideSession = isAntigravityIdeSession(source, filePath);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -1039,7 +1041,7 @@ export function MessagesPage() {
 
   const handleCopyCommand = async (e: React.MouseEvent) => {
     e.preventDefault();
-    const command = resolvedSessionId ? getResumeCommand(source, resolvedSessionId) : "";
+    const command = resolvedSessionId ? getResumeCommand(source, resolvedSessionId, filePath) : "";
     if (!await copyWithFeedback(command)) {
       setResumeError(t("复制失败，请手动复制：{{v0}}", { v0: command }));
     }
@@ -1063,7 +1065,7 @@ export function MessagesPage() {
         setTimeout(() => setResumeError(null), 5000);
       }
     } else {
-      const cmd = resolvedSessionId ? getResumeCommand(source, resolvedSessionId) : "";
+      const cmd = resolvedSessionId ? getResumeCommand(source, resolvedSessionId, filePath) : "";
       if (!await copyWithFeedback(cmd)) {
         setResumeError(t("复制失败，请手动复制：{{v0}}", { v0: cmd }));
       }
@@ -1222,7 +1224,21 @@ export function MessagesPage() {
           {resolvedSessionId && cliAvailable ? (
             <button className="toolbar-primary" onClick={() => { setViewMode("messages"); requestAnimationFrame(() => chatInputRef.current?.focus()); }}><MessageSquare className="h-3.5 w-3.5" />{t("继续对话")}</button>
           ) : supportsResume && resolvedSessionId ? (
-            <button className="toolbar-primary" onClick={handleResume}>{USE_TAURI_TRANSPORT ? <Play className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{USE_TAURI_TRANSPORT ? t("终端续聊") : copied ? t("已复制") : t("复制续聊命令")}</button>
+            <button
+              className="toolbar-primary"
+              onClick={handleResume}
+              title={source === "antigravity" && antigravityGeminiDir(filePath)
+                ? t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY")
+                : undefined}
+            >{USE_TAURI_TRANSPORT ? <Play className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{USE_TAURI_TRANSPORT ? t("终端续聊") : copied ? t("已复制") : t("复制续聊命令")}</button>
+          ) : ideSession ? (
+            <button
+              type="button"
+              className="toolbar-button cursor-not-allowed opacity-60"
+              disabled
+              aria-disabled="true"
+              title={t("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开")}
+            ><Play className="h-3.5 w-3.5" />{t("IDE 会话，无法终端续聊")}</button>
           ) : null}
         </div>
       </div>
@@ -1297,7 +1313,7 @@ export function MessagesPage() {
             <div className="mt-1 space-y-1">
               <div>{source === "grok" ? t("Grok 请使用下方命令续聊。") : t("可在下方继续对话，或使用命令续聊。")}{t("在会话所在机器的项目目录运行：")}</div>
               <div className="break-all text-xs text-muted-foreground">{createdFork.projectPath}</div>
-              <code className="block select-all break-all font-mono text-xs">{resolvedSessionId ? getResumeCommand(source, resolvedSessionId) : ""}</code>
+              <code className="block select-all break-all font-mono text-xs">{resolvedSessionId ? getResumeCommand(source, resolvedSessionId, filePath) : ""}</code>
             </div>
           )}
         </div>

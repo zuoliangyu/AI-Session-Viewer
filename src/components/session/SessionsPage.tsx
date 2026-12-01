@@ -39,7 +39,8 @@ import { EmptyState, ErrorState } from "../common/StateViews";
 import { useShallow } from "zustand/react/shallow";
 import { PageHeader } from "../common/PageHeader";
 import { EscapeToClose } from "../common/EscapeToClose";
-import { sessionSupportsResume, sourceSupportsDelete } from "../layout/sourceOptions";
+import { isAntigravityIdeSession, sessionSupportsDelete, sessionSupportsResume, sourceDeletesPermanently, sourceSupportsDelete } from "../layout/sourceOptions";
+import { antigravityGeminiDir } from "../../utils/sources";
 import { useKeyedCopyFeedback } from "../../hooks/useCopyFeedback";
 
 declare const __IS_TAURI__: boolean;
@@ -78,10 +79,16 @@ export function SessionsPage() {
   );
 
   const project = projects.find((p) => p.id === projectId);
-  // Antigravity is view-only: hide every delete / clean-up entry.
+  // Recycle-bin deletes (empty-session clean-up, corrupt-session page) are
+  // not available for Antigravity.
   const canDelete = sourceSupportsDelete(source);
-  // Per session: Antigravity only resumes conversations its CLI created.
+  // Per session: Antigravity only resumes / deletes conversations its CLI
+  // created; IDE conversations show both actions disabled with a hint.
   const canResume = (session: { filePath: string }) => sessionSupportsResume(source, session.filePath);
+  const canDeleteSession = (session: { filePath: string }) => sessionSupportsDelete(source, session.filePath);
+  const isIdeSession = (session: { filePath: string }) => isAntigravityIdeSession(source, session.filePath);
+  const permanentDelete = sourceDeletesPermanently(source);
+  const supportsBatchDelete = canDelete || permanentDelete;
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleteTargetSessionId, setDeleteTargetSessionId] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -152,10 +159,10 @@ export function SessionsPage() {
 
   const { copiedKey: copiedId, markCopied: markIdCopied } = useKeyedCopyFeedback<string>(2000);
 
-  const handleCopyCommand = async (e: React.MouseEvent, sessionId: string) => {
+  const handleCopyCommand = async (e: React.MouseEvent, sessionId: string, filePath?: string) => {
     e.preventDefault();
     e.stopPropagation();
-    const command = getResumeCommand(source, sessionId);
+    const command = getResumeCommand(source, sessionId, filePath);
     if (!(await copyTextToClipboard(command))) {
       setResumeError(t("复制失败，请手动复制：{{v0}}", { v0: command }));
       setTimeout(() => setResumeError(null), 5000);
@@ -192,7 +199,7 @@ export function SessionsPage() {
         setTimeout(() => setResumeError(null), 5000);
       }
     } else {
-      await handleCopyCommand(e, sessionId);
+      await handleCopyCommand(e, sessionId, filePath);
     }
   };
 
@@ -293,17 +300,32 @@ export function SessionsPage() {
     }
   };
 
-  // 批量删除（移入回收站，可还原）
+  // 批量删除（移入回收站，可还原；Antigravity 经 agy 永久删除，跳过 IDE 会话）
+  const deletableSelected = selectedSessions.filter(canDeleteSession);
   const handleBatchDelete = async () => {
-    if (selectedSessions.length === 0) return;
+    if (deletableSelected.length === 0) return;
     setBatchBusy(true);
     setBatchDeleteError(null);
     try {
-      const results = await Promise.allSettled(
-        selectedSessions.map((s) => deleteSession(s.filePath, s.sessionId)),
-      );
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed?.status === "rejected") throw failed.reason;
+      let firstError: unknown = null;
+      if (permanentDelete) {
+        // One `agy conversations clean` at a time: concurrent runs would
+        // race on agy's own conversation index.
+        for (const s of deletableSelected) {
+          try {
+            await deleteSession(s.filePath, s.sessionId);
+          } catch (err) {
+            firstError ??= err;
+          }
+        }
+      } else {
+        const results = await Promise.allSettled(
+          deletableSelected.map((s) => deleteSession(s.filePath, s.sessionId)),
+        );
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed?.status === "rejected") firstError = failed.reason;
+      }
+      if (firstError) throw firstError;
       exitSelectMode();
       setBatchDeleteOpen(false);
     } catch (err) {
@@ -608,7 +630,12 @@ export function SessionsPage() {
                         )
                       }
                       className="px-3 py-1.5 text-xs bg-primary text-primary-foreground rounded-md hover:bg-primary/90 flex items-center gap-1"
-                      title={USE_TAURI_TRANSPORT ? t("在终端中恢复此会话") : t("复制恢复命令")}
+                      title={
+                        (USE_TAURI_TRANSPORT ? t("在终端中恢复此会话") : t("复制恢复命令")) +
+                        (source === "antigravity" && antigravityGeminiDir(session.filePath)
+                          ? "\n" + t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY")
+                          : "")
+                      }
                     >
                       {USE_TAURI_TRANSPORT ? (
                         <><Play className="w-3 h-3" />{t("终端续聊")}</>
@@ -619,7 +646,7 @@ export function SessionsPage() {
                   )}
                   {USE_TAURI_TRANSPORT && canResume(session) && (
                     <button
-                      onClick={(e) => handleCopyCommand(e, session.sessionId)}
+                      onClick={(e) => handleCopyCommand(e, session.sessionId, session.filePath)}
                       className="px-3 py-1.5 text-xs border border-border text-muted-foreground rounded-md hover:bg-accent hover:text-foreground flex items-center gap-1"
                       title={t("复制恢复命令")}
                     >
@@ -630,6 +657,16 @@ export function SessionsPage() {
                       )}
                     </button>
                   )}
+                  {isIdeSession(session) && (
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      className="px-3 py-1.5 text-xs border border-border text-muted-foreground/60 rounded-md flex items-center gap-1 cursor-not-allowed"
+                      title={t("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开")}
+                    >
+                      <Play className="w-3 h-3" />{t("IDE 会话，无法终端续聊")}</button>
+                  )}
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -639,7 +676,7 @@ export function SessionsPage() {
                     title={t("导出此会话")}
                   >
                     <Download className="w-3.5 h-3.5" />{t("导出会话")}</button>
-                  {canDelete && (
+                  {canDeleteSession(session) && (
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -651,6 +688,16 @@ export function SessionsPage() {
                     title={t("删除此会话")}
                   >
                     <Trash2 className="w-3.5 h-3.5" />{t("删除会话")}</button>
+                  )}
+                  {isIdeSession(session) && (
+                    <button
+                      type="button"
+                      disabled
+                      aria-disabled="true"
+                      className="p-1.5 text-xs text-muted-foreground/60 rounded-md cursor-not-allowed"
+                      title={t("这是 Antigravity IDE 创建的会话，只能在 Antigravity IDE 中删除")}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />{t("IDE 会话，请在 IDE 中删除")}</button>
                   )}
                   </ActionMenu>
                 </div>
@@ -672,7 +719,9 @@ export function SessionsPage() {
           <div className="bg-card border border-border rounded-lg p-6 max-w-sm w-full mx-4 shadow-lg">
             <h3 className="text-lg font-semibold mb-2">{t("确认删除")}</h3>
             <p className="text-sm text-muted-foreground mb-4">
-              {t("确定要删除此会话吗？会话将移入回收站，可在回收站中恢复。")}</p>
+              {permanentDelete
+                ? t("确定要删除此会话吗？将通过 agy 永久删除，不进入回收站，无法恢复。")
+                : t("确定要删除此会话吗？会话将移入回收站，可在回收站中恢复。")}</p>
             {deleteError && <p className="mb-4 text-sm text-destructive">{deleteError}</p>}
             <div className="flex justify-end gap-2">
               <button
@@ -836,13 +885,13 @@ export function SessionsPage() {
           >
             <Download className="w-3.5 h-3.5" />
             {t("导出")}</button>
-          {canDelete && (
+          {supportsBatchDelete && (
           <button
             onClick={() => {
               setBatchDeleteError(null);
               setBatchDeleteOpen(true);
             }}
-            disabled={batchBusy || selectedSessions.length === 0}
+            disabled={batchBusy || deletableSelected.length === 0}
             className="text-xs px-3 py-1.5 rounded-md bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors flex items-center gap-1.5 disabled:opacity-50"
           >
             {batchBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
@@ -882,7 +931,11 @@ export function SessionsPage() {
           <div className="bg-card border border-border rounded-lg p-6 max-w-sm w-full mx-4 shadow-lg">
             <h3 className="text-lg font-semibold mb-2">{t("批量删除会话")}</h3>
             <p className="text-sm text-muted-foreground mb-4">
-              {t("将删除选中的{{v0}} 个会话（移入回收站，可在回收站还原）。", { v0: selectedSessions.length })}</p>
+              {permanentDelete
+                ? t("将通过 agy 永久删除选中的 {{n}} 个 CLI 会话，不进入回收站，无法恢复。", { n: deletableSelected.length })
+                : t("将删除选中的{{v0}} 个会话（移入回收站，可在回收站还原）。", { v0: deletableSelected.length })}
+              {selectedSessions.length > deletableSelected.length &&
+                t("另有 {{n}} 个 IDE 会话将被跳过，请在 Antigravity IDE 中删除。", { n: selectedSessions.length - deletableSelected.length })}</p>
             {batchDeleteError && <p className="mb-4 text-sm text-destructive">{batchDeleteError}</p>}
             <div className="flex justify-end gap-2">
               <button

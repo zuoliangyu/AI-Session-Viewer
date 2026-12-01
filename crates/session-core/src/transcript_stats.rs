@@ -67,7 +67,7 @@ fn gemini_roots() -> Vec<PathBuf> {
 }
 
 fn antigravity_roots() -> Vec<PathBuf> {
-    antigravity::get_sessions_dirs().into_iter().flatten().collect()
+    antigravity::all_sessions_dirs()
 }
 
 fn omp_roots() -> Vec<PathBuf> {

@@ -96,7 +96,7 @@ pub fn source_locations() -> Vec<SourceLocation> {
                 Source::Grok => grok::get_sessions_dir().into_iter().collect(),
                 Source::Omp => omp::get_sessions_dir().into_iter().collect(),
                 Source::Gemini => gemini::get_sessions_dir().into_iter().collect(),
-                Source::Antigravity => antigravity::get_sessions_dirs().into_iter().flatten().collect(),
+                Source::Antigravity => antigravity::all_sessions_dirs(),
             };
             let display = |path: &std::path::PathBuf| path.to_string_lossy().into_owned();
             SourceLocation {
@@ -457,8 +457,39 @@ pub fn ensure_resumable(source: &str, file_path: Option<&str>) -> Result<(), Str
     if is_cli {
         Ok(())
     } else {
-        Err("只有 Antigravity CLI 会话支持命令续聊，IDE 会话请在 Antigravity 中打开".to_string())
+        Err("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开".to_string())
     }
+}
+
+/// The resume command for one session file. Conversations of a cc-switch
+/// agy profile only exist in that profile, so `agy` must be pointed at its
+/// private `--gemini_dir`.
+pub fn resume_command_for_session(
+    source: &str,
+    session_id: &str,
+    file_path: Option<&str>,
+) -> Result<String, String> {
+    let command = resume_command(source, session_id)?;
+    ensure_resumable(source, file_path)?;
+    if Source::parse(source)? != Source::Antigravity {
+        return Ok(command);
+    }
+    let gemini_dir = file_path
+        .and_then(|path| validate_session_file(source, path).ok())
+        .and_then(|path| antigravity::private_gemini_dir(&path));
+    let Some(gemini_dir) = gemini_dir else {
+        return Ok(command);
+    };
+    // The command line is passed unquoted to cmd, PowerShell and bash.
+    let shell_safe = gemini_dir
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\' | ':'));
+    if !shell_safe {
+        return Err(format!(
+            "cc-switch 目录路径含特殊字符，无法在终端中自动续聊，请手动运行：agy \"--gemini_dir={gemini_dir}\" --resume {session_id}"
+        ));
+    }
+    Ok(format!("agy --gemini_dir={gemini_dir} --resume {session_id}"))
 }
 
 #[cfg(test)]

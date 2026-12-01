@@ -77,7 +77,8 @@ export function sourceSupportsFork(source: string): boolean {
   return !VIEW_ONLY_SOURCES.includes(source);
 }
 
-/** Whether sessions/projects of this source can be deleted from the app. */
+/** Whether sessions/projects of this source can be moved to the recycle bin.
+ *  Antigravity has no recoverable delete: see `sessionSupportsDelete`. */
 export function sourceSupportsDelete(source: string): boolean {
   return source !== "antigravity";
 }
@@ -94,14 +95,46 @@ export function sourceSupportsResume(source: string): boolean {
   );
 }
 
+/** Whether an Antigravity transcript was written by the `agy` CLI (including
+ *  cc-switch's private agy profiles under `~/.cc-switch/agy/<provider>/`). */
+export function isAntigravityCliSession(filePath: string | null | undefined): boolean {
+  return !!filePath && /[\\/]antigravity-cli[\\/]brain[\\/]/.test(filePath);
+}
+
+/** The private `--gemini_dir` of a cc-switch agy profile session, else null. */
+export function antigravityGeminiDir(filePath: string | null | undefined): string | null {
+  if (!filePath) return null;
+  const match = /^(.*[\\/]\.cc-switch[\\/]agy[\\/][^\\/]+)[\\/]antigravity-cli[\\/]brain[\\/]/.exec(filePath);
+  return match ? match[1].replace(/^\\\\\?\\/, "") : null;
+}
+
 /** Whether one session can be resumed from a terminal. Antigravity's `agy`
  *  only resumes conversations it created itself (stored under
  *  `antigravity-cli/brain/`); IDE conversations must be reopened in the IDE. */
 export function sessionSupportsResume(source: string, filePath: string | null | undefined): boolean {
   if (source === "antigravity") {
-    return !!filePath && /[\\/]antigravity-cli[\\/]brain[\\/]/.test(filePath);
+    return isAntigravityCliSession(filePath);
   }
   return sourceSupportsResume(source);
+}
+
+/** An Antigravity IDE session: shown with disabled resume / delete actions. */
+export function isAntigravityIdeSession(source: string, filePath: string | null | undefined): boolean {
+  return source === "antigravity" && !isAntigravityCliSession(filePath);
+}
+
+/** Whether one session can be deleted. Antigravity CLI sessions are deleted
+ *  permanently through `agy conversations clean`; IDE sessions only in the IDE. */
+export function sessionSupportsDelete(source: string, filePath: string | null | undefined): boolean {
+  if (source === "antigravity") {
+    return isAntigravityCliSession(filePath);
+  }
+  return sourceSupportsDelete(source);
+}
+
+/** Deletes of this source bypass the recycle bin and cannot be undone. */
+export function sourceDeletesPermanently(source: string): boolean {
+  return source === "antigravity";
 }
 
 /** Sources with token usage stats (overview, request log, per-session cost). */

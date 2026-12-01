@@ -6,6 +6,8 @@ use session_core::fork::{ForkRequest, ForkResult};
 use session_core::metadata::validate_session_id;
 use session_core::models::session::{SessionsIndex, SessionsIndexFileEntry};
 use session_core::parser::jsonl as claude_parser;
+use session_core::sources::resume_command_for_session;
+#[cfg(test)]
 use session_core::sources::resume_command;
 
 /// Quote a string for inclusion inside a single-quoted POSIX shell argument.
@@ -78,8 +80,7 @@ pub fn resume_session(
     // Resolve the CLI command first so sessions without resume support
     // (e.g. Antigravity IDE conversations) report that clearly instead of a
     // path error.
-    let cli_cmd = resume_command(&source, &session_id)?;
-    session_core::sources::ensure_resumable(&source, file_path.as_deref())?;
+    let cli_cmd = resume_command_for_session(&source, &session_id, file_path.as_deref())?;
 
     // Try to derive the correct project path from the session file location
     let project_path = resolve_project_path(&source, &project_path, file_path.as_deref());

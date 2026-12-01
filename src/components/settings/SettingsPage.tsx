@@ -100,7 +100,7 @@ export function SettingsPage() {
           <ul className="list-disc list-inside space-y-1 text-muted-foreground">
             <li>{t("左侧窄栏是一级入口：Claude / Codex / Grok / Oh My Pi / Gemini / Antigravity，底部是工具、设置和机器；右侧面板显示当前来源的页面与项目")}</li>
             <li>{t("面板标题旁「«」收起侧栏，只剩左侧窄栏；左栏顶部「»」重新展开")}</li>
-            <li>{t("Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 不支持删除，只有 CLI 会话支持续聊；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份")}</li>
+            <li>{t("Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 只有 CLI 会话支持续聊和删除（经 agy 永久删除），IDE 会话请在 IDE 中操作；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份")}</li>
             <li>{t("在「工具 → 应用」中选择侧栏显示哪些来源，并查看各来源的会话目录")}</li>
             <li>{t("项目列表点击进入对应项目的会话列表")}</li>
           </ul>

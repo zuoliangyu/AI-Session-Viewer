@@ -74,6 +74,31 @@ pub fn find_cli(cli_type: &str) -> Result<String, String> {
     }
 }
 
+/// Find the Antigravity CLI (`agy`) binary.
+pub fn find_agy() -> Option<String> {
+    if let Some(path) = which_binary("agy") {
+        return Some(path);
+    }
+    let home = dirs::home_dir()?;
+    let candidates = if cfg!(windows) {
+        vec![home.join("AppData/Local/agy/bin/agy.exe")]
+    } else {
+        vec![home.join(".local/bin/agy"), PathBuf::from("/usr/local/bin/agy")]
+    };
+    candidates
+        .into_iter()
+        .find(|path| path.exists())
+        .map(|path| path.to_string_lossy().to_string())
+}
+
+/// A command for a CLI run in the background, without the console window
+/// Windows would otherwise flash up for it.
+pub fn background_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    hide_console(&mut cmd);
+    cmd
+}
+
 /// Find the Oh My Pi CLI binary.
 fn find_omp() -> Option<String> {
     if let Some(path) = which_binary("omp") {

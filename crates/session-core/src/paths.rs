@@ -246,11 +246,10 @@ fn validate_gemini_file(path: &Path) -> Result<(), String> {
 }
 
 /// Antigravity: `<app>/brain/<id>/.system_generated/logs/transcript*.jsonl`
-/// under the IDE or CLI app directory.
+/// under the IDE or CLI app directory (including cc-switch agy profiles).
 fn validate_antigravity_file(path: &Path) -> Result<(), String> {
-    let roots: Vec<PathBuf> = antigravity::get_sessions_dirs()
+    let roots: Vec<PathBuf> = antigravity::all_sessions_dirs()
         .into_iter()
-        .flatten()
         .filter_map(|root| root.canonicalize().ok())
         .collect();
     if roots.is_empty() {

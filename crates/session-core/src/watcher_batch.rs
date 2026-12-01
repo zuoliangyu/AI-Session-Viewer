@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use crate::parser::path_encoder::get_projects_dir;
 use crate::provider::{antigravity, claude, codex, gemini, grok, omp};
 
-/// Number of watched provider roots: Claude, Codex, Grok, OMP, Gemini and
-/// the four Antigravity brain directories (IDE, CLI, IDE profile, ACP).
-pub const ROOT_COUNT: usize = 9;
+/// Number of watched provider roots: Claude, Codex, Grok, OMP, Gemini, the
+/// four Antigravity brain directories (IDE, CLI, IDE profile, ACP) and
+/// cc-switch's agy profiles directory.
+pub const ROOT_COUNT: usize = 10;
 
 /// `(invalidate everything, invalidate these paths)` for one watched root.
 type RootInvalidator = (fn(), fn(&[PathBuf]));
@@ -20,6 +21,7 @@ const ROOT_INVALIDATORS: [RootInvalidator; ROOT_COUNT] = [
     (grok::invalidate_sessions_cache, grok::invalidate_paths),
     (omp::invalidate_sessions_cache, omp::invalidate_paths),
     (gemini::invalidate_sessions_cache, gemini::invalidate_paths),
+    (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
     (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
     (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
     (antigravity::invalidate_sessions_cache, antigravity::invalidate_paths),
@@ -41,6 +43,7 @@ pub fn provider_roots() -> [Option<PathBuf>; ROOT_COUNT] {
         antigravity_b,
         antigravity_c,
         antigravity_d,
+        antigravity::cc_switch_profiles_dir(),
     ]
 }
 

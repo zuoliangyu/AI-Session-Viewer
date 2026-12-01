@@ -1118,7 +1118,15 @@
   "仅导出备份": "Backup only",
   "左侧窄栏是一级入口：Claude / Codex / Grok / Oh My Pi / Gemini / Antigravity，底部是工具、设置和机器；右侧面板显示当前来源的页面与项目": "The narrow rail on the left holds the top-level entries: Claude, Codex, Grok, Oh My Pi, Gemini and Antigravity, with Tools, Settings and the machine picker at the bottom. The panel on the right shows the current source's pages and projects.",
   "面板标题旁「«」收起侧栏，只剩左侧窄栏；左栏顶部「»」重新展开": "« next to the panel title collapses the sidebar to the rail; » at the top of the rail expands it again.",
-  "Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 不支持删除，只有 CLI 会话支持续聊；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份": "Gemini and Antigravity are read-only sources: no in-app chat or fork. Antigravity sessions cannot be deleted, and only its CLI sessions can be resumed. In session transfer, Gemini CLI sessions transfer fully while Antigravity sessions are exported as a backup only.",
+  "Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 只有 CLI 会话支持续聊和删除（经 agy 永久删除），IDE 会话请在 IDE 中操作；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份": "Gemini and Antigravity are read-only sources: no in-app chat or fork. Only Antigravity CLI sessions can be resumed or deleted (deleted permanently through agy); manage IDE sessions in the IDE. In session transfer, Gemini CLI sessions transfer fully while Antigravity sessions are exported as a backup only.",
   "在「工具 → 应用」中选择侧栏显示哪些来源，并查看各来源的会话目录": "Choose which sources appear in the sidebar, and see each source's session directory, in Tools → Apps.",
-  "在「设置 → 显示设置 → 主题」切换亮色 / 暗色 / 跟随系统": "Switch between light, dark, and system themes in Settings → Display → Theme."
+  "在「设置 → 显示设置 → 主题」切换亮色 / 暗色 / 跟随系统": "Switch between light, dark, and system themes in Settings → Display → Theme.",
+  "这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开": "This session was created in the Antigravity IDE. The agy CLI cannot resume it; open it in the Antigravity IDE.",
+  "IDE 会话，无法终端续聊": "IDE session, cannot resume in terminal",
+  "这是 Antigravity IDE 创建的会话，只能在 Antigravity IDE 中删除": "This session was created in the Antigravity IDE and can only be deleted there.",
+  "IDE 会话，请在 IDE 中删除": "IDE session, delete it in the IDE",
+  "确定要删除此会话吗？将通过 agy 永久删除，不进入回收站，无法恢复。": "Delete this session? It will be deleted permanently through agy, not moved to the recycle bin, and cannot be restored.",
+  "将通过 agy 永久删除选中的 {{n}} 个 CLI 会话，不进入回收站，无法恢复。": "The {{n}} selected CLI sessions will be deleted permanently through agy, not moved to the recycle bin, and cannot be restored.",
+  "另有 {{n}} 个 IDE 会话将被跳过，请在 Antigravity IDE 中删除。": " {{n}} IDE sessions will be skipped; delete them in the Antigravity IDE.",
+  "cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY": "Session of a cc-switch API-key provider: set that provider's GEMINI_API_KEY in the terminal environment before resuming."
 }

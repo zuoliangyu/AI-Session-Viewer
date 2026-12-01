@@ -13,9 +13,9 @@ Detailed description of every feature. For an overview see the [README](../READM
 | **Grok** | Grok CLI | `$GROK_HOME/sessions/` or `~/.grok/sessions/` | Reasoning, text |
 | **Oh My Pi** | [Oh My Pi](https://github.com/can1357/oh-my-pi) | `~/.omp/agent/sessions/` or an initialized `$XDG_DATA_HOME/omp/.../sessions/` | Thinking, tool calls and results |
 | **Gemini** | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/<project>/chats/` | Thought summaries, tool calls and results |
-| **Antigravity** | Antigravity IDE / CLI (`agy`) | `~/.gemini/antigravity*/brain/` | Thinking, tool calls and results |
+| **Antigravity** | Antigravity IDE / CLI (`agy`) | `~/.gemini/antigravity*/brain/`, plus cc-switch's `~/.cc-switch/agy/<provider>/antigravity-cli/brain/` | Thinking, tool calls and results |
 
-Gemini and Antigravity are read-only sources: browsing, search, export, aliases and tags, statistics, and terminal resume work; in-app chat and fork do not. In session transfer, Gemini CLI sessions can be exported and imported, while Antigravity sessions can only be exported as a backup. Antigravity sessions also cannot be deleted, and only sessions created by the CLI can be resumed.
+Gemini and Antigravity are read-only sources: browsing, search, export, aliases and tags, statistics, and terminal resume work; in-app chat and fork do not. In session transfer, Gemini CLI sessions can be exported and imported, while Antigravity sessions can only be exported as a backup. Only Antigravity sessions created by the CLI can be resumed or deleted; deletion runs `agy conversations clean` and is permanent (no recycle bin). For IDE sessions both buttons are disabled with a hint to use the IDE.
 
 ## Navigation and display
 
@@ -39,7 +39,7 @@ Gemini and Antigravity are read-only sources: browsing, search, export, aliases 
 
 Projects are sorted by recent activity and show session counts and timestamps. Claude, Codex, Grok, and Oh My Pi persist project and session summaries; Gemini and Antigravity cache them in memory. All of them re-read only new or changed history files (judged by high-resolution modification time and length), including changes made while the app was closed. Manual cache refresh is also available.
 
-The project Actions menu offers path copying and session-data deletion (every source except Antigravity). Claude additionally supports project aliases and related configuration cleanup. Batch selection supports deleting multiple projects, with recoverable operations moved to the recycle bin.
+The project Actions menu offers path copying and session-data deletion (every source except Antigravity, whose CLI sessions are deleted one by one or in a batch from the session list). Claude additionally supports project aliases and related configuration cleanup. Batch selection supports deleting multiple projects, with recoverable operations moved to the recycle bin.
 
 Session cards show the first prompt or alias, message count, branch, and creation/modification times. Codex internal/noninteractive sessions are filtered out. Grok reads `summary.json` and `chat_history.jsonl`. Oh My Pi supports named profiles, initialized XDG directories, and related artifact directories. Gemini CLI reads `~/.gemini/tmp/<project>/chats/session-*.jsonl` (older `session-*.json` files too, unless already migrated), takes the project path from `.project_root` or `~/.gemini/projects.json`, and hides injected workspace context. Antigravity reads `brain/<id>/.system_generated/logs/transcript_full.jsonl` for both the IDE and the CLI; titles and workspaces come from `conversation_summaries.db` (opened read-only), annotations, and CLI history, sessions without a workspace are grouped under "No workspace", and cards show whether a session came from the IDE or the CLI.
 
@@ -61,7 +61,7 @@ The Codex trace view includes turns, approximate steps, tool duration and failur
 
 ## Resume and fork
 
-Resume a session through its CLI or continue Claude and Codex conversations from the composer at the bottom of the session page. Commands: Claude `claude --resume {id}`, Codex `codex resume {id}`, Grok `grok -r {id}`, Oh My Pi `omp --resume {id}`, Gemini `gemini --resume {id}`, Antigravity `agy --resume {id}`. Gemini CLI and `agy` only look up sessions of the current project, so the command runs in the session's project directory (one-click resume switches there automatically; change to it first when copying the command). Only Antigravity sessions created by the CLI can be resumed with `agy`; IDE sessions have no resume button — open them in Antigravity.
+Resume a session through its CLI or continue Claude and Codex conversations from the composer at the bottom of the session page. Commands: Claude `claude --resume {id}`, Codex `codex resume {id}`, Grok `grok -r {id}`, Oh My Pi `omp --resume {id}`, Gemini `gemini --resume {id}`, Antigravity `agy --resume {id}`. Gemini CLI and `agy` only look up sessions of the current project, so the command runs in the session's project directory (one-click resume switches there automatically; change to it first when copying the command). Only Antigravity sessions created by the CLI can be resumed with `agy`; for IDE sessions the resume button is disabled and explains that the session was created in the IDE and must be opened there. Sessions that cc-switch ran through `agy` for an API-key provider resume with that provider's `--gemini_dir` (`agy --gemini_dir=<dir> --resume {id}`) and need the provider's `GEMINI_API_KEY` in the terminal environment.
 
 Fork buttons appear below user questions and in the question summary. Forking creates an independent session containing earlier history and the selected turn's full reply, including tool calls and results. Later turns are excluded and the original is preserved. Claude, Codex, Grok, and Oh My Pi support fork; Gemini and Antigravity are read-only and do not.
 
