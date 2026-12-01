@@ -24,13 +24,13 @@
 
 ---
 
-**AI Session Viewer** 是一个轻量级应用，让你可以在一个统一界面中浏览、搜索来自 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[OpenAI Codex CLI](https://github.com/openai/codex)、Grok CLI、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[Gemini CLI](https://github.com/google-gemini/gemini-cli) 和 Antigravity（IDE / CLI）的本地会话。前四种来源均支持浏览、搜索、导出、标签/别名、删除、分叉与一键恢复（Resume）；Claude 与 Codex 还支持在应用内继续对话（调用本机安装的 CLI）。Gemini CLI 与 Antigravity 为只读来源，支持浏览、搜索、导出、使用统计和续聊命令（Antigravity 仅限 CLI 会话），Gemini CLI 另支持删除和完整的会话迁移，Antigravity 迁移仅可导出备份。
+**AI Session Viewer** 是一个轻量级应用，让你可以在一个统一界面中浏览、搜索来自 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[OpenAI Codex CLI](https://github.com/openai/codex)、Grok CLI、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[Gemini CLI](https://github.com/google-gemini/gemini-cli) 和 Antigravity（IDE / CLI）的本地会话。前四种来源均支持浏览、搜索、导出、标签/别名、删除、分叉与一键恢复（Resume）；Claude 与 Codex 还支持在应用内继续对话（调用本机安装的 CLI）。Gemini CLI 与 Antigravity 为只读来源，支持浏览、搜索、导出、使用统计和续聊命令（Antigravity 仅限 CLI 会话），Gemini CLI 另支持删除和完整的会话迁移；Antigravity CLI 会话可经 `agy` 永久删除，迁移仅可导出备份。
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **What's New（v3.5.0）**：新增 **Gemini CLI** 与 **Antigravity**（IDE / CLI）两个数据源，支持浏览、搜索、导出、会话迁移和续聊命令（`gemini --resume`、`agy --resume`，Antigravity 仅限 CLI 会话，迁移仅可导出备份）。使用统计扩展到全部六种来源，口径对齐 [cc-switch](https://github.com/farion1231/cc-switch)：Claude 按消息去重并计入子代理，Codex 计入 `.jsonl.zst` 压缩会话与归档会话，Grok / Oh My Pi 新增统计并优先采用工具自报的费用。界面改为二重侧栏（左侧来源与一级入口，右侧当前来源的页面与项目，可收起），来源图标改用官方图形，新增「应用」页；Skills 按来源读取各自的目录。桌面端与 Web 端的分发、对话进程、文件监听等代码合并为共用模块，两端行为保持一致。详见 [CHANGELOG.md](./CHANGELOG.md#350---2026-11-30)。
+> **What's New（v3.6.0）**：Antigravity CLI 会话支持删除（单个或批量），由 `agy conversations clean` 执行，删除是永久的、不进回收站；IDE 会话的续聊和删除按钮置灰，并说明这是 IDE 创建的会话、需在 Antigravity IDE 中操作。新增读取 [cc-switch](https://github.com/farion1231/cc-switch) 为 API Key 供应商建的 agy 私有目录（`~/.cc-switch/agy/<供应商>/`），这些会话的续聊命令会带上对应的 `--gemini_dir`。详见 [CHANGELOG.md](./CHANGELOG.md#360---2026-12-01)。
 >
-> **升级提示**：统计数字会明显变化——Claude 历史费用因去重而下降，Codex 历史费用因计入压缩会话而上升，这是修正而非新问题。统计、Codex 用量与 Grok / Oh My Pi 列表缓存格式升级，首次打开会重新扫描一次（Codex 压缩会话较多时约需数十秒，之后读取磁盘缓存）。Codex 压缩会话目前只计入统计，会话列表中暂不显示。应用数据目录改为 `ai-session-viewer`（Windows `%APPDATA%\ai-session-viewer`，Linux `~/.config/ai-session-viewer`，macOS `~/Library/Application Support/ai-session-viewer`），首次启动会把旧的 `~/.claude-code-viewer/` 与 `~/.session-viewer-bookmarks.json`（回收站、收藏、价格表等）自动搬入并删除旧位置；升级后请勿再同时运行旧版本。源码构建需要 **Rust ≥ 1.91**。已通过 Windows 下的 Clippy、全部 Rust 测试、TypeScript 与 20 项检查脚本，Linux/macOS 编译和生产打包仍待验证。
+> **升级提示**：Antigravity 删除不可恢复，确认框会再次提示；整个项目删除与「无效项管理」仍不支持 Antigravity。续聊 cc-switch API Key 供应商的会话时，终端环境需有该供应商的 `GEMINI_API_KEY`。源码构建需要 **Rust ≥ 1.91**。本版本已通过 i18n 与项目检查脚本，并在 Windows 上实测 `agy` 删除与续聊流程；Rust / TypeScript 编译以发布 CI 为准，Linux/macOS 生产打包仍待验证。
 >
 > ⚠️ **从 2.x 升级**：3.0.0 包含不兼容变更（Web 默认监听地址、令牌、续聊范围），详见 [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30)。
 

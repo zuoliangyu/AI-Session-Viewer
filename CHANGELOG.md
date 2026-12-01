@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.6.0] - 2026-12-01
+
+### Added
+
+- Antigravity CLI 会话支持删除（单个或批量）：调用 `agy conversations clean --yes <id>` 由 agy 自己删除会话库与摘要，再清掉它留下的 `brain/<id>/` 记录目录。删除是永久的，不进回收站，确认框会写明；批量删除逐个执行，并跳过所选的 IDE 会话。整个项目删除与「无效项管理」仍不支持 Antigravity。
+- Antigravity 读取 cc-switch 为 API Key 供应商建的 agy 私有目录 `~/.cc-switch/agy/<供应商>/antigravity-cli/`，会话标注「CLI · cc-switch」，续聊命令带上该目录 `agy --gemini_dir=<目录> --resume <id>`（终端需有该供应商的 `GEMINI_API_KEY`），并纳入文件监听与统计。
+
+### Changed
+
+- Antigravity IDE 会话不再隐藏续聊和删除按钮，改为置灰并说明：这是 IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开或删除。
+
+---
+
 ## [3.5.0] - 2026-11-30
 
 ### Added
