@@ -28,9 +28,9 @@
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **What's New（v3.6.0）**：Antigravity CLI 会话支持删除（单个或批量），由 `agy conversations clean` 执行，删除是永久的、不进回收站；IDE 会话的续聊和删除按钮置灰，并说明这是 IDE 创建的会话、需在 Antigravity IDE 中操作。新增读取 [cc-switch](https://github.com/farion1231/cc-switch) 为 API Key 供应商建的 agy 私有目录（`~/.cc-switch/agy/<供应商>/`），这些会话的续聊命令会带上对应的 `--gemini_dir`。详见 [CHANGELOG.md](./CHANGELOG.md#360---2026-12-01)。
+> **What's New（v3.6.1）**：修复 macOS 上删除 Antigravity CLI 会话时报 `Failed to run agy: No such file or directory (os error 2)`。从 Dock / Finder 启动时，查找 `agy` 会把 zsh 输出的 alias 说明或 `.zshrc` 打印的内容误当成路径；现在只接受真实存在的可执行文件，查找 `claude`、`codex`、`omp`、`node` 时同样受益。v3.6.0 起支持删除 Antigravity CLI 会话（单个或批量，由 `agy conversations clean` 执行，永久删除、不进回收站），并读取 [cc-switch](https://github.com/farion1231/cc-switch) 为 API Key 供应商建的 agy 私有目录（`~/.cc-switch/agy/<供应商>/`）。详见 [CHANGELOG.md](./CHANGELOG.md#361---2026-12-02)。
 >
-> **升级提示**：Antigravity 删除不可恢复，确认框会再次提示；整个项目删除与「无效项管理」仍不支持 Antigravity。续聊 cc-switch API Key 供应商的会话时，终端环境需有该供应商的 `GEMINI_API_KEY`。源码构建需要 **Rust ≥ 1.91**。本版本已通过 i18n 与项目检查脚本，并在 Windows 上实测 `agy` 删除与续聊流程；Rust / TypeScript 编译以发布 CI 为准，Linux/macOS 生产打包仍待验证。
+> **升级提示**：Antigravity 删除不可恢复，确认框会再次提示；整个项目删除与「无效项管理」仍不支持 Antigravity。续聊 cc-switch API Key 供应商的会话时，终端环境需有该供应商的 `GEMINI_API_KEY`。源码构建需要 **Rust ≥ 1.91**。本版本已通过 Windows 下的 Clippy；本次修改的 macOS / Linux 代码以发布 CI 编译为准，macOS 上的删除流程尚待用户实测。
 >
 > ⚠️ **从 2.x 升级**：3.0.0 包含不兼容变更（Web 默认监听地址、令牌、续聊范围），详见 [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30)。
 

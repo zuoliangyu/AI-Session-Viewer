@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.6.1] - 2026-12-02
+
+### Fixed
+
+- macOS / Linux 下删除 Antigravity CLI 会话报 `Failed to run agy: No such file or directory (os error 2)`：从 Dock / Finder 启动的应用没有终端里的 PATH，查找 CLI 时会退到 `zsh -l -c "which agy"`，而 zsh 内建的 `which` 遇到 alias / 函数会输出 `agy: aliased to …` 并返回成功，`.zprofile` / `.zshrc` 打印的欢迎语等也会混进输出，这些内容整段被当成路径去执行。现在改用只查 PATH 的 `whence -p`（zsh）/ `type -P`（bash），并且只接受"绝对路径、文件存在、可执行"的那一行；`agy` 的兜底位置补充 Homebrew 的 `/opt/homebrew/bin/agy`。查找 `claude`、`codex`、`omp`、`node` 走的是同一段逻辑，一并修复。
+
+---
+
 ## [3.6.0] - 2026-12-01
 
 ### Added
