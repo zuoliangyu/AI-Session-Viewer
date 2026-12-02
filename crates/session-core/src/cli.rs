@@ -83,7 +83,11 @@ pub fn find_agy() -> Option<String> {
     let candidates = if cfg!(windows) {
         vec![home.join("AppData/Local/agy/bin/agy.exe")]
     } else {
-        vec![home.join(".local/bin/agy"), PathBuf::from("/usr/local/bin/agy")]
+        vec![
+            home.join(".local/bin/agy"),
+            PathBuf::from("/opt/homebrew/bin/agy"),
+            PathBuf::from("/usr/local/bin/agy"),
+        ]
     };
     candidates
         .into_iter()
@@ -281,47 +285,57 @@ fn which_binary_uncached(name: &str) -> Option<String> {
 
     #[cfg(not(windows))]
     {
-        // First try direct which
+        // First try direct which (the external /usr/bin/which, PATH search only)
         if let Ok(output) = Command::new("which").arg(name).output() {
             if output.status.success() {
-                let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !path.is_empty() {
+                if let Some(path) = executable_path_in_output(&output.stdout) {
                     return Some(path);
                 }
             }
         }
-        // Fallback: run via login shell to inherit nvm / asdf PATH.
+        // Fallback: run via login shell to inherit nvm / asdf / Homebrew PATH,
+        // which a macOS GUI app (launched by launchd) does not have.
+        //
+        // zsh's builtin `which` also reports aliases / functions
+        // (`agy: aliased to ...`) and exits 0, and rc files may print banners
+        // to stdout, so we use PATH-only lookups (`whence -p` / `type -P`)
+        // and only accept a line that is an existing executable file.
+        //
         // Try multiple invocation styles:
         //   1. `zsh -l -c` — sources .zprofile (standard login shell)
-        //   2. `zsh -c '. ~/.zprofile 2>/dev/null; . ~/.zshrc 2>/dev/null; which X'`
+        //   2. `zsh -c '. ~/.zprofile; . ~/.zshrc; whence -p X'`
         //      — also sources .zshrc where Homebrew-nvm users typically init nvm
         //   3. Same for bash (.bash_profile / .bashrc)
-        let shell_cmds: &[(&str, &[&str])] = &[("zsh", &["-l", "-c"]), ("bash", &["-l", "-c"])];
-        for (shell, args) in shell_cmds {
-            let cmd = format!("which {name}");
-            if let Ok(output) = Command::new(shell).args(*args).arg(&cmd).output() {
+        let zsh_lookup = format!("whence -p {name}");
+        let bash_lookup = format!("type -P {name}");
+        let shell_cmds = [("zsh", zsh_lookup.as_str()), ("bash", bash_lookup.as_str())];
+        for (shell, lookup) in shell_cmds {
+            if let Ok(output) = Command::new(shell).args(["-l", "-c", lookup]).output() {
                 if output.status.success() {
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !path.is_empty() && !path.contains("not found") {
+                    if let Some(path) = executable_path_in_output(&output.stdout) {
                         return Some(path);
                     }
                 }
             }
         }
         // Also try sourcing rc files explicitly (covers Homebrew nvm in .zshrc / .bashrc)
-        let rc_cmds: &[(&str, &str)] = &[
-            ("zsh", ". ~/.zprofile 2>/dev/null; . ~/.zshrc 2>/dev/null"),
+        let rc_cmds = [
+            (
+                "zsh",
+                ". ~/.zprofile 2>/dev/null; . ~/.zshrc 2>/dev/null",
+                zsh_lookup.as_str(),
+            ),
             (
                 "bash",
                 ". ~/.bash_profile 2>/dev/null; . ~/.bashrc 2>/dev/null",
+                bash_lookup.as_str(),
             ),
         ];
-        for (shell, source_cmds) in rc_cmds {
-            let cmd = format!("{source_cmds}; which {name}");
+        for (shell, source_cmds, lookup) in rc_cmds {
+            let cmd = format!("{source_cmds}; {lookup}");
             if let Ok(output) = Command::new(shell).args(["-c", &cmd]).output() {
                 if output.status.success() {
-                    let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !path.is_empty() && !path.contains("not found") {
+                    if let Some(path) = executable_path_in_output(&output.stdout) {
                         return Some(path);
                     }
                 }
@@ -330,6 +344,28 @@ fn which_binary_uncached(name: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Pick the executable path out of a lookup command's stdout. The lookup
+/// result is the last line, so lines are scanned from the end; anything that
+/// is not an absolute path to an existing executable file (rc-file banners,
+/// `X: aliased to ...`, `X not found`, function bodies) is ignored, so the
+/// caller never gets a path that fails to spawn with ENOENT.
+#[cfg(not(windows))]
+fn executable_path_in_output(stdout: &[u8]) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| line.starts_with('/'))
+        .find(|line| {
+            std::fs::metadata(line)
+                .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+        })
+        .map(str::to_string)
 }
 
 /// Known installation paths for Claude CLI.
