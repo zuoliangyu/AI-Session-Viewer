@@ -15,6 +15,15 @@ pub async fn fork_session(
         .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
 
+pub async fn repair_session_thinking(
+    Json(request): Json<session_core::repair::ThinkingRepairRequest>,
+) -> Result<Json<session_core::repair::ThinkingRepairReport>, (StatusCode, String)> {
+    session_core::repair::repair_thinking(request)
+        .await
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionsQuery {

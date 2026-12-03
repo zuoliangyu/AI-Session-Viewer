@@ -73,6 +73,18 @@ Fork buttons appear below user questions and in the question summary. Forking cr
 
 `POST /api/sessions/fork` accepts `{ source, originalFilePath, userMsgUuid }` and returns `{ newSessionId, newFilePath, projectPath, projectId }`. Existing authentication and source-specific path validation apply.
 
+### Repair thinking blocks (Claude)
+
+Resuming a Claude session through a different provider or relay can fail with 400: `each thinking block must contain thinking` (newer models return thinking blocks through the official API with only a signature and empty `thinking`, which some relays reject) or `Invalid signature in thinking block` (the signature comes from another provider).
+
+Open **Repair thinking blocks** from the session list's action menu or the message page's **Details** menu; sessions with empty thinking blocks also show a hint bar with a repair button and **Don't show again**. The dialog previews how many blocks and lines change before anything is written.
+
+- **Remove empty thinking only** (default) fixes the first error. **Remove all thinking** also removes thinking with content and `redacted_thinking`, which fixes signature errors. Thinking from earlier turns is not part of the model context, so the conversation stays the same.
+- A line left with only thinking is dropped, and records pointing to it (`parentUuid`, `logicalParentUuid`, `leafUuid`) are reconnected to its parent. Untouched lines are written back byte for byte.
+- The original file is rewritten in place, so the session ID and resume command stay the same. It is first backed up to `repair-backups/<project>/<session>.<time>.jsonl` in the app data directory; to restore, copy it back to the original directory as `<session>.jsonl`. The repair stops if the file changes meanwhile, its last line is incomplete, or a line is corrupt. Sub-agent transcripts are not modified.
+
+`POST /api/sessions/repair-thinking` accepts `{ source, filePath, mode: "empty" | "all", apply }`; `apply: false` only returns the preview. Only `source: "claude"` is supported.
+
 ## Search and statistics
 
 Bookmarks, search results, and billing rows use `?scrollTo=` message links; legacy billing `#m=` links remain supported. User, assistant, and tool messages can be located by absolute index, loading only a nearby 31-message window when needed. Missing targets and read failures offer feedback and retry. Legacy bookmarks without UUIDs that stored a page-relative position cannot reliably recover their original target.

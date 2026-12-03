@@ -24,6 +24,8 @@ import type {
   SkillsResult,
   ImportResult,
   SkillScope,
+  ThinkingRepairMode,
+  ThinkingRepairReport,
 } from "../types";
 import type { CliInstallation, ModelInfo, StartChatParams, ContinueChatParams, CliConfig } from "../types/chat";
 import type {
@@ -678,6 +680,15 @@ export async function forkSession(
   userMsgUuid: string,
 ): Promise<ForkResult> {
   return apiPost("/api/sessions/fork", { source, originalFilePath, userMsgUuid });
+}
+
+export async function repairSessionThinking(
+  source: string,
+  filePath: string,
+  mode: ThinkingRepairMode,
+  apply: boolean,
+): Promise<ThinkingRepairReport> {
+  return apiPost("/api/sessions/repair-thinking", { source, filePath, mode, apply });
 }
 
 // Web mode: resume not available, use clipboard instead

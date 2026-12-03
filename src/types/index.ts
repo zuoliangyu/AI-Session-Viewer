@@ -431,3 +431,20 @@ export interface RecycledItem {
   members?: { originalPath: string; storedName: string }[];
   movedAt: string;
 }
+
+/** Which thinking blocks a session repair removes. */
+export type ThinkingRepairMode = "empty" | "all";
+
+export interface ThinkingRepairReport {
+  mode: ThinkingRepairMode;
+  /** Thinking blocks without text (rejected by many relays). */
+  emptyThinkingBlocks: number;
+  /** Thinking blocks with text plus redacted thinking blocks. */
+  otherThinkingBlocks: number;
+  blocksRemoved: number;
+  linesModified: number;
+  linesRemoved: number;
+  linksUpdated: number;
+  applied: boolean;
+  backupPath: string | null;
+}

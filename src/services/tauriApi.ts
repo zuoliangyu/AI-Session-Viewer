@@ -24,6 +24,8 @@ import type {
   SkillsResult,
   ImportResult,
   SkillScope,
+  ThinkingRepairMode,
+  ThinkingRepairReport,
 } from "../types";
 import type { CliInstallation, ModelInfo, StartChatParams, ContinueChatParams, CliConfig } from "../types/chat";
 import type {
@@ -399,6 +401,21 @@ export async function forkSession(
 
 export async function getInstallType(): Promise<"installed" | "portable"> {
   return invoke<"installed" | "portable">("get_install_type");
+}
+
+/** Preview (`apply: false`) or apply the thinking-block repair of a Claude session. */
+export async function repairSessionThinking(
+  source: string,
+  filePath: string,
+  mode: ThinkingRepairMode,
+  apply: boolean,
+): Promise<ThinkingRepairReport> {
+  return invoke<ThinkingRepairReport>("repair_session_thinking", {
+    source,
+    filePath,
+    mode,
+    apply,
+  });
 }
 
 // Chat API

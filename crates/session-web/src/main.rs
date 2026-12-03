@@ -345,6 +345,10 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
         .route("/api/sessions", get(routes::sessions::get_sessions))
         .route("/api/sessions/fork", post(routes::sessions::fork_session))
         .route(
+            "/api/sessions/repair-thinking",
+            post(routes::sessions::repair_session_thinking),
+        )
+        .route(
             "/api/sessions/invalid",
             get(routes::sessions::get_invalid_sessions),
         )

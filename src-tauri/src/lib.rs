@@ -32,6 +32,7 @@ pub fn run() {
             commands::sessions::refresh_sessions_cache,
             commands::sessions::get_invalid_sessions,
             commands::sessions::delete_session,
+            commands::sessions::repair_session_thinking,
             commands::sessions::update_session_meta,
             commands::sessions::rename_chat_session,
             commands::sessions::get_all_tags,

@@ -1,6 +1,25 @@
 use session_core::metadata;
 use session_core::models::session::SessionIndexEntry;
+use session_core::repair::{ThinkingRepairMode, ThinkingRepairReport, ThinkingRepairRequest};
 use session_core::sources::{self, SessionListing};
+
+/// Preview (`apply = false`) or apply removal of thinking blocks that break
+/// resuming a Claude session through another provider.
+#[tauri::command]
+pub async fn repair_session_thinking(
+    source: String,
+    file_path: String,
+    mode: ThinkingRepairMode,
+    apply: bool,
+) -> Result<ThinkingRepairReport, String> {
+    session_core::repair::repair_thinking(ThinkingRepairRequest {
+        source,
+        file_path,
+        mode,
+        apply,
+    })
+    .await
+}
 
 async fn list_sessions(
     source: String,

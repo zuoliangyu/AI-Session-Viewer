@@ -128,6 +128,26 @@ Grok 保留完整原始聊天记录及提示词上下文，重新生成会话 ID
 
 Web API：`POST /api/sessions/fork`，JSON 请求为 `{ source, originalFilePath, userMsgUuid }`，返回 `{ newSessionId, newFilePath, projectPath, projectId }`。接口复用现有认证及各来源的会话路径校验；Codex/Grok 的消息标识包含原始行定位及内容摘要，不依赖当前分页位置。
 
+## 修复 thinking 块（Claude）
+
+同一个 Claude 会话换供应商或中转站续聊时，可能报 400：
+
+- `each thinking block must contain thinking`：新模型经官方 API 返回的思考块只有签名，`thinking` 为空，部分中转站拒收。
+- `Invalid signature in thinking block`：思考块的签名来自另一个渠道。
+
+入口在会话列表的操作菜单和消息页的「详情」菜单；打开含空 thinking 块的 Claude 会话时，顶部提示条可直接修复，也可选择「不再提示」。弹窗先预览将删除的块数、移除与修改的行数，确认后执行：
+
+| 模式 | 删除内容 | 适用报错 |
+|------|----------|----------|
+| 只删除空 thinking（默认） | `thinking` 为空的思考块 | `each thinking block must contain thinking` |
+| 删除全部 thinking | 全部 `thinking` 与 `redacted_thinking` 块 | 另含 `Invalid signature in thinking block` |
+
+历史轮次的 thinking 不进入模型上下文，删除后对话内容不变。Claude Code 把一条回复的各内容块分行记录；某行只剩 thinking 时整行删除，并把子记录的 `parentUuid` / `logicalParentUuid` / `leafUuid` 改接到它的父记录，会话链不断开。未改动的行原样写回。
+
+修复直接改写原会话文件，会话 ID 和续聊命令不变；改写前原文件备份到应用数据目录的 `repair-backups/<项目>/<会话>.<时间>.jsonl`，需要还原时把它复制回原目录并改回 `<会话>.jsonl`。改写期间文件被修改、末行未写完或存在损坏行时放弃修复，并提示先退出正在使用该会话的 Claude Code。子代理记录（`subagents/`）不在修复范围内。「删除全部 thinking」后查看器中也不再显示这些思考内容。
+
+Web API：`POST /api/sessions/repair-thinking`，请求 `{ source, filePath, mode: "empty" | "all", apply }`，`apply: false` 只返回预览统计；仅支持 `source: "claude"`。
+
 ## 全局搜索
 
 清空搜索、切换数据源或匹配范围会使旧搜索结果失效，较早请求的迟到响应不会覆盖当前结果。

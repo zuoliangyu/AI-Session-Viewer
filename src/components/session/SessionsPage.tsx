@@ -20,12 +20,14 @@ import {
   Download,
   CheckSquare,
   X,
+  Wrench,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
 import { api } from "../../services/api";
 import { SessionMetaEditor } from "./SessionMetaEditor";
 import { CloneToProviderDialog } from "./CloneToProviderDialog";
+import { RepairThinkingDialog } from "./RepairThinkingDialog";
 import { ExportFormatMenu } from "./ExportFormatMenu";
 import { ScanProgressView } from "../common/ScanProgressView";
 import { ProjectSkillsPanel } from "../skills/ProjectSkillsPanel";
@@ -95,6 +97,7 @@ export function SessionsPage() {
   const [deleting, setDeleting] = useState(false);
   const [editingSession, setEditingSession] = useState<string | null>(null);
   const [cloningSession, setCloningSession] = useState<SessionIndexEntry | null>(null);
+  const [repairingSession, setRepairingSession] = useState<SessionIndexEntry | null>(null);
 
   const [showCleanDialog, setShowCleanDialog] = useState(false);
   const [cleanSelected, setCleanSelected] = useState<Set<string>>(new Set());
@@ -619,6 +622,17 @@ export function SessionsPage() {
                     >
                       <CopyPlus className="w-3.5 h-3.5" />{t("克隆到其他 Provider")}</button>
                   )}
+                  {source === "claude" && (
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setRepairingSession(session);
+                      }}
+                      className="p-1.5 text-xs text-muted-foreground rounded-md hover:bg-accent hover:text-foreground transition-colors"
+                      title={t("切换供应商后续聊报 thinking 相关 400 错误时使用")}
+                    >
+                      <Wrench className="w-3.5 h-3.5" />{t("修复 thinking 块")}</button>
+                  )}
                   {canResume(session) && (
                     <button
                       onClick={(e) =>
@@ -765,6 +779,16 @@ export function SessionsPage() {
           onCloned={() => {
             void selectProject(projectId);
           }}
+        />
+      )}
+
+      {/* Thinking-block repair (claude only) */}
+      {repairingSession && (
+        <RepairThinkingDialog
+          source={source}
+          filePath={repairingSession.filePath}
+          title={sessionFilenameBase(repairingSession)}
+          onClose={() => setRepairingSession(null)}
         />
       )}
 

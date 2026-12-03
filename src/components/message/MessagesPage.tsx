@@ -14,7 +14,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useParams, useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
 import { useChatStore } from "../../stores/chatStore";
-import { Play, Copy, Loader2, ArrowDown, ArrowUp, AlertCircle, Tag, Plus, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare } from "lucide-react";
+import { Play, Copy, Loader2, ArrowDown, ArrowUp, AlertCircle, Tag, Plus, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench } from "lucide-react";
 import { ActionMenu } from "../common/ActionMenu";
 import { rememberSession } from "../../services/recentSessions";
 import { MessageThread } from "./MessageThread";
@@ -39,6 +39,7 @@ import { subscribeToChatWebSocketMessages } from "../../services/webApi";
 import { isActualChatError } from "../chat/chatError";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { SessionMetaEditor } from "../session/SessionMetaEditor";
+import { RepairThinkingDialog } from "../session/RepairThinkingDialog";
 import { ScrollArea } from "../ScrollArea";
 import type { DisplayMessage, QuestionIndexEntry, SessionIndexEntry } from "../../types";
 import type { ChatMessage } from "../../types/chat";
@@ -360,6 +361,22 @@ function usePaneChatStream(paneId: string, streamIdOverride?: string | null) {
   }, [paneId, targetStreamId, turnId]);
 }
 
+const REPAIR_HINT_HIDDEN_KEY = "asv.hideThinkingRepairHint";
+
+function readRepairHintHidden(): boolean {
+  try {
+    return localStorage.getItem(REPAIR_HINT_HIDDEN_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeRepairHintHidden(): void {
+  try {
+    localStorage.setItem(REPAIR_HINT_HIDDEN_KEY, "true");
+  } catch { /* preference storage unavailable: hide for this page only */ }
+}
+
 export function MessagesPage() {
   const { t } = useTranslation();
   const params = useParams();
@@ -523,6 +540,23 @@ export function MessagesPage() {
   usePaneChatStream(mainPaneId, resolvedSessionId);
   const cliAvailable = supportsInlineChat && availableClis.some((cli) => cli.cliType === source);
   const [editingSession, setEditingSession] = useState(false);
+  const [repairOpen, setRepairOpen] = useState(false);
+  const [emptyThinkingCount, setEmptyThinkingCount] = useState(0);
+  const [repairHintDismissed, setRepairHintDismissed] = useState(false);
+  const [repairHintHidden, setRepairHintHidden] = useState(readRepairHintHidden);
+
+  // Empty thinking blocks make many relays reject a resumed session; hint at
+  // the repair. Cheap for sessions without thinking (backend fast path).
+  useEffect(() => {
+    setEmptyThinkingCount(0);
+    setRepairHintDismissed(false);
+    if (source !== "claude" || !filePath || repairHintHidden) return;
+    let alive = true;
+    api.repairSessionThinking(source, filePath, "empty", false)
+      .then((report) => { if (alive) setEmptyThinkingCount(report.emptyThinkingBlocks); })
+      .catch(() => { /* the hint is optional; the dialog reports errors */ });
+    return () => { alive = false; };
+  }, [source, filePath, repairHintHidden]);
 
   // Detect CLI and set chat context on mount
   useEffect(() => {
@@ -1218,6 +1252,7 @@ export function MessagesPage() {
             <p>{t("会话信息")}</p>
             {sourceSupportsStats(source) && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
             {resolvedSessionId && <button onClick={() => setEditingSession(true)}><Tag className="h-4 w-4" />{t("编辑标签和别名")}</button>}
+            {source === "claude" && filePath && <button onClick={() => setRepairOpen(true)}><Wrench className="h-4 w-4" />{t("修复 thinking 块")}</button>}
             {supportsResume && <button onClick={handleCopyCommand}><Copy className="h-4 w-4" />{copied ? t("已复制") : t("复制续聊命令")}</button>}
             {supportsResume && USE_TAURI_TRANSPORT && <button onClick={handleResume}><Play className="h-4 w-4" />{t("在终端打开")}</button>}
           </ActionMenu>
@@ -1321,6 +1356,21 @@ export function MessagesPage() {
       {resumeError && (
         <div className="mx-4 mt-2 px-4 py-2 bg-destructive/10 border border-destructive/30 rounded-lg text-sm text-destructive">
           {resumeError}
+        </div>
+      )}
+      {emptyThinkingCount > 0 && !repairHintDismissed && !repairHintHidden && (
+        <div role="status" className="mx-4 mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-warning/30 bg-warning/10 px-4 py-2 text-sm">
+          <span className="min-w-0 flex-1 text-muted-foreground">
+            {t("此会话含 {{n}} 个空 thinking 块，切换到部分中转站续聊时可能报 400（each thinking block must contain thinking）。", { n: emptyThinkingCount })}
+          </span>
+          <button onClick={() => setRepairOpen(true)} className="shrink-0 text-primary hover:text-primary/80">{t("修复")}</button>
+          <button
+            onClick={() => { writeRepairHintHidden(); setRepairHintHidden(true); }}
+            className="shrink-0 text-muted-foreground hover:text-foreground"
+          >{t("不再提示")}</button>
+          <button aria-label={t("关闭")} onClick={() => setRepairHintDismissed(true)} className="shrink-0 text-muted-foreground hover:text-foreground">
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -1619,6 +1669,15 @@ export function MessagesPage() {
           currentAlias={session?.alias || searchHit?.alias || null}
           currentTags={session?.tags || searchHit?.tags || null}
           onClose={() => setEditingSession(false)}
+        />
+      )}
+      {repairOpen && (
+        <RepairThinkingDialog
+          source={source}
+          filePath={filePath}
+          title={resolvedSessionTitle}
+          onClose={() => setRepairOpen(false)}
+          onRepaired={() => setEmptyThinkingCount(0)}
         />
       )}
     </div>
