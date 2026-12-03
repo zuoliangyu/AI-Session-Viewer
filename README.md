@@ -28,9 +28,9 @@
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **What's New（v3.6.1）**：修复 macOS 上删除 Antigravity CLI 会话时报 `Failed to run agy: No such file or directory (os error 2)`。从 Dock / Finder 启动时，查找 `agy` 会把 zsh 输出的 alias 说明或 `.zshrc` 打印的内容误当成路径；现在只接受真实存在的可执行文件，查找 `claude`、`codex`、`omp`、`node` 时同样受益。v3.6.0 起支持删除 Antigravity CLI 会话（单个或批量，由 `agy conversations clean` 执行，永久删除、不进回收站），并读取 [cc-switch](https://github.com/farion1231/cc-switch) 为 API Key 供应商建的 agy 私有目录（`~/.cc-switch/agy/<供应商>/`）。详见 [CHANGELOG.md](./CHANGELOG.md#361---2026-12-02)。
+> **What's New（v3.7.0）**：Claude 会话新增「修复 thinking 块」，解决切换供应商或中转站后续聊报 400（`each thinking block must contain thinking`、`Invalid signature in thinking block`）。默认只删除空 thinking 块，也可删除全部 thinking；删除后自动接好会话的父子链，会话 ID 不变，原续聊命令照常可用。入口在会话列表的操作菜单和消息页的「详情」菜单，打开含空 thinking 块的会话时也会提示。详见 [CHANGELOG.md](./CHANGELOG.md#370---2026-12-03)。
 >
-> **升级提示**：Antigravity 删除不可恢复，确认框会再次提示；整个项目删除与「无效项管理」仍不支持 Antigravity。续聊 cc-switch API Key 供应商的会话时，终端环境需有该供应商的 `GEMINI_API_KEY`。源码构建需要 **Rust ≥ 1.91**。本版本已通过 Windows 下的 Clippy；本次修改的 macOS / Linux 代码以发布 CI 编译为准，macOS 上的删除流程尚待用户实测。
+> **升级提示**：修复会直接改写原会话文件，改写前自动备份到应用数据目录的 `repair-backups` 文件夹；请先退出正在使用该会话的 Claude Code。「删除全部 thinking」后，查看器中也不再显示这些思考内容（备份中保留）。源码构建需要 **Rust ≥ 1.91**。本版本已通过 i18n 检查脚本；Clippy、Rust 测试与 TypeScript 检查以发布 CI 为准。
 >
 > ⚠️ **从 2.x 升级**：3.0.0 包含不兼容变更（Web 默认监听地址、令牌、续聊范围），详见 [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30)。
 
@@ -83,7 +83,7 @@
 | 六种来源 | Claude Code、Codex CLI、Grok CLI、Oh My Pi、Gemini CLI、Antigravity 的本地会话，一处浏览 |
 | 阅读会话 | Markdown 与代码高亮、工具调用查看器、提问目录与位置条、提问汇总、Codex 轨迹 |
 | 整理 | 别名、标签、收藏、导出（JSON / Markdown / HTML）、批量删除进回收站 |
-| 继续工作 | 终端一键恢复（六种来源，Antigravity 仅限 CLI 会话）、从任意提问分叉；Claude 与 Codex 可在应用内续聊 |
+| 继续工作 | 终端一键恢复（六种来源，Antigravity 仅限 CLI 会话）、从任意提问分叉；Claude 与 Codex 可在应用内续聊；Claude 会话可修复切换供应商后报 400 的 thinking 块 |
 | 会话迁移 | 整个数据源或指定项目导出为一个 `.zip`，在另一台电脑导入；支持路径映射、冲突跳过 / 备份覆盖（Antigravity 仅导出备份）；本机项目搬家，会话随文件夹迁移 |
 | 搜索与统计 | 跨项目全文搜索；六种来源的 Token、花费与逐请求账单（口径参考 cc-switch：按消息去重、计入子代理与 Codex 压缩会话、优先采用工具自报费用），价格来自 LiteLLM 社区价格表（可选每日在线更新） |
 | 多机与 Web | `session-web` 浏览器访问，多节点切换，令牌与来源校验 |

@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.7.0] - 2026-12-03
+
+### Added
+
+- Claude 会话新增「修复 thinking 块」，解决切换供应商或中转站后续聊报 400：`each thinking block must contain thinking`（新模型经官方 API 返回的思考块只有签名、`thinking` 为空，部分中转站拒收）或 `Invalid signature in thinking block`（签名来自其他渠道）。入口在会话列表的操作菜单和消息页的「详情」菜单；打开含空 thinking 块的 Claude 会话时，顶部提示条可直接修复，也可「不再提示」。
+  - 两种模式：默认「只删除空 thinking」；「删除全部 thinking」同时删除有内容的 thinking 与 `redacted_thinking`，用于签名报错。历史轮次的 thinking 不进入模型上下文，删除后对话内容不变。
+  - 修复前预览将删除的块数、移除与修改的行数；整行只剩 thinking 时删除该行，并把子记录的 `parentUuid` / `logicalParentUuid` / `leafUuid` 改接到它的父记录，会话链不断开；未改动的行原样写回。
+  - 直接改写原会话文件（会话 ID 不变，原续聊命令照常可用），改写前先备份到应用数据目录的 `repair-backups/<项目>/<会话>.<时间>.jsonl`；改写期间文件被修改、末行未写完或存在损坏行时放弃修复并提示先退出 Claude Code。
+  - Web API：`POST /api/sessions/repair-thinking`，请求 `{ source, filePath, mode: "empty" | "all", apply }`，`apply: false` 只返回预览。
+
+---
+
 ## [3.6.1] - 2026-12-02
 
 ### Fixed
