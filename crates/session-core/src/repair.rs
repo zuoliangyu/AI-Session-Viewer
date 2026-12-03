@@ -199,7 +199,6 @@ pub(crate) fn repair_text(
                     }
                 }
                 Line::Raw(raw) => {
-                    let raw: &str = *raw;
                     // Cheap substring test before parsing untouched lines.
                     if !removed.keys().any(|id| raw.contains(id.as_str())) {
                         continue;
