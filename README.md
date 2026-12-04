@@ -22,6 +22,10 @@
   </a>
 </p>
 
+<p align="center">
+  <strong>官网：<a href="https://zuoliangyu.github.io/AI-Session-Viewer/">zuoliangyu.github.io/AI-Session-Viewer</a></strong>（下载、快速开始、常见问题）
+</p>
+
 ---
 
 **AI Session Viewer** 是一个轻量级应用，让你可以在一个统一界面中浏览、搜索来自 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[OpenAI Codex CLI](https://github.com/openai/codex)、Grok CLI、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[Gemini CLI](https://github.com/google-gemini/gemini-cli) 和 Antigravity（IDE / CLI）的本地会话。前四种来源均支持浏览、搜索、导出、标签/别名、删除、分叉与一键恢复（Resume）；Claude 与 Codex 还支持在应用内继续对话（调用本机安装的 CLI）。Gemini CLI 与 Antigravity 为只读来源，支持浏览、搜索、导出、使用统计和续聊命令（Antigravity 仅限 CLI 会话），Gemini CLI 另支持删除和完整的会话迁移；Antigravity CLI 会话可经 `agy` 永久删除，迁移仅可导出备份。

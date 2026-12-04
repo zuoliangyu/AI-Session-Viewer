@@ -1,0 +1,47 @@
+---
+// 在 Starlight 默认页脚下方加上项目与站点导航的链接
+import Default from '@astrojs/starlight/components/Footer.astro';
+import { HUB_URL, REPO_URL } from '../../site.config.mjs';
+
+const isEn = Astro.locals.starlightRoute.lang === 'en';
+---
+
+<Default><slot /></Default>
+
+<div class="site-footer">
+  <span>
+    {isEn ? 'MIT License · Processes local session files only, nothing is uploaded' : 'MIT 许可 · 只处理本地会话文件，不上传任何数据'}
+  </span>
+  <span class="links">
+    <a href={REPO_URL}>GitHub</a>
+    <a href={`${REPO_URL}/releases`}>{isEn ? 'Releases' : '发布页'}</a>
+    <a href={`${REPO_URL}/issues`}>{isEn ? 'Feedback' : '反馈问题'}</a>
+    <a href={HUB_URL}>{isEn ? "Zuolan's site hub" : '左岚的站点导航'}</a>
+  </span>
+</div>
+
+<style>
+  .site-footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.5rem 1.5rem;
+    margin-top: 2rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--sl-color-hairline);
+    font-size: var(--sl-text-xs);
+    color: var(--sl-color-gray-3);
+  }
+  .links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+  .links a {
+    color: var(--sl-color-gray-2);
+    text-decoration: none;
+  }
+  .links a:hover {
+    color: var(--sl-color-text-accent);
+  }
+</style>
