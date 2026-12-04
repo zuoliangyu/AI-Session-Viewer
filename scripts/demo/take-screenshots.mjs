@@ -149,13 +149,8 @@ await capture('repair-thinking', { storage: EXPANDED }, async (page) => {
 });
 
 // Codex
-// 3.7.0 的消息页把 Codex 推理摘要显示为原始 JSON（summary[0] 是对象），修复发布前先折叠推理块
-await capture('codex-session', { source: 'codex', storage: EXPANDED }, async (page) => {
-  await go(page, race.session);
-  for (const toggle of await page.getByText('推理过程', { exact: true }).all()) {
-    await toggle.click().catch(() => {});
-  }
-});
+// Codex：消息视图（含推理摘要，需 3.7.1+）与轨迹视图
+await capture('codex-session', { source: 'codex', storage: EXPANDED }, (page) => go(page, race.session));
 await capture('codex-trajectory', { source: 'codex' }, async (page) => {
   await go(page, race.session);
   await page.selectOption('select[aria-label="阅读视图"]', 'trajectory');

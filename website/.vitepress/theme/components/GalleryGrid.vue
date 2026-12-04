@@ -73,8 +73,8 @@ const shots: Shot[] = [
   {
     id: 'codex-session',
     src: '/img/codex-session.png',
-    zh: ['Codex', 'Codex 会话', '函数调用、命令输出与回复，Codex 会话同样清楚。'],
-    en: ['Codex', 'Codex sessions', 'Function calls, command output and replies, just as clear.'],
+    zh: ['Codex', 'Codex 会话', '推理摘要、函数调用与命令输出，Codex 会话同样清楚。'],
+    en: ['Codex', 'Codex sessions', 'Reasoning summaries, function calls and command output, just as clear.'],
   },
   {
     id: 'codex-trajectory',
