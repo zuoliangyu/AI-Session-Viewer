@@ -32,9 +32,9 @@
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **What's New（v3.7.0）**：Claude 会话新增「修复 thinking 块」，解决切换供应商或中转站后续聊报 400（`each thinking block must contain thinking`、`Invalid signature in thinking block`）。默认只删除空 thinking 块，也可删除全部 thinking；删除后自动接好会话的父子链，会话 ID 不变，原续聊命令照常可用。入口在会话列表的操作菜单和消息页的「详情」菜单，打开含空 thinking 块的会话时也会提示。详见 [CHANGELOG.md](./CHANGELOG.md#370---2026-12-03)。
+> **What's New（v3.7.1）**：修复 Codex 会话的「推理过程」显示成原始 JSON 的问题，现在显示推理摘要的文字。项目上线了[官网](https://zuoliangyu.github.io/AI-Session-Viewer/)，提供下载、快速开始和常见问题；README 截图全部更新为 3.7 界面。v3.7.0 起 Claude 会话支持「修复 thinking 块」，解决切换供应商或中转站后续聊报 400（`each thinking block must contain thinking`、`Invalid signature in thinking block`），会话 ID 不变，原续聊命令照常可用。详见 [CHANGELOG.md](./CHANGELOG.md#371---2026-12-05)。
 >
-> **升级提示**：修复会直接改写原会话文件，改写前自动备份到应用数据目录的 `repair-backups` 文件夹；请先退出正在使用该会话的 Claude Code。「删除全部 thinking」后，查看器中也不再显示这些思考内容（备份中保留）。源码构建需要 **Rust ≥ 1.91**。本版本已通过 i18n 检查脚本；Clippy、Rust 测试与 TypeScript 检查以发布 CI 为准。
+> **升级提示**：「修复 thinking 块」会直接改写原会话文件，改写前自动备份到应用数据目录的 `repair-backups` 文件夹；请先退出正在使用该会话的 Claude Code。源码构建需要 **Rust ≥ 1.91**。本版本的 Clippy、Rust 测试与 TypeScript 检查以 CI 为准。
 >
 > ⚠️ **从 2.x 升级**：3.0.0 包含不兼容变更（Web 默认监听地址、令牌、续聊范围），详见 [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30)。
 

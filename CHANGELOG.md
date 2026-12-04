@@ -8,6 +8,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.7.1] - 2026-12-05
+
+### Fixed
+
+- Codex 会话的「推理过程」显示成原始 JSON（如 `{"text":"…","type":"summary_text"}`）：Codex 把推理摘要记为 `summary: [{"type":"summary_text","text":"…"}]`，此前只取第一项且把对象整体转成字符串。现在取出每一段的文字并按行拼接，兼容旧版的 `text` 字段和纯字符串写法；取不到文字的推理项不再显示。会话列表判断「是否有可见内容」使用同一逻辑。
+
+### Added
+
+- 官网：[zuoliangyu.github.io/AI-Session-Viewer](https://zuoliangyu.github.io/AI-Session-Viewer/)（VitePress，中英双语），提供下载（自动识别系统并直链最新安装包）、快速开始、常见问题与界面预览；功能、部署、开发文档与更新日志由 `docs/` 和本文件自动同步。源码在 `website/`，推送后由 `website.yml` 发布到 GitHub Pages，配置 Netlify 令牌后同时发布到 Netlify。
+- `scripts/demo/`：生成六种来源的虚构演示会话（含标签、收藏、Skills），并在 Docker 中运行 Web 版自动截取界面截图，用法见 `scripts/demo/README.md`。
+
+### Changed
+
+- README 与 `docs/screenshots.md` 的截图全部更新为 3.7 界面，新增 Codex 轨迹视图、修复 thinking 块与「应用」页；数据均为虚构。
+
+---
+
 ## [3.7.0] - 2026-12-03
 
 ### Added
