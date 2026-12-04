@@ -1,0 +1,20 @@
+{
+  "name": "ai-session-viewer-website",
+  "private": true,
+  "type": "module",
+  "description": "AI Session Viewer 官网（Astro + Starlight）",
+  "engines": {
+    "node": ">=22.23.4"
+  },
+  "scripts": {
+    "sync": "node scripts/sync-docs.mjs",
+    "dev": "node scripts/sync-docs.mjs && astro dev",
+    "build": "node scripts/sync-docs.mjs && astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.2",
+    "astro": "7.4.14",
+    "sharp": "0.35.6"
+  }
+}

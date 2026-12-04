@@ -16,6 +16,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/zuoliangyu/AI-Session-Viewer?style=flat-square" alt="License"></a>
 </p>
 
+<p align="center">
+  <strong>Website: <a href="https://zuoliangyu.github.io/AI-Session-Viewer/en/">zuoliangyu.github.io/AI-Session-Viewer</a></strong> (downloads, getting started, FAQ)
+</p>
+
 Browse, search, export, organize, and resume local AI coding conversations in one interface. Claude, Codex, Grok, and Oh My Pi support session browsing, search, export, tags, aliases, deletion, forking, and resume commands; Claude and Codex also support chatting inside the app through the locally installed CLI. Gemini CLI and Antigravity are read-only sources with browsing, search, export, usage statistics, and resume commands (Antigravity: CLI sessions only); Gemini CLI sessions can also be deleted and fully transferred between machines; Antigravity CLI sessions can be deleted permanently through `agy`, and Antigravity sessions can only be exported as a backup.
 
 The viewer reads local session files. Browsing does not upload them to a cloud service. Editing metadata, deleting sessions, connecting to remote nodes, syncing configuration, or starting a CLI conversation are explicit user actions.
