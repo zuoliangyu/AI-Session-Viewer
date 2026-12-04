@@ -837,25 +837,27 @@ fn extract_first_prompt_text(payload: &Value) -> Option<String> {
     None
 }
 
+/// Visible text of a Codex `reasoning` item.
+///
+/// Rollouts store it as `summary: [{"type":"summary_text","text":"…"}, …]`;
+/// older logs used a `text` field or plain strings. Every part is joined,
+/// and items without readable text yield `None` rather than raw JSON.
 fn extract_reasoning_text(payload: &Value) -> Option<String> {
-    let value = payload
-        .get("text")
-        .or_else(|| payload.get("summary").and_then(|summary| summary.get(0)))?;
-
-    if let Some(text) = value.as_str() {
-        return Some(text.to_string());
+    fn part_text(part: &Value) -> Option<&str> {
+        part.as_str()
+            .or_else(|| part.get("text").and_then(Value::as_str))
     }
 
-    if let Some(arr) = value.as_array() {
-        let text = arr
+    let value = payload.get("text").or_else(|| payload.get("summary"))?;
+    let text = match value.as_array() {
+        Some(parts) => parts
             .iter()
-            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .filter_map(part_text)
             .collect::<Vec<&str>>()
-            .join("\n");
-        return (!text.trim().is_empty()).then_some(text);
-    }
-
-    Some(value.to_string())
+            .join("\n"),
+        None => part_text(value)?.to_string(),
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn value_has_visible_content(value: &Value) -> bool {
@@ -1669,26 +1671,7 @@ fn display_message_from_row(row: &Value) -> Option<DisplayMessage> {
             })
         }
         "reasoning" => {
-            let text = payload
-                .get("text")
-                .or_else(|| payload.get("summary").and_then(|s| s.get(0)))
-                .map(|v| {
-                    if let Some(s) = v.as_str() {
-                        s.to_string()
-                    } else if let Some(arr) = v.as_array() {
-                        arr.iter()
-                            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
-                            .collect::<Vec<&str>>()
-                            .join("\n")
-                    } else {
-                        v.to_string()
-                    }
-                })
-                .unwrap_or_default();
-
-            if text.is_empty() {
-                return None;
-            }
+            let text = extract_reasoning_text(payload)?;
 
             Some(DisplayMessage {
                 uuid: None,
@@ -2439,6 +2422,63 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    fn reasoning_row(payload: Value) -> Value {
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-04T08:00:00Z",
+            "payload": payload,
+        })
+    }
+
+    fn reasoning_block_text(payload: Value) -> Option<String> {
+        let message = display_message_from_row(&reasoning_row(payload))?;
+        match message.content.as_slice() {
+            [DisplayContentBlock::Reasoning { text }] => Some(text.clone()),
+            other => panic!("expected one reasoning block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reasoning_summary_parts_show_their_text_not_json() {
+        let text = reasoning_block_text(serde_json::json!({
+            "type": "reasoning",
+            "summary": [
+                { "type": "summary_text", "text": "**Investigating overselling**" },
+                { "type": "summary_text", "text": "Read and write are not atomic." },
+            ],
+            "content": null,
+            "encrypted_content": "opaque",
+        }));
+        assert_eq!(
+            text.as_deref(),
+            Some("**Investigating overselling**\nRead and write are not atomic.")
+        );
+    }
+
+    #[test]
+    fn reasoning_accepts_legacy_shapes_and_skips_unreadable_ones() {
+        assert_eq!(
+            reasoning_block_text(serde_json::json!({ "type": "reasoning", "text": "plain" })).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            reasoning_block_text(serde_json::json!({ "type": "reasoning", "summary": ["a", "b"] })).as_deref(),
+            Some("a\nb")
+        );
+        assert_eq!(
+            reasoning_block_text(serde_json::json!({ "type": "reasoning", "summary": [] })),
+            None
+        );
+        assert_eq!(
+            reasoning_block_text(serde_json::json!({
+                "type": "reasoning",
+                "summary": [{ "type": "summary_text" }],
+                "encrypted_content": "opaque",
+            })),
+            None
+        );
     }
 
     #[test]
