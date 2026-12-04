@@ -3,9 +3,11 @@ title: Get started
 description: Install AI Session Viewer, then browse, search and resume local sessions from Claude Code, Codex and other AI CLIs.
 ---
 
+# Get started
+
 ## 1. Download and install
 
-Pick the package for your platform in the [download section](../#download) or on [GitHub Releases](https://github.com/zuoliangyu/AI-Session-Viewer/releases/latest):
+Pick the package for your platform in the [download section](/en/#download) or on [GitHub Releases](https://github.com/zuoliangyu/AI-Session-Viewer/releases/latest):
 
 | Platform | Package | Notes |
 |---|---|---|
@@ -45,7 +47,7 @@ The app scans the folders above when it starts:
 - **Fork** from any prompt to start a new session from that turn; the original stays unchanged.
 - **Statistics**: tokens, cost, per-request bills and per-project cost rankings for each source.
 
-See [Features](../guide/features/) for the full details.
+See [Features](/en/guide/features) for the full details.
 
 ## 5. Updates
 
@@ -61,4 +63,4 @@ Run the web build on a headless Linux server and use it from a browser:
 ./session-web --host 0.0.0.0 --token my-secret  # LAN / internet access requires a token
 ```
 
-See [Web server and deployment](../guide/deployment/) for options, Docker, security and multiple nodes.
+See [Web server and deployment](/en/guide/deployment) for options, Docker, security and multiple nodes.

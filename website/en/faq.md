@@ -3,6 +3,8 @@ title: FAQ
 description: "AI Session Viewer FAQ: 400 errors when resuming Claude Code sessions (thinking blocks), missing sessions, privacy, recycle bin, updates and web server tokens."
 ---
 
+# FAQ
+
 ## Resuming fails with 400: `each thinking block must contain thinking` or `Invalid signature in thinking block`
 
 When you continue the same Claude Code session after switching providers or relays, you may see one of these errors:
@@ -19,11 +21,11 @@ Fix it with version 3.7.0 or later:
    - **Remove all thinking** also removes thinking with content and `redacted_thinking`, which fixes the signature error.
 4. Go back to your terminal and resume with the same command, e.g. `claude --resume <session id>`.
 
-The repair rewrites the session file in place and keeps the session ID. A backup is saved first in the `repair-backups` folder of the app data directory; to restore, copy it back and rename it to `<session>.jsonl`. Thinking from earlier turns is not part of the model context, so the conversation itself is unchanged. See [Features](../guide/features/) for details.
+The repair rewrites the session file in place and keeps the session ID. A backup is saved first in the `repair-backups` folder of the app data directory; to restore, copy it back and rename it to `<session>.jsonl`. Thinking from earlier turns is not part of the model context, so the conversation itself is unchanged. See [Features](/en/guide/features) for details.
 
 ## The project list is empty
 
-1. Make sure you have used the CLI and its session folder exists, e.g. `~/.claude/projects/` for Claude Code or `~/.codex/sessions/` for Codex. The full list is in [Get started](../start/#2-make-sure-you-have-session-data).
+1. Make sure you have used the CLI and its session folder exists, e.g. `~/.claude/projects/` for Claude Code or `~/.codex/sessions/` for Codex. The full list is in [Get started](/en/start#2-make-sure-you-have-session-data).
 2. Open Tools → Apps to see each source's session folder and whether it was detected.
 3. Check that the right source is selected at the top of the sidebar. If you set `GROK_HOME`, Grok CLI sessions are read from `$GROK_HOME/sessions/`.
 
@@ -64,7 +66,7 @@ Installers (`.exe` / `.msi` / `.dmg` / `.deb`) download, install and restart fro
 ./session-web --host 0.0.0.0 --token my-secret
 ```
 
-You can also use the `ASV_HOST`, `ASV_PORT` and `ASV_TOKEN` environment variables. For public access, put it behind an HTTPS reverse proxy. See [Web server and deployment](../guide/deployment/).
+You can also use the `ASV_HOST`, `ASV_PORT` and `ASV_TOKEN` environment variables. For public access, put it behind an HTTPS reverse proxy. See [Web server and deployment](/en/guide/deployment).
 
 ## Where does the app keep its own data?
 

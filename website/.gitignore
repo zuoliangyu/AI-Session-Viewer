@@ -1,11 +1,12 @@
 node_modules/
-dist/
-.astro/
+.vitepress/dist/
+.vitepress/cache/
 
 # 由 scripts/sync-docs.mjs 从仓库文档生成
-src/content/docs/guide/
-src/content/docs/en/guide/
-src/content/docs/changelog.md
-src/assets/logo.png
+guide/
+en/guide/
+changelog.md
+en/changelog.md
 public/img/
+public/logo.png
 public/favicon.png

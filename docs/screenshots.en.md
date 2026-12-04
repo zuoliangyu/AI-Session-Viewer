@@ -3,7 +3,7 @@
 [简体中文](./screenshots.md) | **English** · [← Back to README](../README.en.md)
 
 
-The screenshots use fictional demo data served by the web build in Docker; the desktop app looks the same. They show the Chinese interface — English is available in Settings → Display.
+The screenshots use fictional demo data served by the web build in Docker; the desktop app looks the same. They show the Chinese interface — English is available in Settings → Display. The data generator and screenshot script live in [scripts/demo](../scripts/demo/README.md).
 
 **Projects and sessions**
 
@@ -44,6 +44,14 @@ The screenshots use fictional demo data served by the web build in Docker; the d
   <tr>
     <td align="center">Codex session</td>
     <td align="center">Dark theme</td>
+  </tr>
+  <tr>
+    <td><img src="../img/codex-trajectory.png" width="400" alt="Codex trace view"></td>
+    <td><img src="../img/repair-thinking.png" width="400" alt="Repair thinking blocks"></td>
+  </tr>
+  <tr>
+    <td align="center">Codex trace view</td>
+    <td align="center">Repair thinking blocks</td>
   </tr>
 </table>
 
@@ -88,6 +96,11 @@ The screenshots use fictional demo data served by the web build in Docker; the d
     <td align="center">Dark theme · projects</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="../img/sessions-dark.png" width="400" alt="Sessions in dark theme"><br>Dark theme · sessions</td>
+    <td><img src="../img/sessions-dark.png" width="400" alt="Sessions in dark theme"></td>
+    <td><img src="../img/apps.png" width="400" alt="Apps page with each source's session folder"></td>
+  </tr>
+  <tr>
+    <td align="center">Dark theme · sessions</td>
+    <td align="center">Apps · session folders per source</td>
   </tr>
 </table>

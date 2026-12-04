@@ -33,4 +33,9 @@ src-tauri/gen/
 .playwright-mcp/
 .codegraph/
 
+# Fictional demo home for screenshots (scripts/demo/generate-demo-data.mjs)
+.tmp-demo-home/
+# Screenshots captured for review before copying into img/
+.tmp-shots/
+
 session-web-linux-x86_64

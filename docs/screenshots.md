@@ -3,7 +3,7 @@
 **简体中文** | [English](./screenshots.en.md) · [← 返回 README](../README.md)
 
 
-> 截图使用虚构的演示数据，在 Docker 中运行 Web 版生成；桌面版界面一致。
+> 截图使用虚构的演示数据，在 Docker 中运行 Web 版生成；桌面版界面一致。数据生成与截图脚本见 [scripts/demo](../scripts/demo/README.md)。
 
 **项目与会话**
 
@@ -44,6 +44,14 @@
   <tr>
     <td align="center">Codex 会话</td>
     <td align="center">暗色主题</td>
+  </tr>
+  <tr>
+    <td><img src="../img/codex-trajectory.png" width="400" alt="Codex 轨迹视图"></td>
+    <td><img src="../img/repair-thinking.png" width="400" alt="修复 thinking 块"></td>
+  </tr>
+  <tr>
+    <td align="center">Codex 轨迹视图</td>
+    <td align="center">修复 thinking 块</td>
   </tr>
 </table>
 
@@ -88,6 +96,11 @@
     <td align="center">暗色主题 · 项目列表</td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><img src="../img/sessions-dark.png" width="400" alt="暗色主题会话列表"><br>暗色主题 · 会话列表</td>
+    <td><img src="../img/sessions-dark.png" width="400" alt="暗色主题会话列表"></td>
+    <td><img src="../img/apps.png" width="400" alt="应用页：各来源的会话目录"></td>
+  </tr>
+  <tr>
+    <td align="center">暗色主题 · 会话列表</td>
+    <td align="center">应用页 · 各来源会话目录</td>
   </tr>
 </table>

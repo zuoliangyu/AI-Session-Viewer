@@ -3,6 +3,8 @@ title: 常见问题
 description: AI Session Viewer 常见问题：Claude Code 续聊报 400（thinking block）、看不到会话、数据隐私、回收站、更新方式、服务器访问令牌等。
 ---
 
+# 常见问题
+
 ## 续聊报 400：`each thinking block must contain thinking` 或 `Invalid signature in thinking block`
 
 同一个 Claude Code 会话在切换供应商或中转站后继续对话时，可能出现这两种报错：
@@ -19,11 +21,11 @@ description: AI Session Viewer 常见问题：Claude Code 续聊报 400（thinki
    - **删除全部 thinking**：同时删除有内容的 thinking 与 `redacted_thinking`，解决签名报错。
 4. 回到终端，用原来的续聊命令继续，例如 `claude --resume <会话ID>`。
 
-修复会直接改写原会话文件，会话 ID 不变；改写前自动备份到应用数据目录的 `repair-backups` 文件夹，需要还原时把备份复制回原目录并改回 `<会话>.jsonl`。历史轮次的 thinking 不进入模型上下文，删除后对话内容不变。详见[功能详解：修复 thinking 块](../guide/features/#修复-thinking-块claude)。
+修复会直接改写原会话文件，会话 ID 不变；改写前自动备份到应用数据目录的 `repair-backups` 文件夹，需要还原时把备份复制回原目录并改回 `<会话>.jsonl`。历史轮次的 thinking 不进入模型上下文，删除后对话内容不变。详见[功能详解：修复 thinking 块](/guide/features#修复-thinking-块claude)。
 
 ## 打开后项目列表是空的
 
-1. 确认用过对应的 CLI，且会话目录存在，例如 Claude Code 的 `~/.claude/projects/`、Codex 的 `~/.codex/sessions/`。完整列表见[快速开始](../start/#2-确认本机有会话数据)。
+1. 确认用过对应的 CLI，且会话目录存在，例如 Claude Code 的 `~/.claude/projects/`、Codex 的 `~/.codex/sessions/`。完整列表见[快速开始](/start#2-确认本机有会话数据)。
 2. 打开「工具 → 应用」，查看每个来源的会话目录和是否检测到。
 3. 确认侧边栏顶部选中的是正确的来源。Grok CLI 如果设置了 `GROK_HOME`，会读取 `$GROK_HOME/sessions/`。
 
@@ -64,7 +66,7 @@ Gemini CLI 与 `agy` 只在当前项目中查找会话。应用内一键恢复�
 ./session-web --host 0.0.0.0 --token my-secret
 ```
 
-也可以用环境变量 `ASV_HOST`、`ASV_PORT`、`ASV_TOKEN`。公网部署建议放在 HTTPS 反向代理之后，详见 [Web 服务器与部署](../guide/deployment/)。
+也可以用环境变量 `ASV_HOST`、`ASV_PORT`、`ASV_TOKEN`。公网部署建议放在 HTTPS 反向代理之后，详见 [Web 服务器与部署](/guide/deployment)。
 
 ## 应用自己的数据存在哪里？
 

@@ -1,22 +1,22 @@
 // 把仓库里的文档同步为官网页面，保持 docs/*.md 与 CHANGELOG.md 为唯一来源。
 //
-// - docs/*.md、docs/*.en.md、CHANGELOG.md -> src/content/docs/**（加 frontmatter，去掉 H1 与语言切换行）
-// - 仓库内相对链接改写为站内地址；站点之外的文件改为 GitHub 链接
-// - img/ -> public/img/，public/logo.png -> src/assets/logo.png，应用图标 -> public/favicon.png
+// - docs/*.md、docs/*.en.md、CHANGELOG.md -> guide/**、en/guide/**、changelog.md（去掉语言切换行）
+// - 仓库内相对链接改写为站内绝对路径（VitePress 自动加 base）；站点之外的文件改为 GitHub 链接
+// - 正文中的 <占位符> 与 {{ 会被 Vue 当成模板，代码以外的部分转义
+// - img/ -> public/img/，应用图标 -> public/logo.png、public/favicon.png
 //
 // 生成的文件已加入 website/.gitignore，不要直接编辑，改仓库原文档即可。
 
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { base, REPO_URL } from '../site.config.mjs';
 
+const REPO_URL = 'https://github.com/zuoliangyu/AI-Session-Viewer';
 const websiteDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = resolve(websiteDir, '..');
-const docsOut = resolve(websiteDir, 'src/content/docs');
 
-/** 仓库文件 -> 站点 slug。英文页放在 en/ 下；只有中文的页面由 Starlight 回退显示中文。 */
-const PAGES = [
+/** 仓库文件 -> 站点路径（不带扩展名）。只有中文的页面，英文侧栏直接链到中文页。 */
+export const PAGES = [
   { src: 'docs/features.md', slug: 'guide/features' },
   { src: 'docs/features.en.md', slug: 'en/guide/features' },
   { src: 'docs/screenshots.md', slug: 'guide/screenshots' },
@@ -26,27 +26,38 @@ const PAGES = [
   { src: 'docs/development.md', slug: 'guide/development' },
   { src: 'docs/development.en.md', slug: 'en/guide/development' },
   { src: 'docs/dependency-security.md', slug: 'guide/dependency-security' },
+  { src: 'docs/dependency-security.md', slug: 'en/guide/dependency-security', zhOnly: true },
   {
     src: 'CHANGELOG.md',
     slug: 'changelog',
     title: '更新日志',
     description: 'AI Session Viewer 各版本的新增功能、改动与修复。',
-    toc: { min: 2, max: 2 },
+    outline: 2,
+  },
+  {
+    src: 'CHANGELOG.md',
+    slug: 'en/changelog',
+    title: 'Changelog',
+    description: 'What changed in each AI Session Viewer release.',
+    outline: 2,
+    zhOnly: true,
   },
 ];
 
-/** 链接目标 -> slug。README 对应首页。 */
-const LINK_TARGETS = new Map(PAGES.map((p) => [p.src, p.slug]));
-LINK_TARGETS.set('README.md', '');
-LINK_TARGETS.set('README.en.md', 'en/');
+/** 链接目标 -> 站点路径。README 对应首页；只有中文的副本不作为链接目标。 */
+const LINK_TARGETS = new Map(PAGES.filter((p) => !p.zhOnly).map((p) => [p.src, `/${p.slug}`]));
+LINK_TARGETS.set('README.md', '/');
+LINK_TARGETS.set('README.en.md', '/en/');
 
-/** 生成目录，每次同步前清空 */
-const GENERATED = ['guide', 'en/guide', 'changelog.md'];
+/** 生成的位置，每次同步前清空 */
+const GENERATED = ['guide', 'en/guide', 'changelog.md', 'en/changelog.md', 'public/img', 'public/logo.png', 'public/favicon.png'];
 
-function pageUrl(slug) {
-  if (!slug) return base;
-  return `${base}${slug.replace(/\/?$/, '/')}`;
-}
+/** Markdown 中允许保留的 HTML 标签，其余 <xxx> 一律转义 */
+const HTML_TAGS = new Set(
+  'a b br code details div em h1 h2 h3 h4 h5 h6 hr i img kbd li ol p picture pre source span strong sub summary sup table tbody td th thead tr ul'.split(
+    ' ',
+  ),
+);
 
 /** 改写一个出现在 srcFile 中的 URL */
 function rewriteUrl(url, srcFile) {
@@ -61,16 +72,15 @@ function rewriteUrl(url, srcFile) {
   if (resolved.startsWith('../')) return url;
 
   if (LINK_TARGETS.has(resolved)) {
-    const slug = LINK_TARGETS.get(resolved);
+    const target = LINK_TARGETS.get(resolved);
     // 首页没有 README 里的锚点，去掉
-    const isHome = slug === '' || slug === 'en/';
-    return pageUrl(slug) + (isHome ? '' : hash);
+    return target.endsWith('/') ? target : target + hash;
   }
-  if (resolved.startsWith('img/')) return `${base}${encodeURI(resolved)}${hash}`;
+  if (resolved.startsWith('img/')) return `/${resolved}${hash}`;
   return `${REPO_URL}/blob/main/${encodeURI(resolved)}${hash}`;
 }
 
-/** 只改写行内代码以外的部分：先把行内代码换成占位符，链接文字里的代码也不受影响 */
+/** 处理一行（代码块以外）：改写链接，转义 Vue 会误解析的内容；行内代码保持原样 */
 function rewriteInline(text, srcFile) {
   const codes = [];
   const masked = text.replace(/`+[^`]*`+/g, (code) => {
@@ -83,6 +93,8 @@ function rewriteInline(text, srcFile) {
     })
     .replace(/\b(src|href)="([^"]+)"/g, (_, attr, url) => `${attr}="${rewriteUrl(url, srcFile)}"`)
     .replace(/^(\s*\[[^\]]+\]:\s*)(\S+)/, (_, def, url) => def + rewriteUrl(url, srcFile))
+    .replace(/<(\/?)([^\s>/]*)/g, (match, slash, name) => (HTML_TAGS.has(name.toLowerCase()) ? match : `&lt;${slash}${name}`))
+    .replace(/\{\{/g, '&#123;&#123;')
     .replace(/\u0000(\d+)\u0000/g, (_, i) => codes[Number(i)]);
 }
 
@@ -100,10 +112,8 @@ function plainText(md) {
 function convert(source, page) {
   const lines = source.replace(/\r\n/g, '\n').split('\n');
   const out = [];
-  let title = page.title;
   let description = page.description;
   let inFence = false;
-  let titleTaken = false;
 
   for (const line of lines) {
     if (/^\s*(```|~~~)/.test(line)) {
@@ -115,55 +125,50 @@ function convert(source, page) {
       out.push(line);
       continue;
     }
-    if (!titleTaken && /^# /.test(line)) {
-      titleTaken = true;
-      title ??= line.slice(2).trim();
+    if (isLangSwitch(line)) continue;
+    if (page.title && /^# /.test(line)) {
+      out.push(`# ${page.title}`);
       continue;
     }
-    if (isLangSwitch(line)) continue;
     out.push(rewriteInline(line, page.src));
   }
 
   if (!description) {
-    const firstParagraph = out.find((l) => l.trim() && !/^\s*[>|<!\-*#`]/.test(l));
+    const firstParagraph = out.find((l) => l.trim() && !/^\s*[>|<!\-*#`&]/.test(l));
     if (firstParagraph) description = plainText(firstParagraph);
   }
 
-  while (out.length && !out[0].trim()) out.shift();
-
-  const fm = [
-    '---',
-    `# 由 website/scripts/sync-docs.mjs 从 ${page.src} 生成，请修改原文件`,
-    `title: ${JSON.stringify(title)}`,
-  ];
+  const fm = ['---', `# 由 website/scripts/sync-docs.mjs 从 ${page.src} 生成，请修改原文件`];
   if (description) fm.push(`description: ${JSON.stringify(description)}`);
-  if (page.toc) {
-    fm.push('tableOfContents:', `  minHeadingLevel: ${page.toc.min}`, `  maxHeadingLevel: ${page.toc.max}`);
+  if (page.outline) fm.push(`outline: ${page.outline}`);
+  fm.push(`editLink: true`, '---', '');
+  let body = out.join('\n');
+  if (page.zhOnly) {
+    // 放在 H1 之后
+    body = body.replace(/^(# .*\n)/m, '$1\n::: info\nThis page is only available in Chinese.\n:::\n');
   }
-  fm.push('---', '');
-  return fm.join('\n') + out.join('\n');
+  return fm.join('\n') + body;
 }
 
 async function main() {
   for (const rel of GENERATED) {
-    await rm(resolve(docsOut, rel), { recursive: true, force: true });
+    await rm(resolve(websiteDir, rel), { recursive: true, force: true });
   }
 
   for (const page of PAGES) {
     const source = await readFile(resolve(repoRoot, page.src), 'utf8');
-    const target = resolve(docsOut, `${page.slug}.md`);
+    const target = resolve(websiteDir, `${page.slug}.md`);
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, convert(source, page), 'utf8');
   }
 
   const publicDir = resolve(websiteDir, 'public');
-  await rm(resolve(publicDir, 'img'), { recursive: true, force: true });
+  await mkdir(publicDir, { recursive: true });
   await cp(resolve(repoRoot, 'img'), resolve(publicDir, 'img'), { recursive: true });
-  await cp(resolve(repoRoot, 'src-tauri/icons/128x128.png'), resolve(publicDir, 'favicon.png'));
-  await mkdir(resolve(websiteDir, 'src/assets'), { recursive: true });
-  await cp(resolve(repoRoot, 'public/logo.png'), resolve(websiteDir, 'src/assets/logo.png'));
+  await cp(resolve(repoRoot, 'src-tauri/icons/128x128@2x.png'), resolve(publicDir, 'logo.png'));
+  await cp(resolve(repoRoot, 'src-tauri/icons/32x32.png'), resolve(publicDir, 'favicon.png'));
 
-  console.log(`[sync-docs] ${PAGES.length} 个页面，base=${base}`);
+  console.log(`[sync-docs] 已生成 ${PAGES.length} 个页面`);
 }
 
 main().catch((err) => {

@@ -10,8 +10,9 @@ on:
       - 'docs/**'
       - 'img/**'
       - 'CHANGELOG.md'
-      - 'public/logo.png'
-      - 'src-tauri/icons/128x128.png'
+      - 'package.json'
+      - 'src-tauri/icons/128x128@2x.png'
+      - 'src-tauri/icons/32x32.png'
       - '.github/workflows/website.yml'
   workflow_dispatch:
 
@@ -58,7 +59,7 @@ jobs:
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
-          path: website/dist
+          path: website/.vitepress/dist
 
       # Netlify 挂在根路径，单独构建一次；未配置 secrets 时跳过
       - name: Build for Netlify
@@ -70,7 +71,7 @@ jobs:
 
       - name: Deploy to Netlify
         if: env.NETLIFY_AUTH_TOKEN != '' && env.NETLIFY_SITE_ID != ''
-        run: npx --yes netlify-cli@26 deploy --prod --no-build --dir=dist --message "${{ github.sha }}"
+        run: npx --yes netlify-cli@26 deploy --prod --no-build --dir=.vitepress/dist --message "${{ github.sha }}"
 
   deploy:
     needs: build

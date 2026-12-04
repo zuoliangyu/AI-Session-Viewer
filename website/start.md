@@ -3,9 +3,11 @@ title: 快速开始
 description: 下载安装 AI Session Viewer，首次启动后浏览、搜索和恢复 Claude Code、Codex 等 AI CLI 的本地会话。
 ---
 
+# 快速开始
+
 ## 1. 下载安装
 
-在[首页下载区](../#download)或 [GitHub Releases](https://github.com/zuoliangyu/AI-Session-Viewer/releases/latest) 选择对应平台的安装包：
+在[首页下载区](/#download)或 [GitHub Releases](https://github.com/zuoliangyu/AI-Session-Viewer/releases/latest) 选择对应平台的安装包：
 
 | 平台 | 安装包 | 说明 |
 |---|---|---|
@@ -45,7 +47,7 @@ description: 下载安装 AI Session Viewer，首次启动后浏览、搜索和�
 - **分叉**：在任意提问下点「Fork 分叉」，从这一轮开始一个新会话，原会话不变。
 - **统计**：查看各来源的 Token、花费、逐请求账单和项目花费排行。
 
-完整说明见[功能详解](../guide/features/)。
+完整说明见[功能详解](/guide/features)。
 
 ## 5. 更新
 
@@ -61,4 +63,4 @@ description: 下载安装 AI Session Viewer，首次启动后浏览、搜索和�
 ./session-web --host 0.0.0.0 --token my-secret  # 局域网 / 公网访问，必须设置令牌
 ```
 
-参数、Docker、安全建议与多机节点见 [Web 服务器与部署](../guide/deployment/)。
+参数、Docker、安全建议与多机节点见 [Web 服务器与部署](/guide/deployment)。
