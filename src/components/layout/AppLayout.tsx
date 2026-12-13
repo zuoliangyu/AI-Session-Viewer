@@ -1,17 +1,20 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router-dom";
 import { Menu, X } from "lucide-react";
 import { ScrollArea } from "../ScrollArea";
 import { Sidebar } from "./Sidebar";
-import { UpdateDialog } from "./UpdateDialog";
+import { useUpdateStore } from "../../stores/updateStore";
+
+const UpdateDialog = lazy(() => import("./UpdateDialog").then(({ UpdateDialog }) => ({ default: UpdateDialog })));
 
 export function AppLayout() {
   const { t } = useTranslation();
   const [navigationOpen, setNavigationOpen] = useState(false);
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 1023px)").matches);
   const location = useLocation();
+  const updateOpen = useUpdateStore((state) => state.dialogOpen);
   const navigationRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -62,7 +65,11 @@ export function AppLayout() {
           <Outlet />
         </ScrollArea>
       </main>
-      <UpdateDialog />
+      {__IS_TAURI__ && updateOpen && (
+        <Suspense fallback={null}>
+          <UpdateDialog />
+        </Suspense>
+      )}
     </div>
   );
 }

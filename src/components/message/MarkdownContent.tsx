@@ -3,8 +3,7 @@ import { useTranslation } from "react-i18next";
 import { Children, isValidElement, memo, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { SyntaxHighlighter } from "../common/SyntaxHighlighter";
 import { cleanMessageText, wrapAsciiArt } from "./utils";
 import { openMarkdownExternalLink, safeMarkdownHref } from "../../services/markdownLinks";
 
@@ -80,7 +79,6 @@ function DeferredCodeBlock({
   return (
     <div data-asv-code-block="true">
       <SyntaxHighlighter
-        style={oneDark}
         language={language}
         PreTag="div"
         className="rounded text-[11px] !mt-1.5 !mb-1.5"

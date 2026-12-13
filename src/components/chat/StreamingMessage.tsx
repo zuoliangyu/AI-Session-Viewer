@@ -10,8 +10,7 @@ import {
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { SyntaxHighlighter } from "../common/SyntaxHighlighter";
 import { ToolViewer, normalizeToolName } from "./tool-viewers/ToolViewers";
 import { cleanMessageText, wrapAsciiArt } from "../message/utils";
 import { useExpandAllControl } from "../common/ExpandAllContext";
@@ -483,7 +482,6 @@ function TextBlock({ text }: { text: string }) {
             if (match) {
               return (
                 <SyntaxHighlighter
-                  style={oneDark}
                   language={match[1]}
                   PreTag="div"
                   className="rounded-md text-xs !mt-2 !mb-2"

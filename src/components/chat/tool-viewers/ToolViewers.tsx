@@ -17,8 +17,7 @@ import {
   Code2,
   HelpCircle,
 } from "lucide-react";
-import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
-import { oneDark } from "react-syntax-highlighter/dist/esm/styles/prism";
+import { SyntaxHighlighter } from "../../common/SyntaxHighlighter";
 import { DiffView } from "./DiffView";
 import { MarkdownContent } from "../../message/MarkdownContent";
 import { useCopyFeedback } from "../../../hooks/useCopyFeedback";
@@ -241,7 +240,6 @@ function DeferredSyntaxBlock({
       </div>
       {highlightEnabled ? (
         <SyntaxHighlighter
-          style={oneDark}
           language={language}
           showLineNumbers={showLineNumbers}
           wrapLongLines={true}

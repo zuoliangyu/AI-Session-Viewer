@@ -43,6 +43,8 @@
 
 提问树深度的定向回归：`node scripts/check-question-depths.mjs`（Node.js 24+）。覆盖乱序分支、缺失父节点、循环数据及 5 万节点长链，检查父节点读取次数为线性增长；不编译。
 
+Markdown 分包回归：在带 `--manifest` 的 Vite 构建后执行 `node scripts/check-markdown-bundle.mjs [输出目录]`（默认 `dist`），检查入口静态依赖、包大小与语法按需加载。此检查本身不构建。
+
 行差异定向回归：`node scripts/check-line-diff.mjs`（Node.js 24+）。覆盖增删行号、空文本、万行内容和计算上限。
 
 节点隔离的定向回归：`node scripts/check-node-isolation.mjs`（Node.js 24+）。模拟多个标签页切换机器、刷新、改址和删除，不连接实际服务器。
