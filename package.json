@@ -27,6 +27,7 @@
     "@tauri-apps/plugin-shell": "~2.6.0",
     "@tauri-apps/plugin-updater": "~2.14.1",
     "date-fns": "^4.1.0",
+    "diff": "^9.0.0",
     "i18next": "^26.4.2",
     "lucide-react": "^0.460.0",
     "react": "^19.0.0",

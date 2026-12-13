@@ -1,52 +1,6 @@
 import { useMemo } from "react";
-
-interface DiffLine {
-  type: "added" | "removed" | "context";
-  text: string;
-  oldNum?: number;
-  newNum?: number;
-}
-
-/**
- * Compute a simple LCS-based diff between two strings.
- */
-function computeDiff(oldStr: string, newStr: string): DiffLine[] {
-  const oldLines = oldStr.split("\n");
-  const newLines = newStr.split("\n");
-  const m = oldLines.length;
-  const n = newLines.length;
-
-  // Build LCS table
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      dp[i][j] =
-        oldLines[i - 1] === newLines[j - 1]
-          ? dp[i - 1][j - 1] + 1
-          : Math.max(dp[i - 1][j], dp[i][j - 1]);
-    }
-  }
-
-  // Backtrack to produce diff
-  const result: DiffLine[] = [];
-  let i = m,
-    j = n;
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
-      result.push({ type: "context", text: oldLines[i - 1], oldNum: i, newNum: j });
-      i--;
-      j--;
-    } else if (j > 0 && (i === 0 || dp[i][j - 1] >= dp[i - 1][j])) {
-      result.push({ type: "added", text: newLines[j - 1], newNum: j });
-      j--;
-    } else {
-      result.push({ type: "removed", text: oldLines[i - 1], oldNum: i });
-      i--;
-    }
-  }
-  result.reverse();
-  return result;
-}
+import { useTranslation } from "react-i18next";
+import { computeDiff } from "./lineDiff";
 
 interface Props {
   oldString: string;
@@ -55,7 +9,23 @@ interface Props {
 }
 
 export function DiffView({ oldString, newString, fileName }: Props) {
+  const { t } = useTranslation();
   const lines = useMemo(() => computeDiff(oldString, newString), [oldString, newString]);
+  if (!lines) {
+    return (
+      <div className="divide-y divide-border rounded-md border border-border text-xs">
+        {fileName && <div className="truncate bg-muted/50 px-3 py-1.5">{fileName}</div>}
+        {[oldString, newString].map((text, index) => (
+          <details key={index}>
+            <summary className="cursor-pointer px-3 py-2">
+              {index === 0 ? t("旧内容") : t("新内容")}
+            </summary>
+            <pre className="max-h-80 overflow-auto px-3 pb-2 font-mono">{text}</pre>
+          </details>
+        ))}
+      </div>
+    );
+  }
 
   const addedCount = lines.filter((l) => l.type === "added").length;
   const removedCount = lines.filter((l) => l.type === "removed").length;
