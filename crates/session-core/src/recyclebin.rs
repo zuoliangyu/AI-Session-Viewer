@@ -271,10 +271,14 @@ fn rollback_group_after_failure(
     operation_error: String,
 ) -> String {
     match rollback_group(group_dir, members) {
-        Ok(()) => {
-            let _ = fs::remove_dir_all(group_dir);
-            operation_error
-        }
+        // A cross-volume move can leave a complete copy of the failed
+        // member here after deleting only part of its original directory.
+        Ok(()) => match fs::remove_dir(group_dir) {
+            Ok(()) => operation_error,
+            Err(error) => format!(
+                "{operation_error}; could not remove group: {error}; files remain in {group_dir:?}"
+            ),
+        },
         Err(rollback_error) => format!(
             "{operation_error}; rollback failed: {rollback_error}; files remain in {group_dir:?}"
         ),
@@ -330,7 +334,7 @@ fn restore_group(item: &RecycledItem, items_dir: &std::path::Path) -> Result<(),
         }
         restored.push(member);
     }
-    let _ = fs::remove_dir_all(&group_dir);
+    let _ = fs::remove_dir(&group_dir);
     Ok(())
 }
 
@@ -535,10 +539,7 @@ pub fn restore_item(id: &str) -> Result<(), String> {
 }
 
 fn cross_device_error(err: &std::io::Error) -> bool {
-    // EXDEV on Unix; Windows uses a different error string
-    matches!(err.raw_os_error(), Some(18))
-        || err.to_string().to_lowercase().contains("different device")
-        || err.to_string().to_lowercase().contains("different volume")
+    err.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 fn restore_path(source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
@@ -563,7 +564,12 @@ fn move_path(source: &std::path::Path, destination: &std::path::Path) -> std::io
                 let _ = remove_path(destination);
                 return Err(copy_error);
             }
-            remove_path(source)
+            remove_path(source).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("Failed to clean up {source:?}: {error}; complete copy retained at {destination:?}"),
+                )
+            })
         }
         result => result,
     }
@@ -675,6 +681,33 @@ pub fn empty_recyclebin() -> Result<usize, String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn partial_source_cleanup_keeps_untracked_copy_after_group_rollback() {
+        let root = std::env::temp_dir().join(format!("asv-cross-volume-{}", generate_id()));
+        let group = root.join("group");
+        let source = root.join("artifacts");
+        let copy = group.join("1");
+        let original = root.join("session.jsonl");
+        fs::create_dir_all(&group).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(group.join("0.jsonl"), "session").unwrap();
+        fs::write(source.join("a"), "a").unwrap();
+        fs::write(source.join("b"), "b").unwrap();
+        copy_path(&source, &copy).unwrap();
+        fs::remove_file(source.join("a")).unwrap();
+
+        let member = RecycledMember {
+            original_path: original.to_string_lossy().into_owned(),
+            stored_name: "0.jsonl".into(),
+        };
+        let error = rollback_group_after_failure(&group, &[member], "cleanup failed".into());
+        assert!(error.contains("files remain in"));
+        assert_eq!(fs::read_to_string(original).unwrap(), "session");
+        assert_eq!(fs::read_to_string(copy.join("a")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(copy.join("b")).unwrap(), "b");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn failed_group_rollback_preserves_unrestored_files() {
