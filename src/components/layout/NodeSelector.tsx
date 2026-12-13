@@ -14,9 +14,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  activeNodeChanged,
   getActiveNodeId,
   getViewerNodes,
   LOCAL_NODE_ID,
+  NODES_KEY,
   probeViewerNode,
   removeViewerNode,
   saveViewerNode,
@@ -51,11 +53,23 @@ export function NodeSelector() {
 
   useEffect(() => {
     const refresh = () => {
-      setNodes(getViewerNodes());
-      setActiveId(getActiveNodeId());
+      const next = getViewerNodes();
+      if (activeNodeChanged(next)) {
+        window.history.replaceState(null, "", "/projects");
+        window.location.reload();
+        return;
+      }
+      setNodes(next);
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === NODES_KEY) refresh();
     };
     window.addEventListener("asv-node-config-changed", refresh);
-    return () => window.removeEventListener("asv-node-config-changed", refresh);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener("asv-node-config-changed", refresh);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
   useEffect(() => {
@@ -98,7 +112,6 @@ export function NodeSelector() {
       setForm(EMPTY_FORM);
       setError(null);
       void probe(node);
-      if (node.id === activeId) window.location.reload();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     }
@@ -106,13 +119,7 @@ export function NodeSelector() {
 
   const remove = (node: ViewerNode) => {
     if (!window.confirm(t("确定删除机器“{{v0}}”吗？", { v0: node.name }))) return;
-    const wasActive = node.id === activeId;
     removeViewerNode(node.id);
-    setNodes(getViewerNodes());
-    if (wasActive) {
-      window.history.replaceState(null, "", "/projects");
-      window.location.reload();
-    }
   };
 
   const statusText =

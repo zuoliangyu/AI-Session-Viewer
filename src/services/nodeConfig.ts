@@ -1,8 +1,10 @@
 import { t } from "../i18n/index.js";
 export const LOCAL_NODE_ID = "local";
 
-const NODES_KEY = "asv_nodes_v1";
+export const NODES_KEY = "asv_nodes_v1";
 const ACTIVE_NODE_KEY = "asv_active_node";
+// The address (but not the token) belongs to this document until navigation.
+let target: { id: string; baseUrl?: string } | undefined;
 
 export interface ViewerNode {
   id: string;
@@ -71,24 +73,38 @@ export function saveViewerNode(
 }
 
 export function removeViewerNode(id: string): void {
-  writeViewerNodes(getViewerNodes().filter((node) => node.id !== id));
   if (getActiveNodeId() === id) setActiveNodeId(LOCAL_NODE_ID);
+  writeViewerNodes(getViewerNodes().filter((node) => node.id !== id));
 }
 
 export function getActiveNodeId(): string {
-  const id = localStorage.getItem(ACTIVE_NODE_KEY) || LOCAL_NODE_ID;
-  return id === LOCAL_NODE_ID || getViewerNodes().some((node) => node.id === id)
-    ? id
-    : LOCAL_NODE_ID;
+  if (!target) {
+    const id = sessionStorage.getItem(ACTIVE_NODE_KEY) ?? localStorage.getItem(ACTIVE_NODE_KEY);
+    const node = getViewerNodes().find((candidate) => candidate.id === id);
+    target = node ? { id: node.id, baseUrl: node.baseUrl } : { id: LOCAL_NODE_ID };
+    sessionStorage.setItem(ACTIVE_NODE_KEY, target.id);
+  }
+  return target.id;
 }
 
+// Switches take effect on reload. Other tabs only inherit the last choice at startup.
 export function setActiveNodeId(id: string): void {
+  sessionStorage.setItem(ACTIVE_NODE_KEY, id);
   localStorage.setItem(ACTIVE_NODE_KEY, id);
+}
+
+export function activeNodeChanged(nodes: ViewerNode[]): boolean {
+  const id = getActiveNodeId();
+  return id !== LOCAL_NODE_ID && nodes.find((node) => node.id === id)?.baseUrl !== target?.baseUrl;
 }
 
 export function getActiveRemoteNode(): ViewerNode | null {
   const id = getActiveNodeId();
-  return getViewerNodes().find((node) => node.id === id) ?? null;
+  if (id === LOCAL_NODE_ID) return null;
+  const node = getViewerNodes().find((candidate) => candidate.id === id);
+  // Storage events arrive asynchronously. Never fall through to the local transport.
+  if (!node || node.baseUrl !== target?.baseUrl) throw new Error(t("机器离线"));
+  return node;
 }
 
 export function isRemoteNodeActive(): boolean {

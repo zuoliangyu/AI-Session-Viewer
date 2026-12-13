@@ -43,6 +43,8 @@
 
 提问树深度的定向回归：`node scripts/check-question-depths.mjs`（Node.js 24+）。覆盖乱序分支、缺失父节点、循环数据及 5 万节点长链，检查父节点读取次数为线性增长；不编译。
 
+节点隔离的定向回归：`node scripts/check-node-isolation.mjs`（Node.js 24+）。模拟多个标签页切换机器、刷新、改址和删除，不连接实际服务器。
+
 异步请求隔离的定向回归：`node scripts/check-request-isolation.mjs`（Node.js 24+）。运行真实 store，覆盖搜索乱序、分页与跳转冲突、旧错误/清理回调、会话往返及加载全部取消；不编译。
 
 账单分页的定向回归：`node scripts/check-request-log-pagination.mjs`（Node.js 24+）。运行真实 store 与 1203 条内存记录，覆盖后续页访问、失败重试、筛选重置、乱序响应、来源与时区切换；不编译。
