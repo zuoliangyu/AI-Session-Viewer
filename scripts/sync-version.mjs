@@ -22,6 +22,7 @@ const cargoTomlPaths = [
   resolve(root, "crates/session-web/Cargo.toml"),
 ];
 const lockfilePath = resolve(root, "package-lock.json");
+const cargoLockPath = resolve(root, "Cargo.lock");
 
 const tauriConf = JSON.parse(readFileSync(tauriConfPath, "utf-8"));
 
@@ -35,12 +36,40 @@ function readLockfileVersion() {
   };
 }
 
-function readCargoVersion(path) {
-  if (!existsSync(path)) return null;
+const versionField = /^(version[ \t]*=[ \t]*")([^"]+)"/m;
+const nameField = /^name[ \t]*=[ \t]*"([^"]+)"/m;
+const cargoPackages = cargoTomlPaths.map((path) => {
   const content = readFileSync(path, "utf-8");
-  const match = content.match(/^version\s*=\s*"(.+?)"/m);
-  return match?.[1] ?? null;
+  const name = content.match(nameField)?.[1];
+  const cargoVersion = content.match(versionField)?.[2];
+  if (!name || !cargoVersion) throw new Error("[sync-version] Missing package name or version: " + path);
+  return { path, content, name, cargoVersion };
+});
+
+// Only patch local package versions in Cargo's generated format. Preserve
+// registry/git entries, checksums, dependency lists and line endings verbatim.
+function prepareCargoLock() {
+  const names = new Set(cargoPackages.map(({ name }) => name));
+  const versions = new Map();
+  const content = readFileSync(cargoLockPath, "utf-8");
+  const blocks = content.split(/(?=^\[\[package\]\][ \t]*\r?$)/m);
+  const updated = blocks.map((block) => {
+    const name = block.match(nameField)?.[1];
+    if (!names.has(name) || /^source[ \t]*=/m.test(block)) return block;
+    const current = block.match(versionField)?.[2];
+    if (!current || versions.has(name)) {
+      throw new Error("[sync-version] Invalid or duplicate Cargo.lock entry: " + name);
+    }
+    versions.set(name, current);
+    return block.replace(versionField, (_, prefix) => prefix + version + '"');
+  }).join("");
+  for (const name of names) {
+    if (!versions.has(name)) throw new Error("[sync-version] Missing local Cargo.lock entry: " + name);
+  }
+  return { versions, updated, changed: updated !== content };
 }
+
+const cargoLock = prepareCargoLock();
 
 if (mode === "check") {
   // Verify all versions match
@@ -51,13 +80,17 @@ if (mode === "check") {
     );
     mismatch = true;
   }
-  for (const cargoPath of cargoTomlPaths) {
-    const cargoVersion = readCargoVersion(cargoPath);
-    if (cargoVersion && cargoVersion !== version) {
+  for (const { path: cargoPath, cargoVersion, name } of cargoPackages) {
+    if (cargoVersion !== version) {
       const rel = cargoPath.replace(root + "/", "").replace(root + "\\", "");
       console.error(
         `[sync-version] MISMATCH: ${rel} "${cargoVersion}" != package.json "${version}"`,
       );
+      mismatch = true;
+    }
+    const locked = cargoLock.versions.get(name);
+    if (locked !== version) {
+      console.error('[sync-version] MISMATCH: Cargo.lock (' + name + ') "' + locked + '" != package.json "' + version + '"');
       mismatch = true;
     }
   }
@@ -92,20 +125,20 @@ if (mode === "check") {
     changed = true;
   }
 
-  for (const cargoPath of cargoTomlPaths) {
-    if (!existsSync(cargoPath)) continue;
-    const cargoVersion = readCargoVersion(cargoPath);
-    if (cargoVersion && cargoVersion !== version) {
-      const content = readFileSync(cargoPath, "utf-8");
-      const updated = content.replace(
-        /^(version\s*=\s*")(.+?)(")/m,
-        `$1${version}$3`,
-      );
+  for (const { path: cargoPath, cargoVersion, content } of cargoPackages) {
+    if (cargoVersion !== version) {
+      const updated = content.replace(versionField, (_, prefix) => prefix + version + '"');
       writeFileSync(cargoPath, updated);
       const rel = cargoPath.replace(root + "/", "").replace(root + "\\", "");
       console.log(`[sync-version] ${rel} -> ${version}`);
       changed = true;
     }
+  }
+
+  if (cargoLock.changed) {
+    writeFileSync(cargoLockPath, cargoLock.updated);
+    console.log("[sync-version] Cargo.lock -> " + version);
+    changed = true;
   }
 
   // Sync the two version slots in package-lock.json (top-level and the

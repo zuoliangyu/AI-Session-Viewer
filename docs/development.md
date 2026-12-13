@@ -210,7 +210,9 @@ Web 服务器暴露以下 REST API，可供自定义客户端调用：
 3. 生成各平台安装包 + `.sig` 签名文件 + `latest.json` 更新清单
 4. 创建 GitHub Release 并上传所有产物
 
-版本工作流：修改 `package.json` 中的 version → 执行 `npm run sync-version` → 提交并打标签。
+版本工作流：修改 `package.json` 中的 `version` → 执行 `npm run sync-version` → 用 `node scripts/sync-version.mjs check` 只读核对版本 → 审查差异、提交并打标签。
+
+同步范围包括 `package-lock.json`、`src-tauri/tauri.conf.json`、三个工作区包的 `Cargo.toml` 和 `Cargo.lock` 中对应的本地包版本。脚本不会重新解析或升级第三方依赖。若锁文件缺失、本地包记录缺失或重复，先修复锁文件再重试。
 
 ## 路线图
 

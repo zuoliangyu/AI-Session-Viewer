@@ -1,4 +1,5 @@
 const checks = [
+  ["版本同步", "./check-sync-version.mjs"],
   ["节点配置", "./check-node-config.mjs"],
   ["时区格式化", "./check-timezone.mjs"],
   ["聊天与 OMP 契约", "./check-chat-contracts.mjs"],
