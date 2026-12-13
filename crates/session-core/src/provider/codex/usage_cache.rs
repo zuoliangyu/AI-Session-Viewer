@@ -20,8 +20,8 @@ fn signature(path: &Path) -> Result<Signature, String> {
 
 // ── Disk mirror ──
 
-/// v2: entries are stamped with the shared `state::FileSignature`.
-const DISK_VERSION: u32 = 2;
+/// v3: compaction events carry their billing snapshot's replay offset.
+const DISK_VERSION: u32 = 3;
 
 #[derive(serde::Deserialize)]
 struct DiskEntry {

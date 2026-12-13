@@ -1907,7 +1907,8 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
                         timestamp: timestamp.clone(),
                         model: model.clone(),
                         usage,
-                        replay_offset: None,
+                        // Only emitted with the next snapshot; replay both together.
+                        replay_offset: signatures.len(),
                     });
                 continue;
             }
@@ -1991,7 +1992,7 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
             timestamp,
             model: model.clone(),
             usage,
-            replay_offset: Some(offset),
+            replay_offset: offset,
         });
     }
 
@@ -2079,9 +2080,9 @@ struct TokenEvent {
     model: String,
     #[serde(rename = "u")]
     usage: RawUsage,
-    /// Index into `UsageFile::signatures`; `None` for `token_usage_record`.
-    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
-    replay_offset: Option<usize>,
+    /// Index of the snapshot that bills this event in `UsageFile::signatures`.
+    #[serde(rename = "r")]
+    replay_offset: usize,
 }
 
 /// `(total_token_usage, last_token_usage)` of one snapshot. Equal signatures
@@ -2186,7 +2187,7 @@ fn own_events<'a>(
     usage
         .events
         .iter()
-        .filter(|event| event.replay_offset.is_none_or(|offset| offset >= prefix))
+        .filter(|event| event.replay_offset >= prefix)
         .collect()
 }
 
@@ -2571,6 +2572,30 @@ mod tests {
         // The first record is billed from the record; the second is covered
         // by the snapshot's own `last`, so it is not billed twice.
         assert_eq!(billed, vec![(70, "gpt-5.4"), (5, "gpt-5.4")]);
+    }
+
+    #[test]
+    fn fork_only_bills_compaction_records_after_the_replayed_prefix() {
+        let compaction = |input| serde_json::json!({
+            "type": "token_usage_record", "payload": {"usage": {"input_tokens": input}}
+        });
+        let parent = ModelRollout::new(&[
+            compaction(70),
+            snapshot((70, 0), Some((0, 0)), "primary"),
+        ]);
+        let child = ModelRollout::new(&[
+            serde_json::json!({"type": "session_meta", "payload": {"forked_from_id": "parent"}}),
+            compaction(70),
+            snapshot((70, 0), Some((0, 0)), "primary"),
+            compaction(15),
+            snapshot((85, 0), Some((0, 0)), "primary"),
+        ]);
+        let original = Arc::new(parse_usage_file(&parent.0).unwrap());
+        let fork = Arc::new(parse_usage_file(&child.0).unwrap());
+        let billed = own_events(&fork, &child.0, Some(&original));
+        assert_eq!(billed.len(), 1);
+        assert_eq!(billed[0].usage.input, 15);
+        assert_eq!(own_events(&fork, &child.0, None).len(), 2);
     }
 
     #[test]
@@ -3070,7 +3095,7 @@ mod tests {
                 timestamp: "2026-11-01T00:00:00Z".to_string(),
                 model: "gpt-5.4".to_string(),
                 usage: RawUsage { input: 9, cached_input: 4, cache_write_input: 1, output: 2 },
-                replay_offset: Some(0),
+                replay_offset: 0,
             }],
         };
         let json = serde_json::to_string(&usage).unwrap();
@@ -3079,6 +3104,6 @@ mod tests {
         assert_eq!(back.parent_thread_id.as_deref(), Some("parent"));
         assert_eq!(back.signatures[0].1, usage.signatures[0].1);
         assert_eq!(back.events[0].usage, usage.events[0].usage);
-        assert_eq!(back.events[0].replay_offset, Some(0));
+        assert_eq!(back.events[0].replay_offset, 0);
     }
 }
