@@ -16,7 +16,7 @@ import {
 import { formatDateOnly } from "../../utils/dateTime";
 import { useShallow } from "zustand/react/shallow";
 import { buildSessionMessageUrl } from "../../services/messageNavigation";
-import { EmptyState } from "../common/StateViews";
+import { EmptyState, ErrorState } from "../common/StateViews";
 import { TagLoadError } from "../common/TagLoadError";
 import { getAssistantName } from "../../utils/sources";
 import { useKeyedCopyFeedback } from "../../hooks/useCopyFeedback";
@@ -36,6 +36,8 @@ export function SearchPage() {
   const navigate = useNavigate();
   const {
     source,
+    searchQuery,
+    searchError,
     searchResults,
     searchLoading,
     search,
@@ -47,9 +49,24 @@ export function SearchPage() {
     setGlobalTagFilter,
     timeZone,
   } = useAppStore(
-    useShallow((state) => ({ source: state.source, searchResults: state.searchResults, searchLoading: state.searchLoading, search: state.search, searchScope: state.searchScope, setSearchScope: state.setSearchScope, crossProjectTags: state.crossProjectTags, globalTagFilter: state.globalTagFilter, loadCrossProjectTags: state.loadCrossProjectTags, setGlobalTagFilter: state.setGlobalTagFilter, timeZone: state.timeZone })),
+    useShallow((state) => ({
+      source: state.source,
+      searchQuery: state.searchQuery,
+      searchError: state.searchError,
+      searchResults: state.searchResults,
+      searchLoading: state.searchLoading,
+      search: state.search,
+      searchScope: state.searchScope,
+      setSearchScope: state.setSearchScope,
+      crossProjectTags: state.crossProjectTags,
+      globalTagFilter: state.globalTagFilter,
+      loadCrossProjectTags: state.loadCrossProjectTags,
+      setGlobalTagFilter: state.setGlobalTagFilter,
+      timeZone: state.timeZone,
+    })),
   );
-  const [query, setQuery] = useState(() => useAppStore.getState().searchQuery);
+  const [query, setQuery] = useState(searchQuery);
+  const searchPending = query !== searchQuery || searchLoading;
   const [searchMode, setSearchMode] = useState<SearchMode>("messages");
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
   const { copiedKey: copiedFilePath, markCopied: markFilePathCopied } = useKeyedCopyFeedback<string>(2000);
@@ -109,7 +126,7 @@ export function SearchPage() {
   ) => {
     return buildSessionMessageUrl(projectId, filePath, matchedMessageId, {
       matchedOnly: true,
-      searchQuery: query.trim(),
+      searchQuery: searchQuery.trim(),
     });
   };
 
@@ -218,7 +235,7 @@ export function SearchPage() {
           className="w-full pl-10 pr-4 py-2.5 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-ring placeholder:text-muted-foreground"
           autoFocus
         />
-        {searchLoading && (
+        {searchPending && (
           <Loader2 className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 animate-spin text-muted-foreground" />
         )}
       </div>
@@ -254,7 +271,10 @@ export function SearchPage() {
           {SEARCH_SCOPE_OPTIONS.map((option) => (
             <button
               key={option.key}
-              onClick={() => setSearchScope(option.key)}
+              onClick={() => {
+                if (debounceRef.current) clearTimeout(debounceRef.current);
+                setSearchScope(option.key, query);
+              }}
               className={`px-3 py-1 text-xs rounded-md transition-colors ${
                 searchScope === option.key
                   ? "bg-primary text-primary-foreground"
@@ -295,7 +315,9 @@ export function SearchPage() {
         </div></details>
       )}
 
-      {filteredResults.length > 0 ? (
+      {searchPending ? null : searchError !== null ? (
+        <ErrorState title={t("搜索失败")} message={searchError} onRetry={() => void search(query)} />
+      ) : filteredResults.length > 0 ? (
         searchMode === "messages" ? (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
@@ -476,7 +498,7 @@ export function SearchPage() {
             })}
           </div>
         )
-      ) : query && !searchLoading ? (
+      ) : query.trim() ? (
         <EmptyState
           title={
             globalTagFilter.length > 0 && searchResults.length > 0

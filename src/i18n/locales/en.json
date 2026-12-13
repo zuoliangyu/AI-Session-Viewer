@@ -905,6 +905,7 @@
   "包含 {{v0}} 项": "{{v0}} items",
   "加载失败": "Failed to load",
   "消息加载失败": "Failed to load messages",
+  "搜索失败": "Search failed",
   "更早的消息加载失败": "Failed to load earlier messages",
   "更新的消息加载失败": "Failed to load newer messages",
   "此会话没有可显示的消息": "This session has no messages to display",

@@ -66,6 +66,27 @@ try {
   await searchA;
   assert.deepEqual(state().searchResults, [{ matchedText: "second" }]);
 
+  const failedSearch = state().search("third");
+  assert.deepEqual(state().searchResults, [], "Pending query cannot expose previous results");
+  last().reject(new Error("search unavailable"));
+  await failedSearch;
+  assert.equal(state().searchError, "search unavailable");
+  assert.equal(state().searchLoading, false);
+  assert.deepEqual(state().searchResults, []);
+  const retrySearch = state().search(state().searchQuery);
+  assert.equal(state().searchError, null);
+  last().resolve([{ matchedText: "third" }]);
+  await retrySearch;
+  assert.deepEqual(state().searchResults, [{ matchedText: "third" }]);
+  state().setSearchScope("content", "draft");
+  assert.deepEqual(last().args.slice(1), ["draft", 50, "content"]);
+  assert.deepEqual(state().searchResults, []);
+  last().reject(new Error("scope unavailable"));
+  await settle();
+  assert.equal(state().searchError, "scope unavailable");
+  await state().search("");
+  assert.equal(state().searchError, null);
+
   const beforeSwitch = state().search("same");
   const beforeSwitchResponse = last();
   state().setSource("codex");

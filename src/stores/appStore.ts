@@ -402,6 +402,7 @@ interface AppState {
   searchScope: "all" | "content" | "session" | "tags";
   searchResults: SearchResult[];
   searchLoading: boolean;
+  searchError: string | null;
 
   // Stats
   tokenSummary: TokenUsageSummary | null;
@@ -464,7 +465,7 @@ interface AppState {
    */
   jumpToMessageIndex: (targetIndex: number) => Promise<void>;
   search: (query: string) => Promise<void>;
-  setSearchScope: (scope: "all" | "content" | "session" | "tags") => void;
+  setSearchScope: (scope: "all" | "content" | "session" | "tags", query?: string) => void;
   loadStats: () => Promise<void>;
   /** Load (or reload) the per-request log with the current filter. */
   loadRequestLog: (filter?: RequestLogFilter) => Promise<void>;
@@ -537,6 +538,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       searchQuery: "",
       searchScope: "all",
       searchLoading: false,
+      searchError: null,
       tokenSummary: null,
       statsLoading: false,
       statsIsFirstBuild: null,
@@ -611,6 +613,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   searchScope: "all",
   searchResults: [],
   searchLoading: false,
+  searchError: null,
 
   tokenSummary: null,
   statsLoading: false,
@@ -1130,11 +1133,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const version = ++searchRequestVersion;
     const isCurrent = () => version === searchRequestVersion && get().source === source &&
       get().searchQuery === query && get().searchScope === scope;
-    set({ searchQuery: query, searchLoading: true });
-    if (!query.trim()) {
-      set({ searchResults: [], searchLoading: false });
-      return;
-    }
+    const hasQuery = query.trim().length > 0;
+    set({ searchQuery: query, searchLoading: hasQuery, searchResults: [], searchError: null });
+    if (!hasQuery) return;
     try {
       const results = await api.globalSearch(source, query, 50, scope);
       if (!isCurrent()) return;
@@ -1142,16 +1143,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (e) {
       if (!isCurrent()) return;
       console.error("Failed to search:", e);
-      set({ searchLoading: false });
+      set({ searchLoading: false, searchError: errorMessage(e) });
     }
   },
 
-  setSearchScope: (scope) => {
-    set({ searchScope: scope });
-    const query = get().searchQuery;
-    if (query.trim()) {
-      void get().search(query);
-    }
+  setSearchScope: (scope, query = get().searchQuery) => {
+    set({ searchScope: scope, searchResults: [], searchError: null });
+    void get().search(query);
   },
 
   loadStats: async () => {
