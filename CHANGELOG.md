@@ -8,6 +8,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.7.3] - 2026-12-13
+
+### Security
+
+- 将 Rust 依赖 `serde_json` 从 `1.0.154` 升级至 `1.0.157`，修复 [RUSTSEC-2026-0649](https://osv.dev/vulnerability/RUSTSEC-2026-0649)、[RUSTSEC-2026-0650](https://osv.dev/vulnerability/RUSTSEC-2026-0650) 和 [RUSTSEC-2026-0659](https://osv.dev/vulnerability/RUSTSEC-2026-0659)。
+
+### Changed
+
+- v3.7.2 的发布被依赖审计阻止，未生成正式安装包。v3.7.3 包含该版本的全部改动：Web 标签页独立选择机器、跨盘回收和收藏迁移修复、会话标签与别名还原、Codex 用量统计修正、翻页和搜索重试，以及 Markdown 与代码高亮按需加载。详见 [v3.7.2 变更记录](https://github.com/zuoliangyu/AI-Session-Viewer/blob/v3.7.3/CHANGELOG.md#372---2026-12-13)。
+
+---
+
 ## [3.7.2] - 2026-12-13
 
 ### Fixed

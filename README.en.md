@@ -26,7 +26,7 @@ The viewer reads local session files. Browsing does not upload them to a cloud s
 
 **Interface language:** Chinese is the default on every system. To use English, click **设置 (Settings)** in the lower-left corner, open **显示设置 (Display)**, and select **English** under **界面语言 / Language**. The change takes effect immediately and is remembered after restarting. Session content and custom names are not translated.
 
-**What's new in v3.7.2:** Each browser tab can now select its own machine. Restoring a newly recycled session brings back its tags and alias. If cleanup fails after a cross-volume copy, the error tells you where to find the complete copy. This release also fixes Codex fork usage totals, adds retries for pagination and search, and loads Markdown and syntax highlighting on demand. See [CHANGELOG.md](./CHANGELOG.md#372---2026-12-13).
+**What's new in v3.7.3:** This release updates `serde_json` to address three security advisories and includes all v3.7.2 improvements: independent machine selection per browser tab, tag and alias recovery, corrected Codex usage totals, retries for pagination and search, and on-demand Markdown rendering and syntax highlighting. See [CHANGELOG.md](./CHANGELOG.md#373---2026-12-13).
 
 **Upgrade notes:** **Repair thinking blocks** rewrites the original session file in place after backing it up to the `repair-backups` folder in the app data directory; exit any Claude Code using the session first. Building from source requires **Rust ≥ 1.91**. Clippy, Rust tests, and the TypeScript check for this release are verified by CI.
 
