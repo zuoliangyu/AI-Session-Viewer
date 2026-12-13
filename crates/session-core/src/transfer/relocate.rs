@@ -660,10 +660,37 @@ struct Relocator<'a> {
     job: &'a JobHandle,
     remap: Remap,
     report: RelocateReport,
-    /// Old → new path of moved session files (for bookmarks).
-    moved_files: HashMap<PathBuf, PathBuf>,
-    /// Claude: old → new project directory name.
-    claude_names: HashMap<String, String>,
+    bookmarks: BookmarkMoves,
+}
+
+#[derive(Default)]
+struct BookmarkMoves {
+    files: HashMap<PathBuf, PathBuf>,
+    // Indexed by final transcript path. A directory rename can precede a
+    // cancelled cwd rewrite, so record these two operations independently.
+    projects: HashMap<PathBuf, String>,
+}
+
+impl BookmarkMoves {
+    fn claude(&mut self, mv: &ClaudeMove, target: &Path, rel: &Path) {
+        self.files.insert(mv.dir.join(rel), target.join(rel));
+        self.projects.insert(target.join(rel), mv.new_name.clone());
+    }
+
+    fn apply(&self, file: &mut String, project: &mut String) -> bool {
+        let mut changed = false;
+        if let Some(next) = self.files.get(Path::new(file)) {
+            *file = next.to_string_lossy().into_owned();
+            changed = true;
+        }
+        if let Some(next) = self.projects.get(Path::new(file)) {
+            if next != project {
+                project.clone_from(next);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 impl Relocator<'_> {
@@ -683,20 +710,20 @@ impl Relocator<'_> {
 
     /// Rewrite one transcript; a cancel aborts the run, other errors are
     /// reported and the file is counted as failed.
-    fn rewrite(&mut self, path: &Path, source: &mut RelocateSourceReport) -> Result<(), String> {
+    fn rewrite(&mut self, path: &Path, source: &mut RelocateSourceReport) -> Result<bool, String> {
         self.job
             .update(|job| job.current_item = Some(path.to_string_lossy().into_owned()));
         match rewrite_file(path, &self.remap, archive::rewrite_cwd_fields, self.job) {
-            Ok(0) => Ok(()),
+            Ok(0) => Ok(false),
             Ok(_) => {
                 source.rewritten_files += 1;
-                Ok(())
+                Ok(true)
             }
             Err(error) if error == CANCELLED => Err(error),
             Err(error) => {
                 source.failed += 1;
                 self.error(error);
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -784,9 +811,8 @@ impl Relocator<'_> {
                 to_rewrite = self.merge_claude_dir(&lock, mv, &target)?;
                 merged_from = Some(mv.dir.clone());
             }
-            self.claude_names.insert(mv.name.clone(), mv.new_name.clone());
-            for (rel, _) in &mv.jsonl {
-                self.moved_files.insert(mv.dir.join(rel), target.join(rel));
+            for rel in &to_rewrite {
+                self.bookmarks.claude(mv, &target, rel);
             }
         }
 
@@ -825,7 +851,14 @@ impl Relocator<'_> {
                 }
                 continue;
             }
-            move_path(&entry.path(), &destination)?;
+            if let Err(error) = move_path(&entry.path(), &destination) {
+                for (rel, _) in &mv.jsonl {
+                    if moved.iter().any(|part| rel.starts_with(part)) {
+                        self.bookmarks.claude(mv, target, rel);
+                    }
+                }
+                return Err(error);
+            }
             moved.push(PathBuf::from(&name));
         }
         self.merge_claude_viewer_meta(lock, mv, target);
@@ -954,9 +987,15 @@ impl Relocator<'_> {
         };
         let mut result = Ok(());
         for item in rollouts {
-            if let Err(error) = self.rewrite(&item.path, &mut report) {
-                result = Err(error);
-                break;
+            match self.rewrite(&item.path, &mut report) {
+                Ok(true) => {
+                    self.bookmarks.projects.insert(item.path.clone(), item.new_cwd.clone());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
             }
         }
         self.report.sources.push(report);
@@ -1062,15 +1101,24 @@ impl Relocator<'_> {
         self.job.set_phase("rewriting");
         for session in sessions.iter() {
             for file in session_transcripts(source, &session.unit) {
-                if let Err(error) = self.rewrite(&file, &mut report) {
-                    self.report.sources.push(report);
-                    return Err(error);
+                match self.rewrite(&file, &mut report) {
+                    Ok(true) if source == "omp" && file == session.unit => {
+                        self.bookmarks.projects.insert(file, session.new_cwd.clone());
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        self.report.sources.push(report);
+                        return Err(error);
+                    }
                 }
             }
             if source == "grok" {
                 let summary = session.unit.join("summary.json");
                 match rewrite_json_file(&summary, &self.remap) {
-                    Ok(true) => report.rewritten_files += 1,
+                    Ok(true) => {
+                        report.rewritten_files += 1;
+                        self.bookmarks.projects.insert(session.unit.join("chat_history.jsonl"), session.new_cwd.clone());
+                    }
                     Ok(false) => {}
                     Err(error) => {
                         report.failed += 1;
@@ -1098,30 +1146,14 @@ impl Relocator<'_> {
             ),
             _ => (session.unit.clone(), next.clone()),
         };
-        self.moved_files.insert(old_file, new_file);
+        self.bookmarks.files.insert(old_file, new_file);
         session.unit = next;
         session.project_dir = Some(target.to_path_buf());
     }
 
     fn relocate_bookmarks(&mut self) {
-        let remap = &self.remap;
-        let moved_files = &self.moved_files;
-        let claude_names = &self.claude_names;
         let result = crate::bookmarks::update_bookmarks(|bookmark| {
-            let mut changed = false;
-            if let Some(next) = moved_files.get(Path::new(&bookmark.file_path)) {
-                bookmark.file_path = next.to_string_lossy().into_owned();
-                changed = true;
-            }
-            let project = match bookmark.source.as_str() {
-                "claude" => claude_names.get(&bookmark.project_id).cloned(),
-                _ => remap.apply(&bookmark.project_id),
-            };
-            if let Some(project) = project.filter(|p| *p != bookmark.project_id) {
-                bookmark.project_id = project;
-                changed = true;
-            }
-            changed
+            self.bookmarks.apply(&mut bookmark.file_path, &mut bookmark.project_id)
         });
         match result {
             Ok(count) => self.report.bookmarks = count as u32,
@@ -1170,8 +1202,7 @@ pub(super) fn run(job: &JobHandle, request: &RelocateRequest) -> Result<(), Stri
         job,
         remap: remap.clone(),
         report: RelocateReport::default(),
-        moved_files: HashMap::new(),
-        claude_names: HashMap::new(),
+        bookmarks: BookmarkMoves::default(),
     };
     relocator.backup()?;
 
@@ -1213,6 +1244,25 @@ pub(super) fn run(job: &JobHandle, request: &RelocateRequest) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmarks_follow_only_completed_steps() {
+        let mut moves = BookmarkMoves::default();
+        moves.files.insert("old/a".into(), "new/a".into());
+        moves.projects.insert("rollout".into(), "new".into());
+        let mut project = String::from("old");
+        let mut file = String::from("old/b");
+        assert!(!moves.apply(&mut file, &mut project));
+        assert_eq!(file, "old/b");
+        file = "old/a".into();
+        assert!(moves.apply(&mut file, &mut project));
+        assert_eq!(file, "new/a");
+        assert_eq!(project, "old");
+        file = "rollout".into();
+        assert!(moves.apply(&mut file, &mut project));
+        assert_eq!(project, "new");
+        assert!(!moves.apply(&mut file, &mut project));
+    }
 
     #[test]
     fn dir_names_follow_the_rule_that_produced_the_current_name() {

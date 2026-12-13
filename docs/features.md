@@ -305,7 +305,7 @@ Skills 页面中的「MCP / 插件」支持比较两个 `session-web` 节点的�
 - **Claude**：`~/.claude/projects/<编码路径>` 重命名为新路径的编码（新目录已存在时合并，同名文件保留原位置），会话 `cwd`、`sessions-index.json`、`~/.claude.json` 中的项目设置与 `history.jsonl` 的项目字段一并更新
 - **Codex**：rollout 中的 `cwd`、`state_5.sqlite` 的 `threads.cwd`、`config.toml` 的 `[projects."<路径>"]` 信任设置、`.codex-global-state.json` 的工作区列表
 - **Grok / Oh My Pi**：会话中的 `cwd`；按路径命名的项目目录可验证时一并改名
-- **收藏**：指向搬走会话的收藏改到新位置
+- **收藏**：按会话实际移动和改写结果分别更新文件路径与项目归属。取消后未处理的会话、合并时跳过的 Claude 同名文件保留原收藏位置。
 
 原目录的子目录项目一起搬走；消息正文不改动。执行前把各工具的配置与索引文件备份到应用目录的 `transfer/backups/relocate-<时间戳>/`；每一步都可重复执行，中途取消或失败后选择「文件夹已手动移动」再执行即可补完，需要撤销时把新位置再搬回原目录。执行前请退出正在使用该项目的 AI 工具和编辑器。
 
