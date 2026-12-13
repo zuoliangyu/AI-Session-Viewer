@@ -133,8 +133,8 @@ pub(crate) fn recycle_project_group(
             None,
             Some(project_name),
         )?;
-        for session_id in &session_ids {
-            let _ = crate::metadata::remove_session_meta(source, project_id, session_id);
+        if let Err(error) = crate::metadata::remove_sessions_meta(source, project_id, &session_ids) {
+            eprintln!("[metadata] {error}");
         }
     }
     Ok(super::claude::DeleteResult {

@@ -1225,37 +1225,16 @@ pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, S
         short_name_from_path(project_id)
     };
 
-    let existing_sessions: Vec<_> = sessions
-        .iter()
+    let existing_sessions = sessions
+        .into_iter()
         .filter(|session| Path::new(&session.file_path).is_file())
+        .map(|session| (vec![PathBuf::from(session.file_path)], session.session_id))
         .collect();
-    let paths: Vec<PathBuf> = existing_sessions
-        .iter()
-        .map(|session| PathBuf::from(&session.file_path))
-        .collect();
-
-    if !paths.is_empty() {
-        crate::recyclebin::move_group_to_recyclebin(
-            &paths,
-            "codex",
-            project_id,
-            None,
-            Some(project_name),
-        )?;
-        for session in existing_sessions {
-            let _ = crate::metadata::remove_session_meta("codex", project_id, &session.session_id);
-        }
-    }
-
-    let sessions_deleted = paths.len();
-
+    let result = super::common::recycle_project_group(
+        "codex", project_id, project_name, existing_sessions,
+    );
     invalidate_sessions_cache();
-
-    Ok(super::claude::DeleteResult {
-        sessions_deleted,
-        config_cleaned: false,
-        bookmarks_removed: 0,
-    })
+    result
 }
 
 pub fn refresh_sessions_cache(cwd: &str) -> Result<Vec<SessionIndexEntry>, String> {

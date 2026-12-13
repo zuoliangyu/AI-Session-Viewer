@@ -202,6 +202,20 @@ pub fn rename_chat_session(
     }
 }
 
+impl MetadataFile {
+    pub(crate) fn take_sessions(&mut self, ids: &[String]) -> HashMap<String, SessionMeta> {
+        ids.iter().filter_map(|id| self.sessions.remove_entry(id)).collect()
+    }
+}
+
+pub(crate) fn remove_sessions_meta(
+    source: &str,
+    project_id: &str,
+    ids: &[String],
+) -> Result<(), String> {
+    edit_metadata(source, project_id, |meta| Ok(!meta.take_sessions(ids).is_empty()))
+}
+
 /// Remove metadata for a single session
 pub fn remove_session_meta(source: &str, project_id: &str, session_id: &str) -> Result<(), String> {
     edit_metadata(source, project_id, |meta| {
@@ -345,6 +359,25 @@ pub fn merge_into_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_removal_only_takes_matching_sessions_once() {
+        let mut meta = MetadataFile::default();
+        for id in ["a", "b", "other"] {
+            meta.sessions.insert(id.into(), SessionMeta {
+                alias: Some(id.into()),
+                tags: vec!["tag".into()],
+            });
+        }
+        let ids = ["a", "missing", "a", "b"].map(String::from);
+        let removed = meta.take_sessions(&ids);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(removed["b"].alias.as_deref(), Some("b"));
+        assert_eq!(removed["a"].tags, ["tag"]);
+        assert!(meta.take_sessions(&ids).is_empty());
+        assert_eq!(meta.sessions.len(), 1);
+        assert!(meta.sessions.contains_key("other"));
+    }
 
     #[test]
     fn read_only_sources_store_metadata_in_the_app_dir() {
