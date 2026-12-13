@@ -46,6 +46,7 @@ try {
     selectedProject: null, selectedFilePath: filePath, messagesGeneration: state().messagesGeneration + 1,
     messages: messages(start, end), messagesTotal: total, loadedStart: start, loadedEnd: end,
     messagesHasMore: start > 0, messagesHasNewer: end < total, messagesLoading: false, messagesError: null,
+    olderPageFailed: false, newerPageFailed: false,
   });
 
   const oldSearch = state().search("old");
@@ -87,6 +88,40 @@ try {
   afterScopeResponse.resolve([{ matchedText: "tag result" }]);
   await settle();
   assert.deepEqual(state().searchResults, [{ matchedText: "tag result" }]);
+
+  // A transient failure stops load-all without pretending we reached either edge.
+  openWindow();
+  const failedAll = loadAllOlderMessages(state, new AbortController().signal);
+  const countAtFailure = requests.length;
+  last().reject(new Error("temporary older failure"));
+  await failedAll;
+  assert.equal(requests.length, countAtFailure);
+  assert.equal(state().messagesHasMore, true);
+  assert.equal(state().olderPageFailed, true);
+  const failedNewer = state().loadNewerMessages();
+  last().reject(new Error("temporary newer failure"));
+  await failedNewer;
+  assert.equal(state().messagesHasNewer, true);
+  assert.equal(state().newerPageFailed, true);
+  assert.deepEqual(state().messages, messages(900, 930));
+  const retryOlder = state().loadMoreMessages();
+  last().resolve(range(870, 900));
+  await retryOlder;
+  assert.equal(state().olderPageFailed, false);
+  assert.equal(state().newerPageFailed, true);
+  const retryNewer = state().loadNewerMessages();
+  last().resolve(range(930, 960));
+  await retryNewer;
+  assert.equal(state().newerPageFailed, false);
+  assert.deepEqual(state().messages, messages(870, 960));
+
+  const emptyPage = state().loadMoreMessages();
+  last().resolve(range(870, 870));
+  await emptyPage;
+  assert.equal(state().olderPageFailed, true);
+  assert.equal(state().messagesHasMore, true);
+  state().clearSelection();
+  assert.equal(state().olderPageFailed, false);
 
   // Original corruption case: older [870,900) arrives after a jump to the tail.
   openWindow();

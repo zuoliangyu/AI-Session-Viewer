@@ -37,6 +37,7 @@ import {
 const MAIN_MESSAGES_PAGE_SIZE = 30;
 /** Half-window when jumping to a specific message (e.g. via TOC). */
 const JUMP_HALF_WINDOW = 15;
+const NO_PAGE_FAILURES = { olderPageFailed: false, newerPageFailed: false };
 
 /**
  * In-flight `loadProjects` request, keyed by source. The Sidebar and
@@ -393,6 +394,8 @@ interface AppState {
   messagesHasMore: boolean;
   /** True iff there are more messages newer than the current window. */
   messagesHasNewer: boolean;
+  olderPageFailed: boolean;
+  newerPageFailed: boolean;
 
   // Search
   searchQuery: string;
@@ -520,6 +523,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       sessionsError: null,
       messages: [],
       messagesGeneration: get().messagesGeneration + 1,
+      ...NO_PAGE_FAILURES,
       messagesTotal: 0,
       loadedStart: 0,
       loadedEnd: 0,
@@ -594,6 +598,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   messages: [],
   messagesGeneration: 0,
+  ...NO_PAGE_FAILURES,
   messagesLoading: false,
   messagesError: null,
   messagesTotal: 0,
@@ -676,6 +681,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedFilePath: null,
       messages: [],
       messagesGeneration: get().messagesGeneration + 1,
+      ...NO_PAGE_FAILURES,
       messagesLoading: false,
       messagesError: null,
       messagesTotal: 0,
@@ -742,6 +748,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         selectedFilePath: filePath,
         messagesGeneration: currentBeforeRequest.messagesGeneration + 1,
+        ...NO_PAGE_FAILURES,
         messagesLoading: true,
         messagesError: null,
         messages: [],
@@ -838,6 +845,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           invalidSessions: [],
           messages: [],
           messagesGeneration: state.messagesGeneration + 1,
+          ...NO_PAGE_FAILURES,
           messagesLoading: false,
           messagesTotal: 0,
           loadedStart: 0,
@@ -880,7 +888,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const requestEnd = state.loadedStart;
     const requestStart = Math.max(0, requestEnd - MAIN_MESSAGES_PAGE_SIZE);
     const request = beginMessagesRequest(state);
-    set({ messagesLoading: true });
+    set({ messagesLoading: true, olderPageFailed: false });
     try {
       const response = await traceMessagesRequest(
         "older",
@@ -908,9 +916,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       // source of truth.
       const total = result.total;
       const newStart = result.start;
-      // No-progress guard: if the backend didn't actually move our window
-      // backwards (empty slice, or start >= where we already were), force
-      // messagesHasMore off so an outer loop ("加载全部") doesn't spin.
+      // A non-contiguous page is not an end marker. The load-all loop
+      // stops when loadedStart does not advance.
       const madeProgress =
         result.messages.length > 0 && newStart < current.loadedStart &&
         result.end === current.loadedStart && result.end - newStart === result.messages.length;
@@ -920,9 +927,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           { requestStart, requestEnd, resultStart: newStart, resultLen: result.messages.length },
         );
         set({
-          messagesTotal: total,
-          messagesHasMore: false,
-          messagesHasNewer: current.loadedEnd < total,
+          olderPageFailed: true,
           messagesLoading: false,
         });
         recordPerfDiagnostic("messages.store_skipped", undefined, {
@@ -955,8 +960,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (e) {
       if (!isCurrentMessagesRequest(get(), request)) return;
       console.error("Failed to load more messages:", e);
-      // Treat hard failure as "no more" so an outer loop doesn't retry forever.
-      set({ messagesHasMore: false, messagesLoading: false });
+      set({ olderPageFailed: true, messagesLoading: false });
     }
   },
 
@@ -980,7 +984,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       state.loadedEnd + MAIN_MESSAGES_PAGE_SIZE,
     );
     const request = beginMessagesRequest(state);
-    set({ messagesLoading: true });
+    set({ messagesLoading: true, newerPageFailed: false });
     try {
       const response = await traceMessagesRequest(
         "newer",
@@ -1015,9 +1019,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           { requestStart, requestEnd, resultEnd: newEnd, resultLen: result.messages.length },
         );
         set({
-          messagesTotal: total,
-          messagesHasMore: current.loadedStart > 0,
-          messagesHasNewer: false,
+          newerPageFailed: true,
           messagesLoading: false,
         });
         recordPerfDiagnostic("messages.store_skipped", undefined, {
@@ -1050,7 +1052,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (e) {
       if (!isCurrentMessagesRequest(get(), request)) return;
       console.error("Failed to load newer messages:", e);
-      set({ messagesHasNewer: false, messagesLoading: false });
+      set({ newerPageFailed: true, messagesLoading: false });
     }
   },
 
@@ -1073,7 +1075,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    set({ messagesLoading: true, messagesError: null, messagesGeneration: state.messagesGeneration + 1 });
+    set({ messagesLoading: true, messagesError: null, messagesGeneration: state.messagesGeneration + 1, ...NO_PAGE_FAILURES });
     const request = beginMessagesRequest(get());
     try {
       const response = await traceMessagesRequest(
@@ -1273,6 +1275,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       sessions: [],
       messages: [],
       messagesGeneration: get().messagesGeneration + 1,
+      ...NO_PAGE_FAILURES,
       messagesLoading: false,
       messagesError: null,
       messagesTotal: 0,
@@ -1286,7 +1289,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   reloadLatestMessages: async () => {
     const { source: currentSource, selectedFilePath } = get();
     if (!selectedFilePath) return;
-    set({ messagesGeneration: get().messagesGeneration + 1, messagesLoading: true });
+    set({ messagesGeneration: get().messagesGeneration + 1, messagesLoading: true, ...NO_PAGE_FAILURES });
     const request = beginMessagesRequest(get());
     try {
       const response = await traceMessagesRequest(
@@ -1525,6 +1528,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         messagesTotal: result.total,
         loadedStart: newStart,
         loadedEnd: result.total,
+        ...NO_PAGE_FAILURES,
         messagesHasMore: newStart > 0,
         messagesHasNewer: false,
       });

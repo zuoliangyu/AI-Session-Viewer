@@ -398,6 +398,8 @@ export function MessagesPage() {
     messagesError,
     messagesHasMore,
     messagesHasNewer,
+    olderPageFailed,
+    newerPageFailed,
     messagesTotal,
     loadedStart,
     loadedEnd,
@@ -423,6 +425,8 @@ export function MessagesPage() {
       messagesError: state.messagesError,
       messagesHasMore: state.messagesHasMore,
       messagesHasNewer: state.messagesHasNewer,
+      olderPageFailed: state.olderPageFailed,
+      newerPageFailed: state.newerPageFailed,
       messagesTotal: state.messagesTotal,
       loadedStart: state.loadedStart,
       loadedEnd: state.loadedEnd,
@@ -821,13 +825,13 @@ export function MessagesPage() {
 
     // Load older messages when scrolling near top
     const canScroll = scrollHeight > clientHeight + 24;
-    if (!messagesLoading && messagesHasMore && canScroll && scrollTop < 200) {
+    if (!messagesLoading && !olderPageFailed && messagesHasMore && canScroll && scrollTop < 200) {
       requestOlderMessages();
     }
     // Load newer messages when scrolling near bottom (and we're not at the
     // tail — happens after a TOC jump that placed the window mid-session).
     const distanceFromBottom = scrollHeight - scrollTop - clientHeight;
-    if (!messagesLoading && messagesHasNewer && distanceFromBottom < 200) {
+    if (!messagesLoading && !newerPageFailed && messagesHasNewer && distanceFromBottom < 200) {
       requestNewerMessages();
     }
   }, [
@@ -835,6 +839,8 @@ export function MessagesPage() {
     targetState.status,
     messagesHasMore,
     messagesHasNewer,
+    olderPageFailed,
+    newerPageFailed,
     messagesLoading,
     requestOlderMessages,
     requestNewerMessages,
@@ -1312,6 +1318,18 @@ export function MessagesPage() {
         <div role="alert" className="mx-4 mt-2 flex items-center gap-2 rounded-lg border border-border p-3 text-sm">
           <span className="text-muted-foreground">{targetState.status === "missing" ? t("未找到目标消息，消息可能已被删除或会话已变更。") : t("消息定位失败：{{message}}", { message: targetState.message })}</span>
           <button onClick={() => setTargetRetry((value) => value + 1)} className="shrink-0 text-primary underline">{t("重试")}</button>
+        </div>
+      )}
+      {olderPageFailed && messagesHasMore && (
+        <div role="alert" className="mx-4 mt-2 flex items-center gap-2 text-sm text-destructive">
+          {t("更早的消息加载失败")}
+          <button onClick={requestOlderMessages} disabled={messagesLoading} className="shrink-0 text-primary underline">{t("重试")}</button>
+        </div>
+      )}
+      {newerPageFailed && messagesHasNewer && (
+        <div role="alert" className="mx-4 mt-2 flex items-center gap-2 text-sm text-destructive">
+          {t("更新的消息加载失败")}
+          <button onClick={requestNewerMessages} disabled={messagesLoading} className="shrink-0 text-primary underline">{t("重试")}</button>
         </div>
       )}
       {matchedOnly && scrollToMessageId && (
