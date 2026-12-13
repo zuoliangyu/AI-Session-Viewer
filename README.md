@@ -32,7 +32,7 @@
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **What's New（v3.7.1）**：修复 Codex 会话的「推理过程」显示成原始 JSON 的问题，现在显示推理摘要的文字。项目上线了[官网](https://zuoliangyu.github.io/AI-Session-Viewer/)，提供下载、快速开始和常见问题；README 截图全部更新为 3.7 界面。v3.7.0 起 Claude 会话支持「修复 thinking 块」，解决切换供应商或中转站后续聊报 400（`each thinking block must contain thinking`、`Invalid signature in thinking block`），会话 ID 不变，原续聊命令照常可用。详见 [CHANGELOG.md](./CHANGELOG.md#371---2026-12-05)。
+> **What's New（v3.7.2）**：Web 版各标签页可独立选择机器。新移入回收站的会话还原时可找回标签和别名，跨盘回收失败时会提示完整副本的位置。本版还修正了 Codex 分叉用量统计，支持翻页和搜索失败后重试，并改为按需加载 Markdown 与代码高亮。详见 [CHANGELOG.md](./CHANGELOG.md#372---2026-12-13)。
 >
 > **升级提示**：「修复 thinking 块」会直接改写原会话文件，改写前自动备份到应用数据目录的 `repair-backups` 文件夹；请先退出正在使用该会话的 Claude Code。源码构建需要 **Rust ≥ 1.91**。本版本的 Clippy、Rust 测试与 TypeScript 检查以 CI 为准。
 >
