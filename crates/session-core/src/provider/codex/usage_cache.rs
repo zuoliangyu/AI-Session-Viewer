@@ -20,8 +20,8 @@ fn signature(path: &Path) -> Result<Signature, String> {
 
 // ── Disk mirror ──
 
-/// v3: compaction events carry their billing snapshot's replay offset.
-const DISK_VERSION: u32 = 3;
+/// v4: project IDs include Codex Desktop's direct-chat date buckets.
+const DISK_VERSION: u32 = 4;
 
 #[derive(serde::Deserialize)]
 struct DiskEntry {

@@ -2000,10 +2000,12 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
     let meta = session_meta.unwrap_or_default();
     let project_id = if !has_meta {
         String::new()
-    } else if meta.cwd.is_empty() {
-        virtual_project_id(&extract_date_from_path(path).unwrap_or_else(|| "unknown".to_string()))
     } else {
-        meta.cwd
+        project_key_from(
+            &meta.cwd,
+            meta.originator.as_deref(),
+            extract_date_from_path(path).as_deref(),
+        )
     };
     Ok(UsageFile {
         session_id: meta.id,
@@ -2019,6 +2021,7 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
 struct SessionMetaFields {
     id: String,
     cwd: String,
+    originator: Option<String>,
     parent_thread_id: Option<String>,
     started_at: Option<String>,
 }
@@ -2035,6 +2038,7 @@ impl SessionMetaFields {
         Self {
             id: text(payload.get("id")).unwrap_or_default(),
             cwd: text(payload.get("cwd")).unwrap_or_default(),
+            originator: text(payload.get("originator")),
             // Forks and spawned sub-agents replay the parent's history.
             parent_thread_id: text(payload.get("forked_from_id")).or_else(|| {
                 text(
@@ -2816,6 +2820,25 @@ mod tests {
             }
         });
         fs::write(path, format!("{row}\n")).unwrap();
+    }
+
+    #[test]
+    fn direct_chat_usage_matches_the_session_list_date_bucket() {
+        let project = |cwd: &str, originator: &str| {
+            let rollout = ModelRollout::new(&[
+                serde_json::json!({"type": "session_meta", "payload": {
+                    "cwd": cwd, "originator": originator,
+                }}),
+                snapshot((10, 5), Some((10, 5)), "primary"),
+            ]);
+            parse_usage_file(&rollout.0).unwrap().project_id
+        };
+        let bucket = direct_project_id("2026-10-23");
+        let first = "/home/user/Codex/2026-10-23/first";
+        let second = "/home/user/Codex/2026-10-23/second";
+        assert_eq!(project(first, "Codex Desktop"), bucket);
+        assert_eq!(project(second, "Codex Desktop"), bucket);
+        assert_eq!(project(first, "codex-tui"), first);
     }
 
     #[test]
