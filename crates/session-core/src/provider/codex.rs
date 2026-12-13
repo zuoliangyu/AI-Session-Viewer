@@ -2347,23 +2347,23 @@ fn request_records(
         .collect()
 }
 
-/// Requests of one rollout; its fork parent is looked up among `files`.
+/// Discover other rollouts only when a fork needs its parent's history.
 fn request_records_for_file(
     path: &Path,
-    files: &[PathBuf],
+    discover_files: impl FnOnce() -> Vec<PathBuf>,
 ) -> Result<Vec<crate::models::stats::RequestRecord>, String> {
     let usage = usage_cache::get(path)?;
-    let parent = usage
-        .parent_thread_id
-        .as_deref()
-        .and_then(|parent_id| thread_rollout(parent_id, path, files))
-        .and_then(|parent_path| usage_cache::get(parent_path).ok());
+    let parent = usage.parent_thread_id.as_deref().and_then(|parent_id| {
+        let files = discover_files();
+        let parent_path = thread_rollout(parent_id, path, &files)?;
+        usage_cache::get(parent_path).ok()
+    });
     Ok(request_records(path, &usage, parent.as_ref()))
 }
 
 /// Collect request records for one validated Codex rollout.
 pub fn collect_requests_for_file(path: &Path) -> Result<Vec<crate::models::stats::RequestRecord>, String> {
-    request_records_for_file(path, &usage_session_files())
+    request_records_for_file(path, usage_session_files)
 }
 
 /// Collect per-turn request records across all rollouts. Codex reports
@@ -2507,7 +2507,7 @@ mod tests {
         assert_eq!(tokens.output, 150);
         assert_eq!(event.usage.total(), 29289);
 
-        let records = request_records_for_file(&rollout.0, &[]).unwrap();
+        let records = request_records_for_file(&rollout.0, Vec::new).unwrap();
         assert_eq!(records[0].input_tokens, 29139 - 11904);
         assert_eq!(records[0].cache_read_tokens, 11904);
         assert_eq!(records[0].total_tokens, 29289);
@@ -2632,13 +2632,12 @@ mod tests {
                 snapshot((300, 33), Some((50, 3)), "primary"),
             ],
         );
-        let files = vec![parent.clone(), child.clone()];
-        let records = request_records_for_file(&child, &files).unwrap();
+        let records = request_records_for_file(&child, || vec![parent.clone(), child.clone()]).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].total_tokens, 53);
         // Without its parent the child's whole history is billed once.
-        assert_eq!(request_records_for_file(&child, std::slice::from_ref(&child)).unwrap().len(), 3);
-        assert_eq!(request_records_for_file(&parent, &files).unwrap().len(), 2);
+        assert_eq!(request_records_for_file(&child, || vec![child.clone()]).unwrap().len(), 3);
+        assert_eq!(request_records_for_file(&parent, Vec::new).unwrap().len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2698,7 +2697,7 @@ mod tests {
             model_token_event(),
         ]);
 
-        let records = request_records_for_file(&rollout.0, &[]).unwrap();
+        let records = request_records_for_file(&rollout.0, Vec::new).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].model, "gpt-4o");
         assert_eq!(records[1].model, "gpt-4o-mini");
@@ -2727,7 +2726,7 @@ mod tests {
             model_token_event(),
         ]);
 
-        let records = request_records_for_file(&rollout.0, &[]).unwrap();
+        let records = request_records_for_file(&rollout.0, Vec::new).unwrap();
         assert_eq!(records.len(), 3);
         for index in [0, 2] {
             assert_eq!(records[index].model, "unknown");
@@ -3092,7 +3091,10 @@ mod tests {
             .unwrap();
         write_rollout(&other, "other", r"C:\projects\other");
 
-        let records = request_records_for_file(&target, &[]).unwrap();
+        let records = request_records_for_file(&target, || {
+            panic!("a standalone rollout must not enumerate session directories")
+        })
+        .unwrap();
 
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].session_id, "target");
