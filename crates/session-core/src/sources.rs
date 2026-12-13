@@ -306,7 +306,16 @@ pub fn delete_session(
     match validate_session_file(source, file_path) {
         Ok(path) => {
             validate_session_target(source, &path, project_id, session_id)?;
-            crate::recyclebin::recycle_session(source, &path, project_id.unwrap_or(""))?;
+            crate::recyclebin::recycle_session(
+                source,
+                &path,
+                project_id.unwrap_or(""),
+                project_id.filter(|id| !id.is_empty()).and(session_id),
+            )?;
+            if source != "antigravity" {
+                invalidate_all(source);
+                return Ok(());
+            }
         }
         Err(_) if !Path::new(file_path).exists() => {}
         Err(error) => return Err(error),

@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
 use crate::app_dir::{get_recyclebin_items_dir, get_recyclebin_manifest_path};
+use crate::metadata::{metadata_path, MetadataFile, SessionMeta};
+use crate::persistence::{read_json, StateLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,6 +27,8 @@ pub struct RecycledItem {
     /// directory, e.g. OMP / Grok) store every path under `stored_name/`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<RecycledMember>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    session_metadata: HashMap<String, SessionMeta>,
     pub moved_at: String,
 }
 
@@ -71,6 +76,34 @@ fn save_manifest(lock: &crate::persistence::StateLock, manifest: &RecyclebinMani
     lock.write_json(&path, manifest)
 }
 
+// Save the snapshot before removing active metadata. If cleanup fails, the
+// live copy is redundant but the recorded item remains recoverable.
+fn record_item(
+    lock: &StateLock,
+    mut manifest: RecyclebinManifest,
+    mut item: RecycledItem,
+    ids: &[String],
+) -> Result<(), String> {
+    let mut cleanup = None;
+    if !ids.is_empty() {
+        let path = metadata_path(&item.source, &item.project_id)
+            .ok_or("Cannot resolve metadata path")?;
+        let mut meta: MetadataFile = read_json(&path)?;
+        item.session_metadata = meta.take_sessions(ids);
+        if !item.session_metadata.is_empty() {
+            cleanup = Some((path, meta));
+        }
+    }
+    manifest.items.push(item);
+    save_manifest(lock, &manifest)?;
+    if let Some((path, meta)) = cleanup {
+        if let Err(error) = lock.write_json(&path, &meta) {
+            eprintln!("[recyclebin] Failed to clean active metadata: {error}");
+        }
+    }
+    Ok(())
+}
+
 /// 移动文件或目录到回收站 items/ 目录，追加 manifest，返回生成的 id。
 pub fn move_to_recyclebin(
     original_path: &std::path::Path,
@@ -78,11 +111,11 @@ pub fn move_to_recyclebin(
     reason: &str,
     source: &str,
     project_id: &str,
-    session_title: Option<String>,
+    session_id: Option<&str>,
     project_name: Option<String>,
 ) -> Result<String, String> {
     let lock = crate::persistence::StateLock::acquire()?;
-    let mut manifest = load_manifest()?;
+    let manifest = load_manifest()?;
     let items_dir = get_recyclebin_items_dir()
         .ok_or_else(|| "Cannot determine recyclebin items path".to_string())?;
     fs::create_dir_all(&items_dir)
@@ -116,7 +149,8 @@ pub fn move_to_recyclebin(
         reason: reason.to_string(),
         source: source.to_string(),
         project_id: project_id.to_string(),
-        session_title,
+        session_title: None,
+        session_metadata: HashMap::new(),
         project_name,
         original_path: original_path.to_string_lossy().to_string(),
         stored_name,
@@ -126,8 +160,8 @@ pub fn move_to_recyclebin(
         moved_at: chrono::Utc::now().to_rfc3339(),
     };
 
-    manifest.items.push(item);
-    if let Err(error) = save_manifest(&lock, &manifest) {
+    let id_for_meta = session_id.map(str::to_owned);
+    if let Err(error) = record_item(&lock, manifest, item, id_for_meta.as_slice()) {
         let rollback = move_path_no_replace(&target, original_path);
         return match rollback {
             Ok(()) => Err(format!("Failed to record recyclebin item: {error}")),
@@ -148,6 +182,7 @@ pub fn recycle_session(
     source: &str,
     session_path: &std::path::Path,
     project_id: &str,
+    session_id: Option<&str>,
 ) -> Result<(), String> {
     match source {
         "antigravity" => {
@@ -156,7 +191,7 @@ pub fn recycle_session(
             crate::provider::antigravity::delete_cli_conversation(session_path)?;
         }
         "omp" => {
-            move_omp_session_to_recyclebin(session_path, project_id, None, None)?;
+            move_omp_session_to_recyclebin(session_path, project_id, session_id, None)?;
         }
         "grok" => {
             let session_dir = session_path
@@ -168,7 +203,7 @@ pub fn recycle_session(
                 "ManualDelete",
                 source,
                 project_id,
-                None,
+                session_id,
                 None,
             )?;
         }
@@ -179,7 +214,7 @@ pub fn recycle_session(
                 "ManualDelete",
                 source,
                 project_id,
-                None,
+                session_id,
                 None,
             )?;
         }
@@ -200,11 +235,11 @@ pub fn move_group_to_recyclebin(
     paths: &[PathBuf],
     source: &str,
     project_id: &str,
-    session_title: Option<String>,
+    session_ids: &[String],
     project_name: Option<String>,
 ) -> Result<String, String> {
     let lock = crate::persistence::StateLock::acquire()?;
-    let mut manifest = load_manifest()?;
+    let manifest = load_manifest()?;
     if paths.is_empty() {
         return Err("Nothing to move to recyclebin".to_string());
     }
@@ -244,7 +279,8 @@ pub fn move_group_to_recyclebin(
         reason: "ManualDelete".to_string(),
         source: source.to_string(),
         project_id: project_id.to_string(),
-        session_title,
+        session_title: None,
+        session_metadata: HashMap::new(),
         project_name,
         original_path: project_id.to_string(),
         stored_name: id.clone(),
@@ -253,8 +289,7 @@ pub fn move_group_to_recyclebin(
         members,
         moved_at: chrono::Utc::now().to_rfc3339(),
     };
-    manifest.items.push(item.clone());
-    if let Err(error) = save_manifest(&lock, &manifest) {
+    if let Err(error) = record_item(&lock, manifest, item.clone(), session_ids) {
         let operation_error = format!("Failed to record recyclebin group: {error}");
         return Err(rollback_group_after_failure(
             &group_dir,
@@ -303,10 +338,13 @@ fn rollback_group(group_dir: &std::path::Path, members: &[RecycledMember]) -> Re
     }
 }
 
-fn restore_group(item: &RecycledItem, items_dir: &std::path::Path) -> Result<(), String> {
-    let group_dir = items_dir.join(&item.stored_name);
-    for member in &item.members {
-        let stored = group_dir.join(&member.stored_name);
+fn restore_members(
+    members: &[RecycledMember],
+    dir: &std::path::Path,
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    for member in members {
+        let stored = dir.join(&member.stored_name);
         if !stored.exists() {
             return Err(format!("Stored file not found: {stored:?}"));
         }
@@ -315,26 +353,31 @@ fn restore_group(item: &RecycledItem, items_dir: &std::path::Path) -> Result<(),
             return Err(format!("Destination already exists: {original:?}"));
         }
     }
-    let mut restored: Vec<&RecycledMember> = Vec::with_capacity(item.members.len());
-    for member in &item.members {
-        let original = PathBuf::from(&member.original_path);
-        let result = original
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .map_err(|error| format!("Failed to create parent dir: {error}"))
-            .and_then(|()| restore_path(&group_dir.join(&member.stored_name), &original));
-        if let Err(error) = result {
-            for done in restored.iter().rev() {
-                let _ = move_path_no_replace(
-                    std::path::Path::new(&done.original_path),
-                    &group_dir.join(&done.stored_name),
-                );
-            }
-            return Err(error);
+
+    let mut restored = 0;
+    let result = members.iter().try_for_each(|member| {
+        let original = std::path::Path::new(&member.original_path);
+        if let Some(parent) = original.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("Failed to create parent dir: {error}"))?;
         }
-        restored.push(member);
+        restore_path(&dir.join(&member.stored_name), original)?;
+        restored += 1;
+        Ok::<(), String>(())
+    }).and_then(|()| finish());
+
+    if let Err(error) = result {
+        let mut errors = vec![error];
+        for done in members[..restored].iter().rev() {
+            if let Err(rollback) = move_path_no_replace(
+                std::path::Path::new(&done.original_path),
+                &dir.join(&done.stored_name),
+            ) {
+                errors.push(format!("Failed to return {} to recyclebin: {rollback}", done.original_path));
+            }
+        }
+        return Err(errors.join("; "));
     }
-    let _ = fs::remove_dir(&group_dir);
     Ok(())
 }
 
@@ -361,11 +404,11 @@ pub(crate) fn session_artifact_dir(
 pub fn move_omp_session_to_recyclebin(
     session_path: &std::path::Path,
     project_id: &str,
-    session_title: Option<String>,
+    session_id: Option<&str>,
     project_name: Option<String>,
 ) -> Result<String, String> {
     let lock = crate::persistence::StateLock::acquire()?;
-    let mut manifest = load_manifest()?;
+    let manifest = load_manifest()?;
     if !session_path.is_file() {
         return Err("OMP session file not found".to_string());
     }
@@ -412,7 +455,8 @@ pub fn move_omp_session_to_recyclebin(
         reason: "ManualDelete".to_string(),
         source: "omp".to_string(),
         project_id: project_id.to_string(),
-        session_title,
+        session_title: None,
+        session_metadata: HashMap::new(),
         project_name,
         original_path: session_path.to_string_lossy().to_string(),
         stored_name,
@@ -423,8 +467,8 @@ pub fn move_omp_session_to_recyclebin(
         members: Vec::new(),
         moved_at: chrono::Utc::now().to_rfc3339(),
     };
-    manifest.items.push(item);
-    if let Err(error) = save_manifest(&lock, &manifest) {
+    let id_for_meta = session_id.map(str::to_owned);
+    if let Err(error) = record_item(&lock, manifest, item, id_for_meta.as_slice()) {
         let mut rollback_errors = Vec::new();
         if let (Some(artifact_path), Some(companion_stored_path)) =
             (artifact_path.as_ref(), companion_stored_path.as_ref())
@@ -451,6 +495,9 @@ pub fn move_omp_session_to_recyclebin(
 /// 列出所有回收站条目，按 movedAt 倒序排列。
 pub fn list_items() -> Result<Vec<RecycledItem>, String> {
     let mut items = load_manifest()?.items;
+    for item in &mut items {
+        item.session_metadata.clear();
+    }
     items.sort_by(|a, b| b.moved_at.cmp(&a.moved_at));
     Ok(items)
 }
@@ -465,75 +512,40 @@ pub fn restore_item(id: &str) -> Result<(), String> {
         .iter()
         .position(|item| item.id == id)
         .ok_or_else(|| format!("Item not found: {id}"))?;
-    let item = manifest.items[pos].clone();
-    if !item.members.is_empty() {
-        let items_dir = get_recyclebin_items_dir()
-            .ok_or_else(|| "Cannot determine recyclebin items path".to_string())?;
-        restore_group(&item, &items_dir)?;
-        manifest.items.remove(pos);
-        save_manifest(&lock, &manifest)?;
-        drop(lock);
-        invalidate_source_cache(&item.source);
-        return Ok(());
-    }
-    let companion = match (&item.companion_original_path, &item.companion_stored_name) {
-        (None, None) => None,
-        (Some(original), Some(stored)) => Some((PathBuf::from(original), stored)),
-        _ => return Err("Recyclebin companion metadata is incomplete".to_string()),
-    };
-
-    let items_dir = get_recyclebin_items_dir()
-        .ok_or_else(|| "Cannot determine recyclebin items path".to_string())?;
-    let stored_path = items_dir.join(&item.stored_name);
-    if !stored_path.exists() {
-        return Err(format!("Stored file not found: {stored_path:?}"));
-    }
-    let original = PathBuf::from(&item.original_path);
-    if original.exists() {
-        return Err(format!("Destination already exists: {original:?}"));
-    }
-    if let Some((companion_original, companion_stored_name)) = &companion {
-        if companion_original.exists() {
-            return Err(format!(
-                "Companion destination already exists: {companion_original:?}"
-            ));
-        }
-        let companion_stored_path = items_dir.join(companion_stored_name);
-        if !companion_stored_path.exists() {
-            return Err(format!(
-                "Stored companion not found: {companion_stored_path:?}"
-            ));
-        }
-    }
-    if let Some(parent) = original.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("Failed to create parent dir: {error}"))?;
-    }
-    if let Some((companion_original, _)) = &companion {
-        if let Some(parent) = companion_original.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("Failed to create companion parent dir: {error}"))?;
+    let mut item = manifest.items.remove(pos);
+    let mut dir = get_recyclebin_items_dir().ok_or("Cannot determine recyclebin items path")?;
+    let grouped = !item.members.is_empty();
+    if grouped {
+        dir.push(&item.stored_name);
+    } else {
+        item.members.push(RecycledMember {
+            original_path: item.original_path,
+            stored_name: item.stored_name,
+        });
+        match (item.companion_original_path, item.companion_stored_name) {
+            (None, None) => {}
+            (Some(original_path), Some(stored_name)) => {
+                item.members.push(RecycledMember { original_path, stored_name });
+            }
+            _ => return Err("Recyclebin companion metadata is incomplete".to_string()),
         }
     }
 
-    restore_path(&stored_path, &original)?;
-    if let Some((companion_original, companion_stored_name)) = &companion {
-        let companion_stored_path = items_dir.join(companion_stored_name);
-        if let Err(error) = restore_path(&companion_stored_path, companion_original) {
-            let rollback = restore_path(&original, &stored_path);
-            return match rollback {
-                Ok(()) => Err(format!("Failed to restore companion artifact: {error}")),
-                Err(rollback_error) => Err(format!(
-                    "Failed to restore companion artifact: {error}; failed to return session file to recyclebin: {rollback_error}"
-                )),
-            };
+    restore_members(&item.members, &dir, || {
+        if !item.session_metadata.is_empty() {
+            let path = metadata_path(&item.source, &item.project_id)
+                .ok_or("Cannot resolve metadata path")?;
+            let mut active: MetadataFile = read_json(&path)?;
+            if active.restore_missing(&item.session_metadata) {
+                lock.write_json(&path, &active)?;
+            }
         }
+        save_manifest(&lock, &manifest)
+    })?;
+    if grouped {
+        let _ = fs::remove_dir(dir);
     }
-
-    manifest.items.remove(pos);
-    save_manifest(&lock, &manifest)?;
     drop(lock);
-
     invalidate_source_cache(&item.source);
     Ok(())
 }
@@ -681,6 +693,56 @@ pub fn empty_recyclebin() -> Result<usize, String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn legacy_item_and_snapshot_round_trip_preserve_newer_metadata() {
+        let mut item: RecycledItem = serde_json::from_value(serde_json::json!({
+            "id": "1", "itemType": "session", "reason": "ManualDelete",
+            "source": "codex", "projectId": "project", "originalPath": "old",
+            "storedName": "1.jsonl", "movedAt": "2026-01-01"
+        })).unwrap();
+        assert!(item.session_metadata.is_empty());
+        let mut active = MetadataFile::default();
+        let ids = ["a", "b"].map(String::from);
+        for id in &ids {
+            active.sessions.insert(id.clone(), SessionMeta {
+                alias: Some(id.clone()),
+                tags: vec!["tag".into()],
+            });
+        }
+        item.session_metadata = active.take_sessions(&ids);
+        let bytes = serde_json::to_vec(&item).unwrap();
+        let restored: RecycledItem = serde_json::from_slice(&bytes).unwrap();
+        active.sessions.insert("b".into(), SessionMeta {
+            alias: Some("new".into()),
+            tags: vec![],
+        });
+        assert!(active.restore_missing(&restored.session_metadata));
+        assert_eq!(active.sessions["a"].alias.as_deref(), Some("a"));
+        assert_eq!(active.sessions["a"].tags, ["tag"]);
+        assert_eq!(active.sessions["b"].alias.as_deref(), Some("new"));
+        assert!(!active.restore_missing(&restored.session_metadata));
+    }
+
+    #[test]
+    fn restore_metadata_failure_returns_all_members_to_recyclebin() {
+        let dir = std::env::temp_dir().join(format!("asv-restore-{}", generate_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let members = ["first", "second"].map(|name| {
+            fs::write(dir.join(name), name).unwrap();
+            RecycledMember {
+                original_path: dir.join("original").join(name).to_string_lossy().into_owned(),
+                stored_name: name.into(),
+            }
+        });
+        let result = restore_members(&members, &dir, || Err("metadata write failed".into()));
+        assert_eq!(result.unwrap_err(), "metadata write failed");
+        for member in members {
+            assert!(!std::path::Path::new(&member.original_path).exists());
+            assert_eq!(fs::read_to_string(dir.join(&member.stored_name)).unwrap(), member.stored_name);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn partial_source_cleanup_keeps_untracked_copy_after_group_rollback() {

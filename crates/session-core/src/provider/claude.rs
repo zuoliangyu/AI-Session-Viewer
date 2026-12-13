@@ -898,7 +898,7 @@ pub fn delete_project(project_id: &str, level: DeleteLevel) -> Result<DeleteResu
                     "ManualDelete",
                     "claude",
                     project_id,
-                    None,
+                    p.file_stem().and_then(|stem| stem.to_str()),
                     Some(project_name.clone()),
                 ) {
                     invalidate_cache();

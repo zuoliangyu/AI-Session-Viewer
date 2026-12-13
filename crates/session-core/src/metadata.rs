@@ -39,7 +39,7 @@ impl Default for MetadataFile {
 /// Grok, Oh My Pi, Gemini CLI and Antigravity keep one file per source in
 /// the app config directory (`<config dir>/ai-session-viewer/metadata/<source>.json`),
 /// so the tools' own data directories are never written to.
-fn metadata_path(source: &str, project_id: &str) -> Option<PathBuf> {
+pub(crate) fn metadata_path(source: &str, project_id: &str) -> Option<PathBuf> {
     match source {
         "claude" => {
             resolve_claude_project_dir(project_id).map(|dir| dir.join(".session-viewer-meta.json"))
@@ -206,14 +206,14 @@ impl MetadataFile {
     pub(crate) fn take_sessions(&mut self, ids: &[String]) -> HashMap<String, SessionMeta> {
         ids.iter().filter_map(|id| self.sessions.remove_entry(id)).collect()
     }
-}
 
-pub(crate) fn remove_sessions_meta(
-    source: &str,
-    project_id: &str,
-    ids: &[String],
-) -> Result<(), String> {
-    edit_metadata(source, project_id, |meta| Ok(!meta.take_sessions(ids).is_empty()))
+    pub(crate) fn restore_missing(&mut self, snapshot: &HashMap<String, SessionMeta>) -> bool {
+        let before = self.sessions.len();
+        for (id, session) in snapshot {
+            self.sessions.entry(id.clone()).or_insert_with(|| session.clone());
+        }
+        self.sessions.len() != before
+    }
 }
 
 /// Remove metadata for a single session
