@@ -5,6 +5,8 @@ import type { DisplayMessage } from "../../types";
 import { Copy, Check, ChevronDown, ChevronUp } from "lucide-react";
 import { formatTime, cleanMessageText } from "./utils";
 import { MarkdownContent } from "./MarkdownContent";
+import { useFindRow } from "./FindHighlight";
+import { useReadingBlocks } from "./ReadingGroups";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { getQuestionHue } from "./questionPalette";
 import { useAppStore } from "../../stores/appStore";
@@ -40,6 +42,8 @@ export const UserMessage = memo(function UserMessage({
 }: Props) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
+  const highlight = useFindRow();
+  const renderBlocks = useReadingBlocks(message.content);
   const { copied, copy } = useCopyFeedback();
   const { expanded, setExpanded } = useExpandAllControl(true, { followGlobal: true });
   const hue = useMemo(
@@ -120,7 +124,7 @@ export const UserMessage = memo(function UserMessage({
             {threadHint}
           </div>
         )}
-        {!expanded ? (
+        {!expanded && !highlight ? (
           <button
             onClick={handleExpandFromPreview}
             className={`group items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-left text-sm text-foreground/85 transition-colors hover:bg-accent ${
@@ -196,7 +200,9 @@ export const UserMessage = memo(function UserMessage({
                   {t("折叠")}</button>
               </div>
             </div>
-            {message.content.map((block, i) => {
+            {renderBlocks((block, i) => {
+              const match = highlight?.(block, i);
+              if (match) return match;
               if (block.type === "text") {
                 return (
                   <MarkdownContent

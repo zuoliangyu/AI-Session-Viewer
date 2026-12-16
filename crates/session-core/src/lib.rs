@@ -21,6 +21,7 @@ pub mod recyclebin;
 pub mod repair;
 pub mod scan_progress;
 pub mod search;
+pub mod session_find;
 pub mod skills;
 pub mod sources;
 pub mod state;

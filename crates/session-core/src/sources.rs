@@ -382,6 +382,18 @@ pub fn parse_all(source: &str, path: &Path) -> Result<Vec<DisplayMessage>, Strin
     }
 }
 
+pub(crate) fn search_snapshot(
+    source: &str,
+    path: &Path,
+) -> Result<std::sync::Arc<[DisplayMessage]>, String> {
+    let kind = Source::parse(source)?;
+    crate::state::shared_messages(path, || match kind {
+        Source::Claude => crate::parser::jsonl::parse_all_messages_uncached(path),
+        Source::Codex => codex::parse_all_messages_uncached(path),
+        _ => parse_all(source, path),
+    })
+}
+
 pub(crate) fn parse_navigation(
     source: &str,
     path: &Path,

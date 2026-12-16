@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { registerHooks, stripTypeScriptTypes } from "node:module";
-import ts from "typescript";
+import { blockSource, createExcerpt, indexMatches } from "../src/services/sessionFind.ts";
+import { registerHooks } from "node:module";
+import { currentQuestionAt } from "../src/services/reading.ts";
 import {
   buildSessionMessageUrl, getDisplayMessageId, getFocusedMessageWindow,
   navigateToMessage, readMessageTarget,
@@ -131,26 +131,18 @@ try {
   const syntheticWindow = [makeMessage(98), synthetic, makeMessage(100)];
   assert.equal(getFocusedMessageWindow(syntheticWindow, 98, "user-99").offset, 99);
 
-  // Execute the page's real anchor derivation, including its memo dependencies.
-  // A focused slice starts after the loaded window but must retain the same ID.
-  const pageSource = await readFile(new URL("../src/components/message/MessagesPage.tsx", import.meta.url), "utf8");
-  const pageAst = ts.createSourceFile("MessagesPage.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  let anchorDeclaration;
-  const findAnchors = (node) => {
-    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "userDots") anchorDeclaration = node;
-    ts.forEachChild(node, findAnchors);
-  };
-  findAnchors(pageAst);
-  assert.ok(anchorDeclaration, "MessagesPage must expose its current-window anchor derivation");
-  const deriveAnchors = new Function("displayedWindow", "loadedStart", "timeZone", "t", "extractUserQuestionPreview", "formatTime", "useMemo",
-    `${stripTypeScriptTypes(`function derive() { const ${anchorDeclaration.getText(pageAst)}; return userDots; }`)} return derive();`);
-  const anchorsFor = (window) => deriveAnchors(window, 98, "UTC", (key) => key,
-    (message) => message.content[0].text, (timestamp) => timestamp, (callback) => callback());
-  const fullAnchors = anchorsFor({ messages: syntheticWindow, offset: 98 });
-  const focusedAnchors = anchorsFor(getFocusedMessageWindow(syntheticWindow, 98, "user-99"));
-  assert.deepEqual(focusedAnchors, fullAnchors);
-  assert.equal(focusedAnchors[0].id, getDisplayMessageId(synthetic, 99));
-  assert.deepEqual(anchorsFor(getFocusedMessageWindow(syntheticWindow, 98, "missing")), []);
+  // The current question comes from the full session index, including when
+  // a focused slice starts beyond loadedStart or a reply spans several pages.
+  const questions = [
+    { messageIndex: 50, messageId: "id-50" },
+    { messageIndex: 99, messageId: getDisplayMessageId(synthetic, 99) },
+    { messageIndex: 180, messageId: "id-180" },
+  ];
+  const anchorsFor = (slice, visible = 98) => questions[currentQuestionAt(questions, slice, visible)]?.messageId;
+  assert.equal(anchorsFor(getFocusedMessageWindow(syntheticWindow, 98, "user-99")), "user-99");
+  assert.equal(anchorsFor(getFocusedMessageWindow(syntheticWindow, 98, "missing")), undefined);
+  assert.equal(anchorsFor({ messages: range(100, 125).messages, offset: 100 }, 120), "user-99");
+  assert.equal(anchorsFor({ messages: syntheticWindow, offset: 98 }, 98), "id-50");
 
   openWindow();
   const missing = navigate("deleted-id");
@@ -223,6 +215,48 @@ try {
   assert.deepEqual(await changed, { status: "missing" });
 
   const tauriApi = await import("../src/services/tauriApi.ts");
+  const query = "中文 +%&.*";
+  const hits = [
+    { messageIndex: 82, blockIndex: 0, count: 2 },
+    { messageIndex: 82, blockIndex: 1, count: 3 },
+    { messageIndex: 9999, blockIndex: 0, count: 50000 },
+  ];
+  const matches = indexMatches(query, hits);
+  assert.equal(matches.total, 50005);
+  assert.equal(matches.select(-1).occurrence, 50004);
+  assert.equal(matches.select(50005).active.messageIndex, 82);
+  assert.equal(matches.select(2).active.blockIndex, 1);
+  assert.equal(matches.select(5).active.messageIndex, 9999);
+  assert.equal(indexMatches(query, []).select(0), null);
+  const log = createExcerpt(("🚀" + query).repeat(50000), query);
+  for (const i of [0, 127, 128, 49999, 130, 2]) {
+    const excerpt = log(i);
+    assert.equal(excerpt.active, i * (query.length + 2) + 2);
+    assert.ok(excerpt.offsets.includes(excerpt.active));
+    assert.ok(excerpt.offsets.length <= 128);
+    assert.ok(excerpt.end - excerpt.start <= 6000 + query.length);
+  }
+  const tool = blockSource({ type: "function_call", name: "Read", arguments: "a".repeat(40000) + "READ" });
+  assert.equal(createExcerpt(tool, "read")(1).active, 40005);
+  assert.deepEqual(createExcerpt("aaaaa", "aa")(1).offsets, [0, 2]);
+  assert.equal(createExcerpt("İß😀C++", "c++")(0).active, 4);
+  openWindow();
+  const cancelledFind = new AbortController();
+  const oldJump = state().jumpToMessageIndex(82, cancelledFind.signal);
+  cancelledFind.abort();
+  replyRange();
+  await oldJump;
+  assert.equal(state().loadedStart, 9970);
+  assert.equal(state().messagesLoading, false);
+  const jump = state().jumpToMessageIndex(matches.select(0).active.messageIndex);
+  assert.deepEqual(last().args, ["claude", "A", 67, 98]);
+  replyRange();
+  await jump;
+  assert.equal(state().messages.length, 31);
+  await tauriApi.findInSession("codex", path, query, true);
+  assert.deepEqual(invocations.at(-1), {
+    command: "find_in_session", args: { source: "codex", filePath: path, query, includeDetails: true },
+  });
   assert.deepEqual(await tauriApi.getMessageLocation("claude", path, id), { messageIndex: 123 });
   assert.deepEqual(invocations.at(-1), {
     command: "get_message_location", args: { source: "claude", filePath: path, messageId: id },
@@ -241,6 +275,13 @@ try {
     assert.equal(fetches.at(-1).searchParams.get("source"), "codex");
     assert.equal(fetches.at(-1).searchParams.get("filePath"), path);
     assert.equal(fetches.at(-1).searchParams.get("messageId"), id);
+    globalThis.fetch = async (url, options) => {
+      assert.equal(new URL(url).pathname, "/api/messages/find");
+      assert.equal(options.method, "POST");
+      assert.deepEqual(JSON.parse(options.body), { source: "codex", filePath: path, query, includeDetails: false });
+      return new Response(JSON.stringify(hits));
+    };
+    assert.deepEqual(await webApi.findInSession("codex", path, query, false), hits);
   } finally { globalThis.fetch = savedFetch; }
 
   console.log("Message deep-link navigation regression checks passed");

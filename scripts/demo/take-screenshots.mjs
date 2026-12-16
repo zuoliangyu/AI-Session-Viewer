@@ -141,7 +141,7 @@ await capture(
 );
 await capture('thread-summary', {}, async (page) => {
   await go(page, darkTheme.session);
-  await page.selectOption('select[aria-label="阅读视图"]', 'thread');
+  await page.getByRole('button', { name: '提问汇总', exact: true }).click();
 });
 await capture('repair-thinking', { storage: EXPANDED }, async (page) => {
   await go(page, axios.session);
@@ -153,7 +153,7 @@ await capture('repair-thinking', { storage: EXPANDED }, async (page) => {
 await capture('codex-session', { source: 'codex', storage: EXPANDED }, (page) => go(page, race.session));
 await capture('codex-trajectory', { source: 'codex' }, async (page) => {
   await go(page, race.session);
-  await page.selectOption('select[aria-label="阅读视图"]', 'trajectory');
+  await page.getByRole('button', { name: '轨迹', exact: true }).click();
 });
 
 // 搜索与统计

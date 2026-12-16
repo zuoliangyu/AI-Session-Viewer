@@ -149,6 +149,21 @@ pub async fn get_question_index(
 }
 
 #[tauri::command]
+pub async fn find_in_session(
+    source: String,
+    file_path: String,
+    query: String,
+    include_details: bool,
+) -> Result<Vec<session_core::session_find::BlockMatch>, String> {
+    let path = validate_session_file(&source, &file_path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_core::session_find::find(&source, &path, &query, include_details)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn get_message_location(
     source: String,
     file_path: String,

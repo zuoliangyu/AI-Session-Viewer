@@ -367,6 +367,7 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
             get(routes::sessions::get_cross_project_tags),
         )
         .route("/api/messages", get(routes::messages::get_messages))
+        .route("/api/messages/find", post(routes::messages::find_in_session))
         .route(
             "/api/messages/range",
             get(routes::messages::get_messages_range),

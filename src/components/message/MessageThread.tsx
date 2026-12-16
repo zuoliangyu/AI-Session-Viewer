@@ -3,6 +3,10 @@ import { useTranslation } from "react-i18next";
 import { memo, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 import type { DisplayMessage } from "../../types";
 import { UserMessage } from "./UserMessage";
+import { FindRow } from "./FindHighlight";
+import { ActivityGroup, ReadingModeContext } from "./ReadingGroups";
+import { readingRows, type ReadingMode } from "../../services/reading";
+import type { FindSelection } from "../../services/sessionFind";
 import { AssistantMessage, type ToolResultLookup } from "./AssistantMessage";
 import { ToolOutputMessage } from "./ToolOutputMessage";
 import { useAppStore } from "../../stores/appStore";
@@ -19,6 +23,9 @@ import { getAssistantName } from "../../utils/sources";
 declare const __IS_TAURI__: boolean;
 
 interface MessageThreadProps {
+  mode?: ReadingMode;
+  readingIndex?: number;
+  questionNumbers?: Map<number, number>;
   messages: DisplayMessage[];
   source: string;
   showTimestamp: boolean;
@@ -31,6 +38,7 @@ interface MessageThreadProps {
   projectPath?: string;
   viewportRef?: RefObject<HTMLDivElement | null>;
   priorityMessageId?: string | null;
+  find?: FindSelection | null;
   /** Absolute index of the first message in this rendered window. */
   messageOffset?: number;
 }
@@ -147,6 +155,7 @@ function DeferredMessagePlaceholder({
 
 function DeferredThreadMessage({
   node,
+  find,
   eager,
   viewportRef,
   renderContent,
@@ -154,6 +163,7 @@ function DeferredThreadMessage({
   messageOffset,
 }: {
   node: ThreadDisplayNode;
+  find?: FindSelection | null;
   eager: boolean;
   viewportRef?: RefObject<HTMLDivElement | null>;
   renderContent: () => ReactNode;
@@ -168,6 +178,10 @@ function DeferredThreadMessage({
       : undefined;
   const estimatedHeight = useMemo(() => estimatePlaceholderHeight(node), [node]);
   const [activated, setActivated] = useState(eager);
+  const index = messageOffset + node.originalIndex;
+  const hits = find?.byMessage.get(index);
+  const occurrence = find?.active.messageIndex === index ? find.occurrence : -1;
+  const row = useMemo(() => hits ? { hits, occurrence } : null, [hits, occurrence]);
 
   useEffect(() => {
     if (eager) setActivated(true);
@@ -207,7 +221,9 @@ function DeferredThreadMessage({
       data-user-msg-id={userMessageId}
       data-message-index={messageOffset + node.originalIndex}
     >
-      {activated ? renderContent() : <DeferredMessagePlaceholder node={node} estimatedHeight={estimatedHeight} isThreaded={isThreaded} />}
+      {activated || eager
+        ? <FindRow.Provider value={row}>{renderContent()}</FindRow.Provider>
+        : <DeferredMessagePlaceholder node={node} estimatedHeight={estimatedHeight} isThreaded={isThreaded} />}
     </div>
   );
 }
@@ -333,6 +349,9 @@ function ThreadBranch({
 }
 
 export const MessageThread = memo(function MessageThread({
+  mode = "full",
+  questionNumbers,
+  readingIndex,
   messages,
   source,
   showTimestamp,
@@ -345,6 +364,7 @@ export const MessageThread = memo(function MessageThread({
   projectPath,
   viewportRef,
   priorityMessageId,
+  find,
   messageOffset = 0,
 }: MessageThreadProps) {
   const { t } = useTranslation();
@@ -465,6 +485,10 @@ export const MessageThread = memo(function MessageThread({
     [messages, messageOffset],
   );
   const isThreaded = false;
+  const rows = useMemo(() => readingRows(messages, mode).map(({ start, end, details }) => ({
+    start, end, details,
+    blocks: details ? messages.slice(start, end).flatMap((message) => message.content) : [],
+  })), [messages, mode]);
   // Map each user-message id (uuid or fallback) to its 0-based ordinal so
   // UserMessage can paint a question-specific hue. Index is computed from the
   // raw `messages` order, which matches what the TOC sidebar shows, keeping
@@ -530,7 +554,7 @@ export const MessageThread = memo(function MessageThread({
               message={msg}
               showTimestamp={showTimestamp}
               layout={messageLayout}
-              questionIndex={userQuestionIndexMap.get(msgId)}
+              questionIndex={questionNumbers?.get(messageOffset + node.originalIndex) ?? userQuestionIndexMap.get(msgId)}
               threadHint={
                 node.parentSource === "mention" && node.mentionAnchors[0]
                   ? t("通过 {{v0}} 挂到该回复", { v0: node.mentionAnchors[0] })
@@ -617,7 +641,8 @@ export const MessageThread = memo(function MessageThread({
     <DeferredThreadMessage
       key={node.id}
       node={node}
-      eager={!shouldDefer || eagerNodeIds?.has(node.id) === true}
+      find={find}
+      eager={!shouldDefer || eagerNodeIds?.has(node.id) === true || find?.active.messageIndex === messageOffset + node.originalIndex || readingIndex === messageOffset + node.originalIndex}
       viewportRef={viewportRef}
       isThreaded={isThreaded}
       messageOffset={messageOffset}
@@ -651,11 +676,24 @@ export const MessageThread = memo(function MessageThread({
 
   if (!isThreaded) {
     return (
-      <div className="mx-auto max-w-4xl space-y-4 px-4 py-4">
+      <ReadingModeContext.Provider value={mode}>
+      <div className="reading-thread mx-auto max-w-4xl space-y-4 px-4 py-4">
         {forkError && <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{t("分叉失败：")}{forkError}</div>}
-        {roots.map((node) => renderMessage(node))}
+        {rows.map(({ start, end, details, blocks }) => {
+          if (!details) return renderMessage(roots[start]);
+          const active = find?.active.messageIndex;
+          const target = active !== undefined && active >= start + messageOffset && active < end + messageOffset
+            ? active - messageOffset : undefined;
+          const reveal = target !== undefined || Boolean(priorityMessageId && roots.slice(start, end).some((node) => node.id === priorityMessageId));
+          return <ActivityGroup key={`activity-${roots[start].id}`} blocks={blocks} reveal={reveal}
+            start={start + messageOffset} end={end + messageOffset}>
+            {(manual) => target !== undefined && !manual ? renderMessage(roots[target])
+              : roots.slice(start, end).map((node) => renderMessage(node))}
+          </ActivityGroup>;
+        })}
         {renderAssistantContextMenu()}
       </div>
+      </ReadingModeContext.Provider>
     );
   }
 
@@ -679,5 +717,9 @@ export const MessageThread = memo(function MessageThread({
   prevProps.projectName === nextProps.projectName &&
   prevProps.projectPath === nextProps.projectPath &&
   prevProps.priorityMessageId === nextProps.priorityMessageId &&
+  prevProps.find === nextProps.find &&
+  prevProps.mode === nextProps.mode &&
+  prevProps.readingIndex === nextProps.readingIndex &&
+  prevProps.questionNumbers === nextProps.questionNumbers &&
   prevProps.messageOffset === nextProps.messageOffset
 ));

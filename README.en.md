@@ -86,7 +86,9 @@ Options, Docker, security advice, and multiple machines: [docs/deployment.en.md]
 | Feature | What it does |
 |---|---|
 | Six sources | Browse local Claude Code, Codex CLI, Grok CLI, Oh My Pi, Gemini CLI, and Antigravity sessions in one place |
-| Reading | Markdown and highlighting, tool viewers, question index and position rail, question summary, Codex trace |
+| Reading | Smart mode groups consecutive tool activity and reasoning. Text only retains prose and tool error alerts. Full shows individual messages. Use `Aa` to adjust text, spacing, column width and code wrapping. Long code blocks can be expanded or copied. |
+| Continuous scrolling | Scrolling loads adjacent messages in either direction. Load all works from the middle too. Jump between questions or use focus mode to hide navigation and the composer (`Esc` to exit). The main pane remembers the last 100 reading positions locally by node, source and session. Direct links take priority. |
+| Find in conversation | Press `Ctrl+F` (`⌘F` on macOS) in the message view to search all saved questions and replies, optionally including reasoning, tool calls and output. Use `Enter` / `Shift+Enter` to cycle through matches and `Esc` to close. Search matches literal source text, ignores ASCII case and shows highlighted excerpts for long blocks. |
 | Organizing | Aliases, tags, bookmarks, export (JSON / Markdown / HTML), batch delete to the recycle bin |
 | Keep working | One-click terminal resume (all six sources; Antigravity CLI sessions only), fork from any question; in-app chat for Claude and Codex; repair Claude thinking blocks that fail with 400 after a provider switch |
 | Session transfer | Export whole sources or chosen projects into one `.zip` and import it on another computer, with path mapping and skip / backup-and-overwrite on conflicts (Antigravity: backup export only); move a project folder on this machine and its sessions follow |

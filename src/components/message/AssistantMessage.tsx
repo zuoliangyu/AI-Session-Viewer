@@ -6,6 +6,8 @@ import { ChevronDown, ChevronRight, Wrench, Brain, Copy, Check } from "lucide-re
 import { formatTime, cleanMessageText, stripAnsi } from "./utils";
 import { ToolViewer } from "../chat/tool-viewers/ToolViewers";
 import { MarkdownContent } from "./MarkdownContent";
+import { useFindRow } from "./FindHighlight";
+import { useReadingBlocks } from "./ReadingGroups";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { useAppStore } from "../../stores/appStore";
 import { SourceAvatar } from "../common/SourceAvatar";
@@ -41,6 +43,8 @@ export const AssistantMessage = memo(function AssistantMessage({
 }: Props) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
+  const highlight = useFindRow();
+  const renderBlocks = useReadingBlocks(message.content);
   const assistantName = getAssistantName(source);
   const { copied, copy } = useCopyFeedback();
   const { expanded: messageExpanded, setExpanded: setMessageExpanded } = useExpandAllControl(true, { followGlobal: true });
@@ -134,7 +138,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             {threadHint}
           </div>
         )}
-        {!messageExpanded ? (
+        {!messageExpanded && !highlight ? (
           <button
             onClick={() => setMessageExpanded(true)}
             className="block w-full rounded-md bg-muted/30 px-3 py-2 text-left text-sm text-foreground/85 hover:bg-muted/60 transition-colors"
@@ -142,7 +146,9 @@ export const AssistantMessage = memo(function AssistantMessage({
           >
             <span className="line-clamp-2">{previewText}</span>
           </button>
-        ) : message.content.map((block, i) => {
+        ) : renderBlocks((block, i) => {
+          const match = highlight?.(block, i);
+          if (match) return match;
           if (block.type === "text") {
             const cleaned = cleanMessageText(block.text);
             if (!cleaned) return null;

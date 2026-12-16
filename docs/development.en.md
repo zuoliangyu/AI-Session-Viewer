@@ -102,6 +102,7 @@ The web API uses `source=claude|codex|grok|omp` where applicable. Authenticated 
 | DELETE | `/api/sessions` | Delete a session |
 | GET | `/api/messages` | Paginated messages (`filePath`, `page`, `pageSize`, `fromEnd`) |
 | GET | `/api/messages/questions` | Compact question index (`source`, `filePath`) |
+| POST | `/api/messages/find` | JSON body with `source`, `filePath`, `query`, `includeDetails`. Searches parsed messages across all pages, optionally including reasoning, tool calls and output. Returns ordered `{messageIndex, blockIndex, count}[]` with zero-based indices and non-overlapping counts. Provider truncation limits apply. |
 | GET | `/api/messages/location` | Locate any message role (`source`, `filePath`, `messageId`); returns `{ messageIndex: number \| null }`, with `null` for missing IDs |
 | POST | `/api/sessions/fork` | Fork a session |
 | PUT | `/api/sessions/meta` | Update alias and tags |

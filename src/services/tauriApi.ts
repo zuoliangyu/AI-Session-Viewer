@@ -6,6 +6,7 @@ import type {
   PaginatedMessages,
   RangeMessages,
   QuestionIndexEntry,
+  SessionBlockMatch,
   MessageLocation,
   Trajectory,
   SearchResult,
@@ -119,6 +120,15 @@ export async function getQuestionIndex(
   filePath: string,
 ): Promise<QuestionIndexEntry[]> {
   return invoke<QuestionIndexEntry[]>("get_question_index", { source, filePath });
+}
+
+export async function findInSession(
+  source: string,
+  filePath: string,
+  query: string,
+  includeDetails: boolean,
+): Promise<SessionBlockMatch[]> {
+  return invoke<SessionBlockMatch[]>("find_in_session", { source, filePath, query, includeDetails });
 }
 
 export async function getMessageLocation(

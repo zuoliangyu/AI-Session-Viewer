@@ -14,7 +14,9 @@ import { useShallow } from "zustand/react/shallow";
 import { useParams, useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
 import { useChatStore } from "../../stores/chatStore";
-import { Play, Copy, Loader2, ArrowDown, ArrowUp, AlertCircle, Tag, Plus, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench } from "lucide-react";
+import { Play, Copy, Loader2, ArrowDown, ArrowUp, AlertCircle, Tag, Ellipsis, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench, Search } from "lucide-react";
+import { SessionFindBar } from "./SessionFindBar";
+import type { FindSelection } from "../../services/sessionFind";
 import { ActionMenu } from "../common/ActionMenu";
 import { rememberSession } from "../../services/recentSessions";
 import { MessageThread } from "./MessageThread";
@@ -22,7 +24,7 @@ import { ThreadSummaryView } from "./ThreadSummaryView";
 import { SelectionReplyButton } from "./SelectionReplyButton";
 import { TimelineDots } from "./TimelineDots";
 import { MessageTOCSidebar } from "./MessageTOCSidebar";
-import { loadAllOlderMessages } from "../../services/messageLoading";
+import { loadAllMessages } from "../../services/messageLoading";
 import { getFocusedMessageWindow, navigateToMessage, readMessageTarget } from "../../services/messageNavigation";
 import { chatCompletionSucceeded } from "../../services/chatLifecycle";
 import { useChatPageLifecycle } from "../../hooks/useChatPageLifecycle";
@@ -31,7 +33,9 @@ import { JumpToPercentControl } from "./JumpToPercentControl";
 import { SessionPositionRail, type RailMarker } from "./SessionPositionRail";
 import { ChatInput, type ChatInputHandle } from "../chat/ChatInput";
 import { StreamingMessage, getLinkedToolUseIds } from "../chat/StreamingMessage";
-import { useActiveUserMessage } from "../../hooks/useActiveUserMessage";
+import { preferenceKey, currentQuestionAt, readPosition, readSettings, savePosition, type ReadingPosition, type ReadingMode } from "../../services/reading";
+import { alignPosition, visiblePosition } from "./readingPosition";
+import { ReadingControls } from "./ReadingControls";
 import { formatTime } from "./utils";
 import { getResumeCommand } from "../../utils/resumeCommand";
 import { api } from "../../services/api";
@@ -50,7 +54,7 @@ import { antigravityGeminiDir, getAssistantName, isAntigravityIdeSession, sessio
 import { EmptyState, ErrorState, LoadingState } from "../common/StateViews";
 import { Breadcrumbs } from "../common/PageHeader";
 import { TrajectoryView } from "./TrajectoryView";
-import { isRemoteNodeActive } from "../../services/nodeConfig";
+import { getActiveNodeId, isRemoteNodeActive } from "../../services/nodeConfig";
 import {
   PERF_DIAGNOSTICS_ENABLED,
   consumePendingMessageCommit,
@@ -479,18 +483,123 @@ export function MessagesPage() {
   >({ status: "idle" });
   const [expandVersion, setExpandVersion] = useState(0);
   const [allExpanded, setAllExpanded] = useState<boolean>(
-    () => localStorage.getItem("messagesAllExpanded") === "true"
+    () => localStorage.getItem("messagesAllExpanded") !== "false"
   );
   const setAllExpandedPersist = useCallback((next: boolean) => {
     setAllExpanded(next);
     localStorage.setItem("messagesAllExpanded", String(next));
   }, []);
+  const expansion = useMemo(() => ({ expanded: allExpanded, version: expandVersion }), [allExpanded, expandVersion]);
   const [splitFilePaths, setSplitFilePaths] = useState<string[]>([]);
   const [showSplitPicker, setShowSplitPicker] = useState(false);
   const [loadingAll, setLoadingAll] = useState(false);
   const loadAllAbortRef = useRef<AbortController | null>(null);
   const [splitDirection, setSplitDirection] = useState<SplitDirection>("horizontal");
   const [viewMode, setViewMode] = useState<"messages" | "thread" | "trajectory">("messages");
+  const [findOpen, setFindOpen] = useState(false);
+  const [reader, setReader] = useState(readSettings);
+  const [focus, setFocus] = useState(false);
+  const [firstVisible, setFirstVisible] = useState(0);
+  const [readingIndex, setReadingIndex] = useState<number>();
+  const positionKey = JSON.stringify([getActiveNodeId(), source, filePath]);
+  const saved = useMemo(() => readPosition(positionKey), [positionKey]);
+  const reflow = useRef<ReadingPosition | null>(null);
+  const rememberLayout = useCallback(() => {
+    if (containerRef.current) reflow.current = visiblePosition(containerRef.current, !messagesHasNewer);
+  }, [messagesHasNewer]);
+  const toggleFocus = useCallback(() => {
+    rememberLayout();
+    setFocus((previous) => !previous);
+  }, [rememberLayout]);
+  useLayoutEffect(() => {
+    if (reflow.current && containerRef.current) alignPosition(containerRef.current, reflow.current);
+    reflow.current = null;
+  }, [reader, focus]);
+  useEffect(() => {
+    try { localStorage.setItem(preferenceKey, JSON.stringify(reader)); } catch { /* optional */ }
+  }, [reader]);
+  useEffect(() => setFocus(false), [positionKey, viewMode]);
+  const [find, setFind] = useState<FindSelection | null>(null);
+  const [findFailed, setFindFailed] = useState(false);
+  const findInput = useRef<HTMLInputElement>(null);
+  const findButton = useRef<HTMLButtonElement>(null);
+  const pendingFind = useRef<FindSelection | null>(null);
+  const findJump = useRef<AbortController | null>(null);
+  const selectFind = useCallback((selection: FindSelection | null) => {
+    pendingFind.current = selection;
+    findJump.current?.abort();
+    findJump.current = null;
+    setFindFailed(false);
+    setFind(selection);
+  }, []);
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    selectFind(null);
+  }, [selectFind]);
+  useEffect(() => {
+    closeFind();
+    return () => findJump.current?.abort();
+  }, [source, filePath, viewMode, closeFind]);
+
+  const openFind = useCallback(() => {
+    if (matchedOnly) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("matchedOnly");
+      next.delete("scrollTo");
+      setSearchParams(next, { replace: true });
+    }
+    setFindOpen(true);
+    findInput.current?.focus();
+    findInput.current?.select();
+  }, [matchedOnly, searchParams, setSearchParams]);
+
+  useEffect(() => {
+    if (viewMode !== "messages" || !filePath) return;
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        openFind();
+      } else if (findOpen && event.key === "Escape") {
+        event.preventDefault();
+        closeFind();
+        findButton.current?.focus();
+      } else if (focus && event.key === "Escape") {
+        toggleFocus();
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [filePath, viewMode, findOpen, openFind, closeFind, focus, toggleFocus]);
+
+  // Wait for any in-flight page, then navigate only the latest selection.
+  // Do not pull the reader back when they manually scroll away from a hit.
+  useLayoutEffect(() => {
+    if (!find || pendingFind.current !== find || messagesLoading || !initialScrollDone) return;
+    const state = useAppStore.getState();
+    if (state.selectedFilePath !== filePath || state.source !== source) return;
+    const index = find.active.messageIndex;
+    if (index < loadedStart || index >= loadedEnd) {
+      if (findJump.current || index >= messagesTotal) {
+        pendingFind.current = null;
+        setFindFailed(true);
+        return;
+      }
+      loadAllAbortRef.current?.abort();
+      isLoadingOlderRef.current = false;
+      findJump.current = new AbortController();
+      void jumpToMessageIndex(index, findJump.current.signal);
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      if (pendingFind.current !== find) return;
+      const mark = containerRef.current?.querySelector('[data-find-active="true"]');
+      mark?.scrollIntoView({ block: "center", inline: "nearest" });
+      pendingFind.current = null;
+      setFindFailed(!mark);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [find, source, filePath, messagesLoading, initialScrollDone, messagesTotal, loadedStart, loadedEnd, jumpToMessageIndex]);
   const [tocCollapsed, setTocCollapsed] = useState<boolean>(
     () => localStorage.getItem("messageTocCollapsed") !== "false"
   );
@@ -615,6 +724,8 @@ export function MessagesPage() {
     if (!filePath) return;
     let cancelled = false;
     setInitialScrollDone(false);
+    setReadingIndex(undefined);
+    setFirstVisible(0);
     setViewMode("messages");
     scrollButtonStateRef.current = { showScrollDown: false, showScrollUp: false };
     setShowScrollDown(false);
@@ -690,22 +801,70 @@ export function MessagesPage() {
     return () => controller.abort();
   }, [source, filePath, projectId, scrollToMessageId, matchedOnly, targetRetry]);
 
-  // Auto-scroll to bottom on initial load
+  // Explicit deep links take precedence over the reader's saved position.
   useEffect(() => {
     if (!initialScrollDone && messages.length > 0 && !messagesLoading) {
-      // If scrollTo param is set, skip auto-scroll to bottom
+      const state = useAppStore.getState();
+      if (state.selectedFilePath !== filePath || state.source !== source || state.messagesLoading) return;
       if (scrollToMessageId) {
         setInitialScrollDone(true);
         return;
       }
-      requestAnimationFrame(() => {
-        if (containerRef.current) {
-          containerRef.current.scrollTop = containerRef.current.scrollHeight;
+      const resume = saved && !saved.bottom && saved.index < messagesTotal ? saved : null;
+      if (resume && readingIndex !== resume.index) {
+        setReadingIndex(resume.index);
+        if (resume.index < loadedStart || resume.index >= loadedEnd) void jumpToMessageIndex(resume.index);
+        return;
+      }
+      const frame = requestAnimationFrame(() => {
+        const viewport = containerRef.current;
+        if (viewport) {
+          if (resume && !messagesError) alignPosition(viewport, resume);
+          else viewport.scrollTop = viewport.scrollHeight;
         }
         setInitialScrollDone(true);
       });
+      return () => cancelAnimationFrame(frame);
     }
-  }, [messages, messagesLoading, initialScrollDone, scrollToMessageId]);
+  }, [messages, messagesLoading, initialScrollDone, scrollToMessageId, filePath, source, saved, readingIndex,
+    messagesTotal, loadedStart, loadedEnd, jumpToMessageIndex, messagesError]);
+
+  useEffect(() => {
+    const viewport = containerRef.current;
+    if (!viewport || viewMode !== "messages" || !initialScrollDone || matchedOnly) return;
+    let frame = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let latest: ReadingPosition | null = null;
+    function flush() {
+      if (latest) savePosition(positionKey, latest);
+      latest = null;
+      timer = undefined;
+    }
+    const track = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const state = useAppStore.getState();
+        if (state.messagesLoading || state.selectedFilePath !== filePath || state.source !== source) return;
+        const position = visiblePosition(viewport, !state.messagesHasNewer);
+        if (!position) return;
+        setFirstVisible(position.index);
+        if (findOpen || targetState.status === "loading") return;
+        latest = position;
+        timer ??= setTimeout(flush, 500);
+      });
+    };
+    track();
+    viewport.addEventListener("scroll", track);
+    window.addEventListener("pagehide", flush);
+    return () => {
+      viewport.removeEventListener("scroll", track);
+      window.removeEventListener("pagehide", flush);
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      flush();
+    };
+  }, [positionKey, source, filePath, viewMode, initialScrollDone, matchedOnly, findOpen, targetState.status, messages, reader.mode]);
 
   // Every role has an absolute index anchor, including deferred messages.
   useEffect(() => {
@@ -751,7 +910,7 @@ export function MessagesPage() {
     void loadMoreMessages();
   }, [loadMoreMessages, messagesHasMore, messagesLoading]);
 
-  // Sequentially page through everything older than what's currently loaded.
+  // Fill both sides of a restored or jumped-to window.
   // The button is intentionally manual (not auto on mount) since very long
   // sessions can be 10k+ messages and rendering them all is expensive.
   const handleLoadAll = useCallback(async () => {
@@ -764,7 +923,7 @@ export function MessagesPage() {
     loadAllAbortRef.current = controller;
     setLoadingAll(true);
     try {
-      await loadAllOlderMessages(useAppStore.getState, controller.signal);
+      await loadAllMessages(useAppStore.getState, controller.signal);
     } finally {
       if (loadAllAbortRef.current === controller) {
         loadAllAbortRef.current = null;
@@ -800,6 +959,43 @@ export function MessagesPage() {
     void loadNewerMessages();
   }, [loadNewerMessages, messagesHasNewer, messagesLoading]);
 
+  // A whole page of tools can collapse to a single line. Fill a short
+  // viewport gradually, leaving manual controls for extremely sparse logs.
+  const autoFill = useRef(0);
+  useEffect(() => { autoFill.current = 0; }, [positionKey, reader.mode, find, viewMode]);
+  useEffect(() => {
+    const viewport = containerRef.current;
+    if (!viewport || matchedOnly || viewMode !== "messages" || !initialScrollDone) return;
+    // When an entire run is hidden there may be no scrollbar to move.
+    const advance = (event: WheelEvent) => {
+      if (!event.deltaY || event.ctrlKey || viewport.scrollHeight > viewport.clientHeight + 24 ||
+        loadingAll || pendingFind.current || useAppStore.getState().messagesLoading) return;
+      autoFill.current = 0;
+      if (event.deltaY < 0 && !olderPageFailed) requestOlderMessages();
+      if (event.deltaY > 0 && !newerPageFailed) requestNewerMessages();
+    };
+    viewport.addEventListener("wheel", advance, { passive: true });
+    return () => viewport.removeEventListener("wheel", advance);
+  }, [initialScrollDone, matchedOnly, viewMode, loadingAll, olderPageFailed, newerPageFailed, requestOlderMessages, requestNewerMessages]);
+  useEffect(() => {
+    if (!initialScrollDone || messagesLoading || loadingAll || matchedOnly || pendingFind.current ||
+      viewMode !== "messages" || targetState.status === "loading" || !messages.length) return;
+    const frame = requestAnimationFrame(() => {
+      const viewport = containerRef.current;
+      if (!viewport || viewport.clientHeight === 0) return;
+      if (viewport.scrollHeight > viewport.clientHeight + 24) {
+        autoFill.current = 0;
+        return;
+      }
+      if (autoFill.current >= 6) return;
+      autoFill.current++;
+      if (messagesHasMore && !olderPageFailed) requestOlderMessages();
+      else if (messagesHasNewer && !newerPageFailed) requestNewerMessages();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [initialScrollDone, messagesLoading, loadingAll, matchedOnly, viewMode, targetState.status, messages,
+    messagesHasMore, olderPageFailed, requestOlderMessages, messagesHasNewer, newerPageFailed, requestNewerMessages, reader.mode]);
+
   const handleScroll = useCallback(() => {
     if (!containerRef.current) return;
     const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
@@ -821,7 +1017,7 @@ export function MessagesPage() {
       }
     }
 
-    if (matchedOnly || targetState.status === "loading") return;
+    if (matchedOnly || pendingFind.current || loadingAll || !initialScrollDone || targetState.status === "loading") return;
 
     // Load older messages when scrolling near top
     const canScroll = scrollHeight > clientHeight + 24;
@@ -836,6 +1032,8 @@ export function MessagesPage() {
     }
   }, [
     matchedOnly,
+    loadingAll,
+    initialScrollDone,
     targetState.status,
     messagesHasMore,
     messagesHasNewer,
@@ -948,22 +1146,7 @@ export function MessagesPage() {
     };
   }, [loadedEnd, loadedStart, messages, messagesTotal]);
 
-  // Keep navigation targets aligned with the messages currently rendered in the DOM.
-  // Current-window anchors drive active-state detection and the sticky context card.
-  const userDots = useMemo(() => {
-    let userIndex = 0;
-    return displayedWindow.messages
-      .map((msg, index) => {
-        if (msg.role !== "user") return null;
-        return {
-          id: msg.uuid || `user-${displayedWindow.offset + index}`,
-          index: userIndex++,
-          preview: extractUserQuestionPreview(msg),
-          timestamp: msg.timestamp ? formatTime(msg.timestamp, timeZone) : null,
-        };
-      })
-      .filter(Boolean) as Array<{ id: string; index: number; preview: string; timestamp: string | null }>;
-  }, [displayedWindow, timeZone, t]);
+  const questionNumbers = useMemo(() => new Map(questionIndex.map((entry, i) => [entry.messageIndex, i])), [questionIndex]);
 
   const questionTocItems = useMemo(
     () => questionIndex.map((question, index) => ({
@@ -975,35 +1158,9 @@ export function MessagesPage() {
     [questionIndex, timeZone, t],
   );
 
-  const userMessageIds = useMemo(() => userDots.map((d) => d.id), [userDots]);
-  const activeUserMsgId = useActiveUserMessage(containerRef, userMessageIds);
-
-  // First user question in the currently loaded messages — used as a sticky
-  // context anchor at the top of the scroll area so you always know what the
-  // conversation is about, even after scrolling far down.
-  const firstUserAnchor = useMemo(() => {
-    return userDots.length > 0 ? userDots[0] : null;
-  }, [userDots]);
-  // When the anchor is near the top of the viewport the sticky banner would
-  // visually duplicate the message itself — hide it in that case.
-  const firstAnchorIsActive = firstUserAnchor !== null && activeUserMsgId === firstUserAnchor.id;
-
-  const handleDotClick = useCallback((id: string) => {
-    const viewport = containerRef.current;
-    if (!viewport) return;
-    const el = viewport.querySelector(`[data-user-msg-id="${id}"]`);
-    if (!el) {
-      // Fallback: jump to top so the user at least sees *something* happen
-      // when the target message is paginated out.
-      viewport.scrollTo({ top: 0, behavior: "smooth" });
-      return;
-    }
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    el.classList.add("ring-2", "ring-primary/40", "rounded-lg");
-    setTimeout(() => {
-      el.classList.remove("ring-2", "ring-primary/40", "rounded-lg");
-    }, 1200);
-  }, []);
+  const currentQuestion = currentQuestionAt(questionIndex, displayedWindow, firstVisible);
+  const activeQuestion = questionTocItems[currentQuestion];
+  const activeUserMsgId = activeQuestion?.id ?? null;
 
   const handleQuestionSelect = useCallback(async (messageId: string) => {
     if (useAppStore.getState().messagesLoading) return;
@@ -1012,7 +1169,10 @@ export function MessagesPage() {
 
     setViewMode("messages");
 
-    const pendingJump = jumpToMessageIndex(question.messageIndex);
+    const current = useAppStore.getState();
+    setReadingIndex(question.messageIndex);
+    const pendingJump = question.messageIndex >= current.loadedStart && question.messageIndex < current.loadedEnd
+      ? Promise.resolve() : jumpToMessageIndex(question.messageIndex);
     const generation = useAppStore.getState().messagesGeneration;
     await pendingJump;
     requestAnimationFrame(() => {
@@ -1022,7 +1182,7 @@ export function MessagesPage() {
           `[data-message-index="${question.messageIndex}"]`,
         );
         if (!element) return;
-        element.scrollIntoView({ behavior: "smooth", block: "center" });
+        element.scrollIntoView({ behavior: "smooth", block: "start" });
         element.classList.add("ring-2", "ring-primary/40", "rounded-lg");
         setTimeout(() => {
           element.classList.remove("ring-2", "ring-primary/40", "rounded-lg");
@@ -1114,7 +1274,7 @@ export function MessagesPage() {
 
   // Auto-scroll when new chat messages arrive
   useEffect(() => {
-    if (chatMessages.length > 0 || chatStreaming) {
+    if (!findOpen && !focus && (chatMessages.length > 0 || chatStreaming)) {
       requestAnimationFrame(() => {
         bottomRef.current?.scrollIntoView({ behavior: "smooth" });
       });
@@ -1167,6 +1327,9 @@ export function MessagesPage() {
   );
   const messageThread = (
     <MessageThread
+      mode={reader.mode}
+      questionNumbers={questionNumbers}
+      readingIndex={readingIndex}
       messages={displayedWindow.messages}
       source={source}
       showTimestamp={showTimestamp}
@@ -1179,6 +1342,7 @@ export function MessagesPage() {
       projectPath={chatProjectPath}
       viewportRef={containerRef}
       priorityMessageId={scrollToMessageId}
+      find={find}
       messageOffset={displayedWindow.offset}
     />
   );
@@ -1191,12 +1355,19 @@ export function MessagesPage() {
   );
 
   return (
-    <div className="message-workspace flex h-full min-h-0 flex-col relative overflow-hidden">
+    <div className="message-workspace flex h-full min-h-0 flex-col relative overflow-hidden"
+      data-focus={focus} data-mode={reader.mode} data-wrap={reader.wrap}
+      style={{
+        "--reading-size": reader.size + "px", "--reading-leading": reader.leading,
+        "--reading-code": reader.code + "px",
+        "--reading-width": { narrow: "42rem", medium: "54rem", wide: "68rem", full: "100%" }[reader.width],
+        "--reading-gap": { compact: "0.625rem", normal: "1.375rem", loose: "2rem" }[reader.spacing],
+      } as React.CSSProperties}>
       {/* Header */}
-      <div className="shrink-0 border-b border-border bg-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 sm:px-5">
+      <div className="reading-header shrink-0 border-b border-border bg-card px-4 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-1 items-center gap-2 min-w-0 basis-60">
           <div className="min-w-0">
-            <Breadcrumbs
+            {!focus && <Breadcrumbs
               items={[
                 projectId.startsWith("<codex-direct>/")
                   ? { label: t("Codex 直连对话"), to: "/direct-chat" }
@@ -1207,15 +1378,15 @@ export function MessagesPage() {
                 },
                 { label: resolvedSessionTitle || t("会话") },
               ]}
-            />
-            <p className="text-sm font-medium truncate">
+            />}
+            {focus && <p className="text-sm font-medium truncate">
               {resolvedSessionTitle}
-            </p>
-            <p className="text-xs text-muted-foreground flex items-center gap-1.5 flex-wrap">
+            </p>}
+            {!focus && <p className="text-xs text-muted-foreground flex items-center gap-1.5 flex-wrap">
               {messages.length < messagesTotal ? (
                 <button
                   onClick={handleLoadAll}
-                  disabled={!messagesHasMore && !loadingAll}
+                  disabled={!messagesHasMore && !messagesHasNewer && !loadingAll}
                   className="inline-flex items-center gap-1 rounded border border-border/60 bg-background/50 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-60"
                   title={loadingAll ? t("点击中止加载") : t("点击一次性加载全部历史消息")}
                 >
@@ -1237,24 +1408,52 @@ export function MessagesPage() {
                   />
                 </>
               )}
-            </p>
+            </p>}
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {viewMode === "messages" && questionTocItems.length > 0 && !matchedOnly && <button id="message-directory-toggle" className="toolbar-button" aria-expanded={!tocCollapsed} onClick={() => handleToggleToc(!tocCollapsed)}><ListTree className="h-3.5 w-3.5" />{t("目录 ·")}{questionTocItems.length}</button>}
-          <select aria-label={t("阅读视图")} value={viewMode} onChange={(event) => setViewMode(event.target.value as "messages" | "thread" | "trajectory")} className="toolbar-button pr-1">
-            <option value="messages">{t("消息")}</option><option value="thread">{t("提问汇总")}</option>{source === "codex" && <option value="trajectory">{t("轨迹")}</option>}
-          </select>
-          <ActionMenu label={t("显示")}>
-            <label><span>{t("消息时间")}</span><input type="checkbox" checked={showTimestamp} onChange={toggleTimestamp} /></label>
-            <label><span>{t("模型名称")}</span><input type="checkbox" checked={showModel} onChange={toggleModel} /></label>
-            <button onClick={() => { setAllExpandedPersist(true); setExpandVersion((v) => v + 1); }}><Rows3 className="h-4 w-4" />{t("展开全部消息")}</button>
-            <button onClick={() => { setAllExpandedPersist(false); setExpandVersion((v) => v + 1); }}><ChevronsUpDown className="h-4 w-4" />{t("折叠全部消息")}</button>
-            <div className="my-1 border-t border-border" />
-            <button onClick={() => setShowSplitPicker((v) => !v)}><Plus className="h-4 w-4" />{t("分屏查看其他会话")}</button>
-            {splitFilePaths.length > 0 && <button onClick={() => setSplitDirection((prev) => prev === "horizontal" ? "vertical" : "horizontal")}><Columns2 className="h-4 w-4" />{splitDirection === "horizontal" ? t("改为上下分屏") : t("改为左右分屏")}</button>}
-          </ActionMenu>
-          <ActionMenu label={t("详情")}>
+        <div className="reader-toolbar flex min-w-0 flex-wrap items-center gap-1">
+          {!focus && (
+            <div role="group" aria-label={t("阅读视图")} className="reader-views">
+              <button aria-pressed={viewMode === "messages"} onClick={() => setViewMode("messages")}>{t("消息")}</button>
+              <button aria-pressed={viewMode === "thread"} onClick={() => setViewMode("thread")}>{t("提问汇总")}</button>
+              {source === "codex" && <button aria-pressed={viewMode === "trajectory"} onClick={() => setViewMode("trajectory")}>{t("轨迹")}</button>}
+            </div>
+          )}
+          {viewMode === "messages" && <>
+            <button ref={findButton} className="reader-tool" aria-expanded={findOpen}
+              title={t("搜索当前对话 (Ctrl+F)")} aria-label={t("搜索当前对话")}
+              onClick={findOpen ? closeFind : openFind}>
+              <Search className="h-4 w-4" />
+            </button>
+            {questionTocItems.length > 0 && !matchedOnly && (
+              <button id="message-directory-toggle" className="reader-tool gap-1" aria-expanded={!tocCollapsed}
+                onClick={() => handleToggleToc(!tocCollapsed)} aria-label={t("提问目录")}
+                title={`${t("提问目录")} · ${questionTocItems.length}`}>
+                <ListTree className="h-4 w-4" />
+                <span className="text-[11px] tabular-nums">{questionTocItems.length}</span>
+              </button>
+            )}
+            <ReadingControls settings={reader} focus={focus} toggle={toggleFocus}
+              change={(next) => { rememberLayout(); setReader(next); }}>
+              {!focus && availableSplitSessions.length > 0 && (
+                <button className="reader-tool" aria-expanded={showSplitPicker}
+                  title={t("分屏查看其他会话")} aria-label={t("分屏查看其他会话")}
+                  onClick={() => setShowSplitPicker((value) => !value)}>
+                  <Columns2 className="h-4 w-4" />
+                </button>
+              )}
+            </ReadingControls>
+          </>}
+          {!focus && <>
+          <ActionMenu compact label={<Ellipsis className="h-4 w-4" />} title={t("更多操作")}>
+            {viewMode === "messages" && <>
+              <label><span>{t("消息时间")}</span><input type="checkbox" checked={showTimestamp} onChange={toggleTimestamp} /></label>
+              <label><span>{t("模型名称")}</span><input type="checkbox" checked={showModel} onChange={toggleModel} /></label>
+              <button onClick={() => { setAllExpandedPersist(true); setExpandVersion((v) => v + 1); }}><Rows3 className="h-4 w-4" />{t("展开全部消息")}</button>
+              <button onClick={() => { setAllExpandedPersist(false); setExpandVersion((v) => v + 1); }}><ChevronsUpDown className="h-4 w-4" />{t("折叠全部消息")}</button>
+              {splitFilePaths.length > 0 && <button onClick={() => setSplitDirection((prev) => prev === "horizontal" ? "vertical" : "horizontal")}><Columns2 className="h-4 w-4" />{splitDirection === "horizontal" ? t("改为上下分屏") : t("改为左右分屏")}</button>}
+              <div className="my-1 border-t border-border" />
+            </>}
             <p>{t("会话信息")}</p>
             {sourceSupportsStats(source) && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
             {resolvedSessionId && <button onClick={() => setEditingSession(true)}><Tag className="h-4 w-4" />{t("编辑标签和别名")}</button>}
@@ -1281,10 +1480,16 @@ export function MessagesPage() {
               title={t("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开")}
             ><Play className="h-3.5 w-3.5" />{t("IDE 会话，无法终端续聊")}</button>
           ) : null}
+          </>}
         </div>
       </div>
 
-      {showSplitPicker && availableSplitSessions.length > 0 && (
+      {findOpen && viewMode === "messages" && (
+        <SessionFindBar key={mainPaneId} source={source} filePath={filePath} total={messagesTotal}
+          inputRef={findInput} onSelect={selectFind} onClose={closeFind} jumpFailed={findFailed} />
+      )}
+
+      {showSplitPicker && !focus && viewMode === "messages" && availableSplitSessions.length > 0 && (
         <div className="mx-4 mt-2 rounded-lg border border-border bg-card shadow-sm max-w-md">
           <div className="px-3 py-2 text-xs text-muted-foreground border-b border-border">
             {t("选择要分屏查看的会话")}</div>
@@ -1412,7 +1617,7 @@ export function MessagesPage() {
         </div>
       )}
 
-      <ExpandAllProvider value={{ expanded: allExpanded, version: expandVersion }}>
+      <ExpandAllProvider value={expansion}>
         <div className="relative flex-1 min-h-0 flex min-w-0">
           {viewMode === "messages" && questionTocItems.length > 0 && !matchedOnly && !tocCollapsed && (
             <>
@@ -1442,8 +1647,8 @@ export function MessagesPage() {
           <div
             className={`gap-2 p-0 ${
               isSplitHorizontal
-                ? "flex min-h-full min-w-full w-max"
-                : "flex min-h-full min-w-0 flex-col"
+                ? "flex h-full min-w-full w-max"
+                : "flex h-full min-w-0 flex-col"
             }`}
           >
             <div
@@ -1458,12 +1663,30 @@ export function MessagesPage() {
                   : "border-border"
               } ${
                 splitFilePaths.length === 0
-                  ? "min-w-0 flex-1"
+                  ? "min-h-0 min-w-0 flex-1"
                   : isSplitHorizontal
                     ? "w-[min(70vw,64rem)] min-w-[28rem] shrink-0"
                     : "min-h-[28rem] max-h-[70vh] min-w-0 shrink-0"
               }`}
             >
+              {viewMode === "messages" && !matchedOnly && questionTocItems.length > 0 && (
+                <nav aria-label={t("问答导航")} className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/20 px-3 py-1 text-xs text-muted-foreground">
+                  <button className="reading-step" disabled={messagesLoading || currentQuestion <= 0}
+                    onClick={() => handleQuestionSelect(questionTocItems[currentQuestion - 1].id)}>
+                    <ArrowUp className="h-3.5 w-3.5" />{t("上一问")}
+                  </button>
+                  <button className="flex min-w-0 flex-1 items-center justify-center gap-2 py-1 hover:text-primary"
+                    title={activeQuestion?.preview} disabled={!activeQuestion || messagesLoading}
+                    onClick={() => handleQuestionSelect(activeQuestion.id)}>
+                    <span className="shrink-0 tabular-nums text-primary">{currentQuestion + 1} / {questionTocItems.length}</span>
+                    <span className="truncate">{activeQuestion?.preview}</span>
+                  </button>
+                  <button className="reading-step" disabled={messagesLoading || currentQuestion + 1 >= questionTocItems.length}
+                    onClick={() => handleQuestionSelect(questionTocItems[currentQuestion + 1].id)}>
+                    {t("下一问")}<ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                </nav>
+              )}
               {viewMode === "trajectory" ? (
                 <div
                   className="flex-1 min-h-0 overflow-y-auto overscroll-contain"
@@ -1488,27 +1711,6 @@ export function MessagesPage() {
                   viewportClassName="h-full"
                   hideTrack={showJumpControls}
                 >
-                {viewMode === "messages" && firstUserAnchor && (
-                  <button
-                    type="button"
-                    onClick={() => handleDotClick(firstUserAnchor.id)}
-                    title={firstUserAnchor.preview}
-                    className={`sticky top-0 z-30 flex w-full items-center gap-2 border-b border-border/70 bg-card/95 px-4 py-2 text-left text-xs backdrop-blur supports-[backdrop-filter]:bg-card/80 transition-opacity hover:bg-accent/50 ${
-                      firstAnchorIsActive ? "opacity-0 pointer-events-none" : "opacity-100"
-                    }`}
-                  >
-                    <span className="inline-flex h-5 min-w-[1.25rem] items-center justify-center rounded-full bg-primary/15 px-1.5 font-mono text-[10px] text-primary">
-                      {t("首问")}</span>
-                    <span className="min-w-0 flex-1 truncate text-foreground">
-                      {firstUserAnchor.preview}
-                    </span>
-                    {firstUserAnchor.timestamp && (
-                      <span className="shrink-0 text-[10px] text-muted-foreground">
-                        {firstUserAnchor.timestamp}
-                      </span>
-                    )}
-                  </button>
-                )}
                 {viewMode === "messages" && messagesHasMore && messages.length > 0 && !matchedOnly && (
                   <div className="flex justify-center px-4 pt-4">
                     <button
@@ -1552,7 +1754,14 @@ export function MessagesPage() {
                 ) : (
                   measuredMessageThread
                 )}
-                {viewMode === "messages" && !messagesLoading && messages.length > 0 && chatMessages.length === 0 && !chatStreaming && (
+                {viewMode === "messages" && messagesHasNewer && !matchedOnly && (
+                  <div className="py-3 text-center">
+                    <button className="toolbar-button" disabled={messagesLoading} onClick={requestNewerMessages}>
+                      {t("加载更新的消息")}
+                    </button>
+                  </div>
+                )}
+                {viewMode === "messages" && !messagesHasNewer && !messagesLoading && messages.length > 0 && chatMessages.length === 0 && !chatStreaming && (
                   <div className="text-center py-4 text-xs text-muted-foreground">
                     {t("— 会话结束 —")}</div>
                 )}
@@ -1593,6 +1802,7 @@ export function MessagesPage() {
 
             {splitFilePaths.map((splitPath) => (
               <SplitSessionPane
+                mode={reader.mode}
                 key={splitPath}
                 source={source}
                 filePath={splitPath}
@@ -1614,7 +1824,7 @@ export function MessagesPage() {
       {resolvedSessionId && cliAvailable && viewMode === "messages" && (
         // Always docked, aligned with the message column — the same composer
         // a new conversation continues in after it leaves /chat.
-        <div className="shrink-0 border-t border-border bg-card">
+        <div className="reading-composer shrink-0 border-t border-border bg-card">
           <div className="mx-auto w-full max-w-4xl">
             <ChatInput
               ref={chatInputRef}
@@ -1632,7 +1842,7 @@ export function MessagesPage() {
       {resolvedSessionId && cliAvailable && viewMode === "messages" && (
         <SelectionReplyButton
           scopeRef={containerRef}
-          disabled={chatStreaming}
+          disabled={chatStreaming || focus}
           onReply={(text) => { requestAnimationFrame(() => chatInputRef.current?.insertQuote(text)); }}
         />
       )}
@@ -1670,9 +1880,9 @@ export function MessagesPage() {
             <ArrowUp className="w-4 h-4" />
           </button>
         )}
-        {showScrollDown && (
+        {(showScrollDown || (viewMode === "messages" && messagesHasNewer && !matchedOnly)) && (
           <button
-            onClick={scrollToBottom}
+            onClick={messagesHasNewer && !matchedOnly ? () => handleJumpToPercent(100) : scrollToBottom}
             className="p-2.5 rounded-full bg-primary text-primary-foreground shadow-lg hover:bg-primary/90 transition-all hover:scale-105"
             title={t("跳转到底部")}
           >
@@ -1703,6 +1913,7 @@ export function MessagesPage() {
 }
 
 function SplitSessionPane({
+  mode,
   source,
   filePath,
   showTimestamp,
@@ -1713,6 +1924,7 @@ function SplitSessionPane({
   splitDirection,
   onClose,
 }: {
+  mode: ReadingMode;
   source: SessionSource;
   filePath: string;
   showTimestamp: boolean;
@@ -1955,6 +2167,7 @@ function SplitSessionPane({
           <div className="px-4 py-6 text-sm text-destructive">{error}</div>
         ) : (
           <MessageThread
+            mode={mode}
             messages={messages}
             source={source}
             showTimestamp={showTimestamp}
@@ -2001,7 +2214,7 @@ function SplitSessionPane({
       </ScrollArea>
 
       {resolvedSessionId && cliAvailable && (
-        <div className="shrink-0 border-t border-border">
+        <div className="reading-composer shrink-0 border-t border-border">
           <ChatInput
             paneId={paneId}
             onSend={handleSendChat}
@@ -2066,52 +2279,3 @@ const ChatMessagesBlock = memo(function ChatMessagesBlock({
   prevProps.source === nextProps.source &&
   prevProps.onSubmitAnswers === nextProps.onSubmitAnswers
 ));
-
-function extractUserQuestionPreview(message: DisplayMessage) {
-  const text = message.content
-    .filter((block): block is { type: "text"; text: string } => block.type === "text")
-    .map((block) => block.text)
-    .join("\n");
-
-  const normalized = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !/^(```|~~~)/.test(line))
-    .map((line) =>
-      line
-        .replace(/^#{1,6}\s+/, "")
-        .replace(/^>\s+/, "")
-        .replace(/^[-*+]\s+/, "")
-        .replace(/^\d+\.\s+/, "")
-        .replace(/^\[[ xX]\]\s+/, "")
-        .replace(/\s+/g, " ")
-        .trim()
-    )
-    .filter(Boolean)
-    .join(" ")
-    .trim();
-
-  if (!normalized) {
-    return t("（用户消息）");
-  }
-
-  const sentenceEndChars = new Set(["。", "！", "？", "!", "?", "；", ";", "…"]);
-
-  for (let i = 0; i < normalized.length; i += 1) {
-    const current = normalized[i];
-    if (sentenceEndChars.has(current)) {
-      return normalized.slice(0, i + 1).trim();
-    }
-
-    if (current === ".") {
-      const prev = normalized[i - 1] ?? "";
-      const next = normalized[i + 1] ?? "";
-      const isDecimalPoint = /\d/.test(prev) && /\d/.test(next);
-      if (!isDecimalPoint && (!next || /\s/.test(next))) {
-        return normalized.slice(0, i + 1).trim();
-      }
-    }
-  }
-
-  return normalized.length > 48 ? `${normalized.slice(0, 48).trim()}...` : normalized;
-}

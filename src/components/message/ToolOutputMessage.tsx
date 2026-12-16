@@ -5,6 +5,7 @@ import type { DisplayMessage } from "../../types";
 import { Terminal, ChevronDown, ChevronRight, Code, FileText, Copy, Check } from "lucide-react";
 import { formatTime, stripAnsi } from "./utils";
 import { MarkdownContent } from "./MarkdownContent";
+import { useFindRow } from "./FindHighlight";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { useAppStore } from "../../stores/appStore";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
@@ -160,6 +161,7 @@ export const ToolOutputMessage = memo(function ToolOutputMessage({
 }: Props) {
   useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
+  const highlight = useFindRow();
   const isThreadLayout = layout === "thread";
 
   return (
@@ -178,6 +180,8 @@ export const ToolOutputMessage = memo(function ToolOutputMessage({
 
         {/* 输出块 */}
         {message.content.map((block, i) => {
+          const match = highlight?.(block, i);
+          if (match) return match;
           if (block.type === "function_call_output") {
             const output = stripAnsi(block.output);
             return <MemoizedOutputBlock key={i} content={output} compact={isThreadLayout} />;

@@ -3,13 +3,17 @@ interface MessageLoadingState {
   selectedFilePath: string | null;
   messagesGeneration: number;
   messagesHasMore: boolean;
+  messagesHasNewer: boolean;
   messagesLoading: boolean;
   loadedStart: number;
+  loadedEnd: number;
+  messagesTotal: number;
   loadMoreMessages: () => Promise<void>;
+  loadNewerMessages: () => Promise<void>;
 }
 
-/** Load older pages only for the window that was active when the user asked. */
-export async function loadAllOlderMessages(
+/** Load both sides of the initial window, even after resuming mid-session. */
+export async function loadAllMessages(
   getState: () => MessageLoadingState,
   signal: AbortSignal,
 ) {
@@ -19,16 +23,18 @@ export async function loadAllOlderMessages(
     state.source === initial.source && state.selectedFilePath === initial.selectedFilePath &&
     state.messagesGeneration === initial.messagesGeneration;
 
-  for (let page = 0; page < 500; page += 1) {
+  while (true) {
     const state = getState();
     if (!isCurrent(state)) return;
     if (state.messagesLoading) {
       await new Promise((resolve) => setTimeout(resolve, 80));
       continue;
     }
-    if (!state.messagesHasMore) return;
-    await state.loadMoreMessages();
+    const older = state.messagesHasMore;
+    if (!older && (!state.messagesHasNewer || state.loadedEnd >= initial.messagesTotal)) return;
+    if (older) await state.loadMoreMessages();
+    else await state.loadNewerMessages();
     const after = getState();
-    if (!isCurrent(after) || after.loadedStart >= state.loadedStart) return;
+    if (!isCurrent(after) || (older ? after.loadedStart >= state.loadedStart : after.loadedEnd <= state.loadedEnd)) return;
   }
 }

@@ -219,7 +219,7 @@ pub fn parse_all_messages_for_search(path: &Path) -> Result<Vec<DisplayMessage>,
     parse_all_messages_uncached(path)
 }
 
-fn parse_all_messages_uncached(path: &Path) -> Result<Vec<DisplayMessage>, String> {
+pub(crate) fn parse_all_messages_uncached(path: &Path) -> Result<Vec<DisplayMessage>, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open file: {}", e))?;
     let reader = BufReader::new(file);
     let mut messages: Vec<DisplayMessage> = Vec::new();

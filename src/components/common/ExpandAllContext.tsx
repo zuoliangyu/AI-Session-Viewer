@@ -32,18 +32,15 @@ export function useExpandAllControl(
   // wins on first paint). Otherwise each block keeps its hard-coded default.
   const initial = followGlobal && ctx ? ctx.expanded : defaultExpanded;
   const [expanded, setExpanded] = useState(initial);
-  const skipFirstSyncRef = useRef(true);
+  const lastVersion = useRef(ctx?.version);
 
   // Sync to the global expand/collapse state only when the user explicitly
   // toggles it (version bumps). The first effect run at mount is a no-op so
   // blocks like thinking can keep their own defaultExpanded=false even when
   // the surrounding page starts in the "all expanded" state.
   useEffect(() => {
-    if (skipFirstSyncRef.current) {
-      skipFirstSyncRef.current = false;
-      return;
-    }
-    if (!ctx) return;
+    if (!ctx || lastVersion.current === ctx.version) return;
+    lastVersion.current = ctx.version;
     setExpanded(ctx.expanded);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ctx?.version]);

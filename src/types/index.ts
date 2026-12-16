@@ -116,6 +116,12 @@ export interface DisplayMessage {
   content: DisplayContentBlock[];
 }
 
+export interface SessionBlockMatch {
+  messageIndex: number;
+  blockIndex: number;
+  count: number;
+}
+
 /** Session-wide navigation metadata for a user question. */
 export interface QuestionIndexEntry {
   messageIndex: number;

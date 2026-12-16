@@ -1,12 +1,13 @@
 import { t, getDateLocale } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { ActionMenu } from "../common/ActionMenu";
+import { SessionCard, type SessionAction } from "./SessionCard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAppStore } from "../../stores/appStore";
 import {
   MessageSquare,
+  Check,
   Clock,
   GitBranch,
   Play,
@@ -204,6 +205,67 @@ export function SessionsPage() {
     } else {
       await handleCopyCommand(e, sessionId, filePath);
     }
+  };
+
+  const sessionActions = (session: SessionIndexEntry): SessionAction[] => {
+    const { sessionId, filePath } = session;
+    const starred = isBookmarked(sessionId);
+    const copied = copiedId === sessionId;
+    const actions: SessionAction[] = [
+      {
+        label: starred ? t("取消收藏") : t("收藏会话"), icon: Star, quick: true, pressed: starred,
+        run: () => {
+          if (starred) {
+            const bookmark = bookmarks.find((item) => item.sessionId === sessionId && item.messageId === null);
+            if (bookmark) removeBookmark(bookmark.id);
+          } else {
+            addBookmark({
+              source, projectId, sessionId, filePath, messageId: null, preview: "",
+              sessionTitle: sessionFilenameBase(session), projectName: project?.shortName || projectId,
+            });
+          }
+        },
+      },
+      { label: t("编辑标签和别名"), icon: Tag, quick: true, run: () => setEditingSession(sessionId) },
+      {
+        label: t("导出会话"), icon: Download, quick: true,
+        run: (event) => setExportMenu({ session, rect: event.currentTarget.getBoundingClientRect() }),
+      },
+    ];
+    if (canResume(session)) {
+      const hint = source === "antigravity" && antigravityGeminiDir(filePath)
+        ? "\n" + t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY") : "";
+      if (USE_TAURI_TRANSPORT) actions.push({
+        label: t("终端续聊"), title: t("在终端中恢复此会话") + hint, icon: Play, quick: true,
+        run: (event) => handleResume(event, sessionId, session.projectPath || session.cwd || project?.displayPath || null, filePath),
+      });
+      actions.push({
+        label: copied ? t("已复制") : t("复制命令"), title: t("复制恢复命令") + hint,
+        icon: copied ? Check : Copy, quick: !USE_TAURI_TRANSPORT,
+        run: (event) => handleCopyCommand(event, sessionId, filePath),
+      });
+    }
+    if (source === "codex") actions.push({
+      label: t("克隆到其他 Provider"), title: t("克隆到其他 Provider（非破坏式）"),
+      icon: CopyPlus, run: () => setCloningSession(session),
+    });
+    if (source === "claude") actions.push({
+      label: t("修复 thinking 块"), title: t("切换供应商后续聊报 thinking 相关 400 错误时使用"),
+      icon: Wrench, run: () => setRepairingSession(session),
+    });
+    if (isIdeSession(session)) actions.push(
+      { label: t("IDE 会话，无法终端续聊"), icon: Play, title: t("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开") },
+      { label: t("IDE 会话，请在 IDE 中删除"), icon: Trash2, title: t("这是 Antigravity IDE 创建的会话，只能在 Antigravity IDE 中删除") },
+    );
+    if (canDeleteSession(session)) actions.push({
+      label: t("删除会话"), icon: Trash2, destructive: true,
+      run: () => {
+        setDeleteTarget(filePath);
+        setDeleteTargetSessionId(sessionId);
+        setDeleteError(null);
+      },
+    });
+    return actions;
   };
 
   const toggleTagFilter = (tag: string) => {
@@ -484,38 +546,30 @@ export function SessionsPage() {
             >
             <div className={"grid gap-3 " + (sessionView === "grid" ? "session-card-grid" : "")} style={{ gridTemplateColumns: "repeat(" + cols + ", minmax(0, 1fr))" }}>
             {sessionRows[virtualRow.index].map((session) => (
-            <div
+            <SessionCard
               key={session.filePath}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(event) => { if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); event.currentTarget.click(); } }}
-              onClick={() => {
-                if (selectMode) {
-                  toggleSelected(session.filePath);
-                  return;
-                }
-                navigate(
-                  `/projects/${encodeURIComponent(projectId)}/session/${encodeURIComponent(session.filePath)}`
-                );
+              title={sessionFilenameBase(session) || t("（无标题）")}
+              selecting={selectMode}
+              selected={selected.has(session.filePath)}
+              actions={selectMode ? [] : sessionActions(session)}
+              onOpen={() => {
+                if (selectMode) toggleSelected(session.filePath);
+                else navigate(`/projects/${encodeURIComponent(projectId)}/session/${encodeURIComponent(session.filePath)}`);
               }}
-              className={`session-card relative bg-card border rounded-lg p-3 hover:border-primary/50 hover:bg-accent/30 transition-colors cursor-pointer group ${
-                selected.has(session.filePath)
-                  ? "border-primary bg-primary/5"
-                  : "border-border"
-              }`}
             >
-              <div className="session-card-content flex flex-col items-stretch justify-between gap-3 xl:flex-row xl:items-center">
+              <div className="session-card-content flex h-full items-start gap-3">
                 <input
                   type="checkbox"
+                  aria-label={sessionFilenameBase(session)}
                   checked={selected.has(session.filePath)}
                   onChange={() => toggleSelected(session.filePath)}
                   onClick={(e) => e.stopPropagation()}
-                  className={`accent-primary w-4 h-4 shrink-0 ${selectMode ? "" : "hidden"}`}
+                  className={`relative accent-primary w-4 h-4 shrink-0 ${selectMode ? "" : "hidden"}`}
                 />
-                <div className="min-w-0 flex-1">
+                <div className="flex h-full min-w-0 flex-1 flex-col">
                   {/* Tags */}
                   {session.tags && session.tags.length > 0 && (
-                    <div className="flex items-center gap-1.5 mb-1.5">
+                    <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                       {session.tags.map((tag) => (
                         <span
                           key={tag}
@@ -539,12 +593,13 @@ export function SessionsPage() {
                         {session.firstPrompt}
                       </p>
                     )}
-                  <div className="flex items-center gap-4 mt-2 text-xs text-muted-foreground flex-wrap">
+                  <div className="session-metadata mt-auto flex items-center gap-x-3 gap-y-1 pt-2 text-xs text-muted-foreground">
                     {session.messageCount != null && (
                       <span className="flex items-center gap-1">
                         <MessageSquare className="w-3 h-3" />
                         {session.messageCount} {t("条消息")}</span>
                     )}
+                    <div className="session-secondary">
                     {session.gitBranch && (
                       <span className="flex items-center gap-1">
                         <GitBranch className="w-3 h-3" />
@@ -567,156 +622,11 @@ export function SessionsPage() {
                         {session.modelProvider}
                       </span>
                     )}
+                    </div>
                   </div>
                 </div>
-                <div className={"session-card-menu " + (selectMode ? "hidden" : "")} onClick={(event) => event.stopPropagation()}>
-                  <ActionMenu label={t("操作")}>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const bookmarked = isBookmarked(session.sessionId);
-                      if (bookmarked) {
-                        const bm = bookmarks.find(
-                          (b) => b.sessionId === session.sessionId && b.messageId === null
-                        );
-                        if (bm) removeBookmark(bm.id);
-                      } else {
-                        addBookmark({
-                          source,
-                          projectId: projectId,
-                          sessionId: session.sessionId,
-                          filePath: session.filePath,
-                          messageId: null,
-                          preview: "",
-                          sessionTitle: session.alias || session.threadName || session.firstPrompt || session.sessionId,
-                          projectName: project?.shortName || projectId,
-                        });
-                      }
-                    }}
-                    className={`p-1.5 text-xs rounded-md transition-colors ${
-                      isBookmarked(session.sessionId)
-                        ? "text-warning"
-                        : "text-muted-foreground hover:text-warning"
-                    }`}
-                    title={isBookmarked(session.sessionId) ? t("取消收藏") : t("收藏会话")}
-                  >
-                    <Star className={`w-3.5 h-3.5 ${isBookmarked(session.sessionId) ? "fill-current" : ""}`} />{isBookmarked(session.sessionId) ? t("取消收藏") : t("收藏会话")}
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setEditingSession(session.sessionId);
-                    }}
-                    className="p-1.5 text-xs text-muted-foreground rounded-md hover:bg-accent hover:text-foreground transition-colors"
-                    title={t("编辑标签和别名")}
-                  >
-                    <Tag className="w-3.5 h-3.5" />{t("编辑标签和别名")}</button>
-                  {source === "codex" && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setCloningSession(session);
-                      }}
-                      className="p-1.5 text-xs text-muted-foreground rounded-md hover:bg-accent hover:text-foreground transition-colors"
-                      title={t("克隆到其他 Provider（非破坏式）")}
-                    >
-                      <CopyPlus className="w-3.5 h-3.5" />{t("克隆到其他 Provider")}</button>
-                  )}
-                  {source === "claude" && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setRepairingSession(session);
-                      }}
-                      className="p-1.5 text-xs text-muted-foreground rounded-md hover:bg-accent hover:text-foreground transition-colors"
-                      title={t("切换供应商后续聊报 thinking 相关 400 错误时使用")}
-                    >
-                      <Wrench className="w-3.5 h-3.5" />{t("修复 thinking 块")}</button>
-                  )}
-                  {canResume(session) && (
-                    <button
-                      onClick={(e) =>
-                        handleResume(
-                          e,
-                          session.sessionId,
-                          session.projectPath || session.cwd || project?.displayPath || null,
-                          session.filePath
-                        )
-                      }
-                      className="px-3 py-1.5 text-xs bg-primary text-primary-foreground rounded-md hover:bg-primary/90 flex items-center gap-1"
-                      title={
-                        (USE_TAURI_TRANSPORT ? t("在终端中恢复此会话") : t("复制恢复命令")) +
-                        (source === "antigravity" && antigravityGeminiDir(session.filePath)
-                          ? "\n" + t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY")
-                          : "")
-                      }
-                    >
-                      {USE_TAURI_TRANSPORT ? (
-                        <><Play className="w-3 h-3" />{t("终端续聊")}</>
-                      ) : (
-                        <>{copiedId === session.sessionId ? t("已复制") : <><Copy className="w-3 h-3" />{t("复制命令")}</>}</>
-                      )}
-                    </button>
-                  )}
-                  {USE_TAURI_TRANSPORT && canResume(session) && (
-                    <button
-                      onClick={(e) => handleCopyCommand(e, session.sessionId, session.filePath)}
-                      className="px-3 py-1.5 text-xs border border-border text-muted-foreground rounded-md hover:bg-accent hover:text-foreground flex items-center gap-1"
-                      title={t("复制恢复命令")}
-                    >
-                      {copiedId === session.sessionId ? (
-                        <>{t("已复制")}</>
-                      ) : (
-                        <><Copy className="w-3 h-3" />{t("复制命令")}</>
-                      )}
-                    </button>
-                  )}
-                  {isIdeSession(session) && (
-                    <button
-                      type="button"
-                      disabled
-                      aria-disabled="true"
-                      className="px-3 py-1.5 text-xs border border-border text-muted-foreground/60 rounded-md flex items-center gap-1 cursor-not-allowed"
-                      title={t("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开")}
-                    >
-                      <Play className="w-3 h-3" />{t("IDE 会话，无法终端续聊")}</button>
-                  )}
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setExportMenu({ session, rect: e.currentTarget.getBoundingClientRect() });
-                    }}
-                    className="p-1.5 text-xs text-muted-foreground rounded-md hover:bg-accent hover:text-foreground transition-colors"
-                    title={t("导出此会话")}
-                  >
-                    <Download className="w-3.5 h-3.5" />{t("导出会话")}</button>
-                  {canDeleteSession(session) && (
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setDeleteTarget(session.filePath);
-                      setDeleteTargetSessionId(session.sessionId);
-                      setDeleteError(null);
-                    }}
-                    className="p-1.5 text-xs text-muted-foreground rounded-md hover:bg-destructive/10 hover:text-destructive transition-colors"
-                    title={t("删除此会话")}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />{t("删除会话")}</button>
-                  )}
-                  {isIdeSession(session) && (
-                    <button
-                      type="button"
-                      disabled
-                      aria-disabled="true"
-                      className="p-1.5 text-xs text-muted-foreground/60 rounded-md cursor-not-allowed"
-                      title={t("这是 Antigravity IDE 创建的会话，只能在 Antigravity IDE 中删除")}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />{t("IDE 会话，请在 IDE 中删除")}</button>
-                  )}
-                  </ActionMenu>
-                </div>
               </div>
-            </div>
+            </SessionCard>
             ))}
             </div>
             </div>

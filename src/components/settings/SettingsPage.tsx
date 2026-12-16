@@ -116,8 +116,8 @@ export function SettingsPage() {
           <h3 className="font-medium mb-1.5">{t("会话列表")}</h3>
           <ul className="list-disc list-inside space-y-1 text-muted-foreground">
             <li>{t("点击卡片查看消息详情")}</li>
-            <li>{t("卡片“操作”菜单提供收藏、标签编辑、续聊命令、导出和删除")}</li>
-            <li>{t("会话页底部可直接继续对话；新建对话回复完成后会自动转到对应会话页；“详情”中可打开终端或复制续聊命令")}</li>
+            <li>{t("悬停或聚焦会话卡片可显示快捷操作，右键或按 Shift+F10 查看全部操作")}</li>
+            <li>{t("在会话页底部继续对话，或从“更多操作”打开终端或复制续聊命令。新对话首次回复完成后会自动打开会话页")}</li>
             <li>{t("标签筛选快速定位会话")}</li>
           </ul>
         </section>
@@ -125,7 +125,7 @@ export function SettingsPage() {
           <h3 className="font-medium mb-1.5">{t("消息详情")}</h3>
           <ul className="list-disc list-inside space-y-1 text-muted-foreground">
             <li>{t("向上滚动自动加载更早消息")}</li>
-            <li>{t("顶栏“显示”菜单可切换时间戳 / 模型显示")}</li>
+            <li>{t("在 Aa 中调整阅读模式与排版，在“更多操作”中切换时间戳和模型名称")}</li>
             <li>{t("右侧位置条标出每个提问，点击或拖动即可跳转")}</li>
           </ul>
         </section>

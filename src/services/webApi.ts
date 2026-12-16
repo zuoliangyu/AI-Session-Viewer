@@ -7,6 +7,7 @@ import type {
   RangeMessages,
   Trajectory,
   QuestionIndexEntry,
+  SessionBlockMatch,
   MessageLocation,
   SearchResult,
   TokenUsageSummary,
@@ -297,6 +298,15 @@ export async function getQuestionIndex(
   filePath: string,
 ): Promise<QuestionIndexEntry[]> {
   return apiFetch("/api/messages/questions", { source, filePath });
+}
+
+export async function findInSession(
+  source: string,
+  filePath: string,
+  query: string,
+  includeDetails: boolean,
+): Promise<SessionBlockMatch[]> {
+  return apiPost("/api/messages/find", { source, filePath, query, includeDetails });
 }
 
 export async function getMessageLocation(

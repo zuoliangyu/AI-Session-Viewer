@@ -4,11 +4,14 @@ import { Children, isValidElement, memo, useEffect, useMemo, useState, type Mous
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { SyntaxHighlighter } from "../common/SyntaxHighlighter";
+import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { decorateMatches } from "../../services/markdownFind";
 import { cleanMessageText, wrapAsciiArt } from "./utils";
 import { openMarkdownExternalLink, safeMarkdownHref } from "../../services/markdownLinks";
 
 interface MarkdownContentProps {
   content: string;
+  marks?: { offsets: number[]; active?: number; length: number };
   className?: string;
 }
 
@@ -37,99 +40,51 @@ function shouldDeferHighlight(code: string): boolean {
   );
 }
 
-function DeferredCodeBlock({
-  code,
-  language,
-}: {
-  code: string;
-  language: string;
-}) {
+function DeferredCodeBlock({ code, language }: { code: string; language: string }) {
   const { t } = useTranslation();
-  const deferredByDefault = shouldDeferHighlight(code);
-  const [highlightEnabled, setHighlightEnabled] = useState(!deferredByDefault);
-  const lineCount = useMemo(() => getLineCount(code), [code]);
-
+  const { copied, copy } = useCopyFeedback();
+  const lines = useMemo(() => getLineCount(code), [code]);
+  const long = lines > 24 || code.length > 2000;
+  const defer = shouldDeferHighlight(code);
+  const [expanded, setExpanded] = useState(!long);
+  const [highlight, setHighlight] = useState(!defer);
   useEffect(() => {
-    setHighlightEnabled(!deferredByDefault);
-  }, [code, deferredByDefault]);
-
-  if (!highlightEnabled) {
-    return (
-      <div
-        data-asv-code-block="true"
-        className="overflow-hidden rounded-md border border-border bg-muted/20"
-      >
-        <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
-          <span className="truncate">
-            {language} · {t("{{v0}} 行 · {{v1}} 字符", { v0: lineCount, v1: code.length })}</span>
-          <button
-            type="button"
-            onClick={() => setHighlightEnabled(true)}
-            className="shrink-0 rounded border border-border px-2 py-1 text-[11px] text-foreground transition-colors hover:bg-accent"
-          >
-            {t("启用高亮")}</button>
-        </div>
-        <pre className="max-h-[32rem] overflow-auto p-3 text-xs font-mono whitespace-pre-wrap break-words text-foreground">
-          {code}
-        </pre>
-      </div>
-    );
-  }
-
+    setExpanded(!long);
+    setHighlight(!defer);
+  }, [code, long, defer]);
   return (
-    <div data-asv-code-block="true">
-      <SyntaxHighlighter
-        language={language}
-        PreTag="div"
-        className="rounded text-[11px] !mt-1.5 !mb-1.5"
-      >
-        {code}
-      </SyntaxHighlighter>
+    <div data-asv-code-block="true" className="not-prose my-3 overflow-hidden rounded-lg border border-border">
+      <div className="flex flex-wrap items-center gap-3 bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+        <span className="mr-auto">{language} · {t("{{n}} 行", { n: lines })}</span>
+        {long && <button aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+          {expanded ? t("折叠代码") : t("展开代码")}
+        </button>}
+        {expanded && !highlight && language !== "text" &&
+          <button onClick={() => setHighlight(true)}>{t("启用高亮")}</button>}
+        <button className="hover:text-primary" onClick={() => void copy(code)}>
+          {copied ? t("已复制") : t("复制")}
+        </button>
+      </div>
+      {expanded && (highlight && language !== "text" ? (
+        <SyntaxHighlighter language={language} PreTag="div" className="reader-code !m-0">
+          {code}
+        </SyntaxHighlighter>
+      ) : (
+        <pre className="reader-code m-0 max-h-[32rem] overflow-auto p-3 font-mono text-foreground">{code}</pre>
+      ))}
     </div>
   );
 }
 
-function MarkdownCode({
-  className,
-  children,
-}: {
-  className?: string;
-  children?: ReactNode;
-}) {
-  useTranslation();
-  const match = /language-(\w+)/.exec(className || "");
-  const codeStr = String(children).replace(/\n$/, "");
-
-  if (match) {
-    return <DeferredCodeBlock code={codeStr} language={match[1]} />;
-  }
-
-  return (
-    <code className="bg-muted px-1 py-0.5 rounded text-[11px] font-mono">
-      {children}
-    </code>
-  );
+function MarkdownCode({ children }: { children?: ReactNode }) {
+  return <code className="rounded bg-muted px-1 py-0.5 font-mono">{children}</code>;
 }
 
 function MarkdownPre({ children }: { children?: ReactNode }) {
-  useTranslation();
-  const childArray = Children.toArray(children);
-  const onlyChild = childArray.length === 1 ? childArray[0] : null;
-  const childProps = onlyChild && isValidElement(onlyChild)
-    ? onlyChild.props as { ["data-asv-code-block"]?: string }
-    : null;
-
-  if (childProps?.["data-asv-code-block"]) {
-    return <div className="not-prose my-1.5">{onlyChild}</div>;
-  }
-
-  return (
-    <div className="not-prose my-1.5">
-      <pre className="rounded-md bg-muted border border-border p-3 text-xs font-mono overflow-x-auto [&>code]:bg-transparent [&>code]:p-0 [&>code]:rounded-none">
-        {children}
-      </pre>
-    </div>
-  );
+  const child = Children.toArray(children)[0];
+  if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return <pre>{children}</pre>;
+  const language = /language-([^\s]+)/.exec(child.props.className ?? "")?.[1] ?? "text";
+  return <DeferredCodeBlock code={String(child.props.children ?? "").replace(/\n$/, "")} language={language} />;
 }
 
 function MarkdownLink({ href, title, children }: { href?: string; title?: string; children?: ReactNode }) {
@@ -182,11 +137,11 @@ const MARKDOWN_COMPONENTS = {
   },
 };
 
-export const MarkdownContent = memo(function MarkdownContent({ content, className }: MarkdownContentProps) {
+export const MarkdownContent = memo(function MarkdownContent({ content, className, marks }: MarkdownContentProps) {
   const { t } = useTranslation();
   const normalizedContent = useMemo(
-    () => wrapAsciiArt(cleanMessageText(content)),
-    [content]
+    () => marks ? content : wrapAsciiArt(cleanMessageText(content)),
+    [content, marks]
   );
   const oversizedMarkdown = useMemo(
     () => shouldStartInPlainText(normalizedContent),
@@ -198,7 +153,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content, classNam
     setRenderMarkdown(!oversizedMarkdown);
   }, [normalizedContent, oversizedMarkdown]);
 
-  if (!renderMarkdown) {
+  if (!renderMarkdown && !marks) {
     return (
       <div className={className ?? DEFAULT_CLASS_NAME}>
         <div className="not-prose overflow-hidden rounded-md border border-border bg-muted/20">
@@ -224,6 +179,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content, classNam
     <div className={className ?? DEFAULT_CLASS_NAME}>
       <ReactMarkdown
         remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+        rehypePlugins={marks ? [decorateMatches(content, marks.offsets, marks.length, marks.active)] : undefined}
         components={MARKDOWN_COMPONENTS}
       >
         {normalizedContent}
@@ -232,5 +188,6 @@ export const MarkdownContent = memo(function MarkdownContent({ content, classNam
   );
 }, (prevProps, nextProps) => (
   prevProps.content === nextProps.content &&
+  prevProps.marks === nextProps.marks &&
   prevProps.className === nextProps.className
 ));

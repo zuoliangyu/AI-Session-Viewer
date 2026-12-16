@@ -55,7 +55,9 @@ Pagination and jumps validate both session and window identity before applying r
 
 Markdown, syntax highlighting, tool calls/results, and collapsible thinking/reasoning blocks are supported. The latest 30 messages load first; earlier messages load on demand without losing the scroll position. Large blocks initially use plain-text previews, with Markdown rendering available explicitly.
 
-The reader provides message, question-summary, and Codex trace views. Display options control timestamps, model names, expansion, and split panes. The Details menu contains session metadata, costs, and resume commands. The question index starts collapsed and remembers your preference.
+Hover over a session card or focus it to reveal shortcuts for bookmarks, tags, export and resume. Touch devices always show these actions. Select **⋯** for secondary actions or right-click the card or press **Shift+F10** for the full menu.
+
+Switch between messages, the question summary and the Codex trace directly from the reader toolbar. Search, question index, split view and focus mode have dedicated buttons. Use **Aa** for reading mode and typography. The **⋯** menu contains timestamps, model names, expansion, split direction, session metadata, costs and resume commands. The question index starts collapsed and remembers your preference.
 
 The Codex trace view includes turns, approximate steps, tool duration and failures, reasoning, sub-agents, context compaction, and token breakdowns. It handles legacy and `history_base` segmented rollouts; see [TRAJECTORY.md](../TRAJECTORY.md).
 
@@ -77,7 +79,7 @@ Fork buttons appear below user questions and in the question summary. Forking cr
 
 Resuming a Claude session through a different provider or relay can fail with 400: `each thinking block must contain thinking` (newer models return thinking blocks through the official API with only a signature and empty `thinking`, which some relays reject) or `Invalid signature in thinking block` (the signature comes from another provider).
 
-Open **Repair thinking blocks** from the session list's action menu or the message page's **Details** menu; sessions with empty thinking blocks also show a hint bar with a repair button and **Don't show again**. The dialog previews how many blocks and lines change before anything is written.
+Open **Repair thinking blocks** from the **⋯** menu on the session card or in the reader. Sessions with empty thinking blocks also show a hint bar with a repair button and **Don't show again**. The dialog previews how many blocks and lines change before anything is written.
 
 - **Remove empty thinking only** (default) fixes the first error. **Remove all thinking** also removes thinking with content and `redacted_thinking`, which fixes signature errors. Thinking from earlier turns is not part of the model context, so the conversation stays the same.
 - A line left with only thinking is dropped, and records pointing to it (`parentUuid`, `logicalParentUuid`, `leafUuid`) are reconnected to its parent. Untouched lines are written back byte for byte.

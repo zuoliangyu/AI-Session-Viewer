@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { loadAllOlderMessages } from "../src/services/messageLoading.ts";
+import { loadAllMessages } from "../src/services/messageLoading.ts";
 
 // Real store and load-all loop, native type stripping, in-memory API responses.
 const requests = [];
@@ -112,7 +112,7 @@ try {
 
   // A transient failure stops load-all without pretending we reached either edge.
   openWindow();
-  const failedAll = loadAllOlderMessages(state, new AbortController().signal);
+  const failedAll = loadAllMessages(state, new AbortController().signal);
   const countAtFailure = requests.length;
   last().reject(new Error("temporary older failure"));
   await failedAll;
@@ -271,7 +271,7 @@ try {
 
   // The load-all loop cannot follow navigation into B.
   openWindow();
-  const all = loadAllOlderMessages(state, new AbortController().signal);
+  const all = loadAllMessages(state, new AbortController().signal);
   const allResponse = last();
   const switchToB = state().selectSession("B");
   last().resolve(tail(100, "B:"));
@@ -284,7 +284,7 @@ try {
 
   openWindow("A", 60, 90, 90);
   const controller = new AbortController();
-  const cancelled = loadAllOlderMessages(state, controller.signal);
+  const cancelled = loadAllMessages(state, controller.signal);
   const cancelResponse = last();
   const countAtAbort = requests.length;
   controller.abort();
@@ -293,13 +293,22 @@ try {
   assert.equal(requests.length, countAtAbort, "Unmount/stop aborts further pages");
 
   openWindow("A", 60, 90, 90);
-  const complete = loadAllOlderMessages(state, new AbortController().signal);
+  const complete = loadAllMessages(state, new AbortController().signal);
   last().resolve(range(30, 60, 90));
   await settle();
   last().resolve(range(0, 30, 90));
   await complete;
   assert.equal(state().loadedStart, 0);
   assert.equal(state().messages.length, 90, "Valid contiguous pagination still completes");
+  openWindow("A", 30, 60, 90);
+  const middle = loadAllMessages(state, new AbortController().signal);
+  last().resolve(range(0, 30, 90));
+  await settle();
+  last().resolve(range(60, 90, 90));
+  await middle;
+  assert.equal(state().loadedStart, 0);
+  assert.equal(state().loadedEnd, 90);
+  assert.equal(state().messages.length, 90);
   console.log("Search, message window, and load-all isolation checks passed");
 } finally {
   hooks.deregister();

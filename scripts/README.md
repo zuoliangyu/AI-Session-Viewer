@@ -36,6 +36,8 @@
 
 以下 9 项定向回归可用 `npm run check:regressions` 一次运行（Node.js 24+），CI 使用独立任务运行并纳入发布门禁。每项在独立进程中执行，避免模拟环境互相影响；`npm run check:scripts` 仍兼容 Node.js 22。此入口不执行构建或类型检查。
 
+阅读体验定向回归使用 `node scripts/check-reading.mjs`（Node.js 24+），覆盖消息分组、工具错误、阅读设置、位置恢复和 Markdown 搜索高亮。使用 `node scripts/check-request-isolation.mjs` 检查从会话中间向前后加载全部消息、取消与错误恢复。
+
 会话链接安全回归：`node scripts/check-markdown-links.mjs`（Node.js 24+）。验证危险协议、相对路径、凭据与控制字符过滤、锚点保留和系统浏览器调用；不实际打开链接、不编译。
 
 同步预览的定向回归：`node scripts/check-sync-preview.mjs`（Node.js 24+）。使用真实预览守卫和内存请求，检查乱序响应、节点切换、重复提交与卸载失效；不访问节点、不写配置、不编译。
@@ -56,7 +58,7 @@ Markdown 分包回归：在带 `--manifest` 的 Vite 构建后执行 `node scrip
 
 聊天生命周期的定向回归：`node scripts/check-chat-lifecycle.mjs`（Node.js 24+）。用内存 WebSocket 和真实状态逻辑检查双流断线、启动期取消、旧连接及旧启动响应隔离；不连接服务器、不启动 CLI、不编译。
 
-消息定位的定向回归：`node scripts/check-message-navigation.mjs`（Node.js 24+）。使用真实 store 和一万条逻辑消息，覆盖旧链接、任意角色定位、窗口加载、取消/来源切换、失败重试及桌面/Web 参数编码；不编译。四数据源索引与完整解析的一致性另有 Rust 用例，需手动编译运行。
+消息定位的定向回归：`node scripts/check-message-navigation.mjs`（Node.js 24+）。使用真实 store 和一万条逻辑消息，覆盖旧链接、任意角色定位、窗口加载、取消/来源切换、失败重试、会话内搜索循环跳转、密集命中片段与桌面/Web 参数编码。该脚本不编译。数据源索引与完整解析的一致性另有 Rust 用例，需手动编译运行。
 
 聊天页面的定向回归：`node scripts/check-chat-page-lifecycle.mjs`（Node.js 24+）。验证失败/取消保留、成功回复移交历史、离页取消、延时续聊撤销及旧轮次事件隔离；不启动 CLI、不编译。
 

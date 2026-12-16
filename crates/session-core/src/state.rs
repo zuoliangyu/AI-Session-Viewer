@@ -237,6 +237,24 @@ fn put_cache_entry(path: &Path, entry: CachedMessages) -> Result<(), String> {
     Ok(())
 }
 
+/// Share a complete snapshot with readers without cloning every message or
+/// holding the global LRU lock during parsing and search.
+pub(crate) fn shared_messages(
+    path: &Path,
+    parse: impl FnOnce() -> Result<Vec<DisplayMessage>, String>,
+) -> Result<Arc<[DisplayMessage]>, String> {
+    if let Some(entry) = get_cache_entry(path)?.filter(|entry| entry.is_complete) {
+        return Ok(entry.messages);
+    }
+    let before = FileSignature::of(path).ok_or_else(|| format!("Cannot read {}", path.display()))?;
+    let messages: Arc<[DisplayMessage]> = parse()?.into();
+    if FileSignature::of(path) != Some(before) {
+        return Err("会话文件正在变化，请重试搜索".to_string());
+    }
+    put_cache_entry(path, CachedMessages::full(before.modified_key, messages.clone()))?;
+    Ok(messages)
+}
+
 pub fn get_cached_full_messages(path: &Path) -> Result<Option<Vec<DisplayMessage>>, String> {
     Ok(get_cache_entry(path)?
         .and_then(|entry| entry.is_complete.then(|| entry.messages.to_vec())))

@@ -99,6 +99,29 @@ pub async fn get_question_index(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FindRequest {
+    source: String,
+    file_path: String,
+    query: String,
+    include_details: bool,
+}
+
+pub async fn find_in_session(
+    Json(params): Json<FindRequest>,
+) -> Result<Json<Vec<session_core::session_find::BlockMatch>>, (StatusCode, String)> {
+    let path = resolve_session_file_path(&params.source, &params.file_path)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    tokio::task::spawn_blocking(move || {
+        session_core::session_find::find(&params.source, &path, &params.query, params.include_details)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map(Json)
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MessageLocationQuery {
     pub source: String,
     pub file_path: String,

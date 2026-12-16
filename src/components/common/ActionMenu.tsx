@@ -2,7 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 
 /** A disclosure for secondary actions; keeps native keyboard activation. */
-export function ActionMenu({ label, children }: { label: string; children: ReactNode }) {
+export function ActionMenu({ label, title, compact, children }: { label: ReactNode; title?: string; compact?: boolean; children: ReactNode }) {
   const ref = useRef<HTMLDetailsElement>(null);
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
@@ -12,6 +12,7 @@ export function ActionMenu({ label, children }: { label: string; children: React
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key === "Escape" && ref.current?.open) {
+        event.preventDefault();
         ref.current.open = false;
         ref.current.querySelector("summary")?.focus();
       }
@@ -25,8 +26,8 @@ export function ActionMenu({ label, children }: { label: string; children: React
   }, []);
   return (
     <details ref={ref} className="action-menu">
-      <summary className="toolbar-button cursor-pointer list-none">
-        {label}<ChevronDown className="h-3.5 w-3.5" />
+      <summary title={title} aria-label={title} className={`${compact ? "reader-tool" : "toolbar-button"} cursor-pointer list-none`}>
+        {label}{!compact && <ChevronDown className="h-3.5 w-3.5" />}
       </summary>
       <div className="action-menu-panel" onClick={(event) => {
         if (event.target instanceof Element && event.target.closest("button") && ref.current) {

@@ -463,7 +463,7 @@ interface AppState {
    * the user clicks a TOC entry whose message isn't currently in the
    * window.
    */
-  jumpToMessageIndex: (targetIndex: number) => Promise<void>;
+  jumpToMessageIndex: (targetIndex: number, signal?: AbortSignal) => Promise<void>;
   search: (query: string) => Promise<void>;
   setSearchScope: (scope: "all" | "content" | "session" | "tags", query?: string) => void;
   loadStats: () => Promise<void>;
@@ -1059,12 +1059,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  jumpToMessageIndex: async (targetIndex: number) => {
+  jumpToMessageIndex: async (targetIndex: number, signal?: AbortSignal) => {
     // Replace the loaded window with one centered on `targetIndex`. Used
     // by TOC navigation when the target message is currently outside the
     // loaded range.
     const state = get();
-    if (!state.selectedFilePath) return;
+    if (!state.selectedFilePath || signal?.aborted) return;
 
     const total = state.messagesTotal;
     if (total <= 0) return;
@@ -1099,6 +1099,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       const result = response.result;
       const current = get();
       if (!isCurrentMessagesRequest(current, request)) return;
+      if (signal?.aborted) {
+        set({ messagesLoading: false });
+        return;
+      }
       const newTotal = result.total;
       markPendingMessageCommit({
         requestId: response.requestId,
@@ -1123,6 +1127,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
     } catch (e) {
       if (!isCurrentMessagesRequest(get(), request)) return;
+      if (signal?.aborted) {
+        set({ messagesLoading: false });
+        return;
+      }
       console.error("Failed to jump to message:", e);
       set({ messagesLoading: false, messagesError: e instanceof Error ? e.message : String(e) });
     }
