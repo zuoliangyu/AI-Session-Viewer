@@ -14,6 +14,16 @@ assert.deepEqual(readingRows(messages, "smart").map((r) => [r.start, r.end, r.de
   [0, 1, false], [1, 3, true], [3, 4, false], [4, 5, true], [5, 6, false], [6, 7, false],
 ]);
 assert.equal(readingRows(messages, "full").length, messages.length);
+const turn = [question, reply, tool, result, reply, reply, question, reply];
+for (const mode of ["smart", "simple"]) {
+  const rows = readingRows(turn, mode);
+  assert.deepEqual(rows.filter((row) => row.continuation).map((row) => row.start), [4, 5]);
+  assert.deepEqual(rows.flatMap(({ start, end }) => turn.slice(start, end)), turn);
+  const changed = readingRows([{ ...reply, model: "A" }, result, { ...reply, model: "B" }], mode);
+  assert.equal(changed[2].continuation, false);
+  assert.equal(readingRows(turn.slice(4), mode)[0].continuation, false);
+}
+assert.equal(readingRows(turn, "full").some((row) => row.continuation), false);
 assert.equal(readingRows(Array(10000).fill(result), "smart").length, 1);
 assert.deepEqual(summarize(messages.flatMap((m) => m.content)), { calls: 2, thoughts: 2, errors: 1, outputs: 1 });
 assert.equal(summarize([{ type: "tool_result", is_error: true }]).errors, 1);

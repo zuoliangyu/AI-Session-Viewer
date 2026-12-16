@@ -24,7 +24,7 @@ export function JumpToPercentControl({ onJump, disabled = false }: Props) {
   };
 
   return (
-    <span className="inline-flex items-center gap-1" title={t("跳到会话的百分比位置（只加载该位置附近的一小段）")}>
+    <span className="flex flex-wrap items-center gap-1" title={t("跳到会话的百分比位置（只加载该位置附近的一小段）")}>
       <span className="text-[11px] text-muted-foreground">{t("跳至")}</span>
       {PRESETS.map((p) => (
         <button

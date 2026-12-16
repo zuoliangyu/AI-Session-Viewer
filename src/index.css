@@ -234,6 +234,8 @@
 .workspace-shell:has(.message-workspace[data-focus="true"]) > main > .lg\:hidden,
 .message-workspace[data-focus="true"] .reading-composer { display: none; }
 .reading-header nav > span:last-child { font-size: .875rem; font-weight: 500; color: hsl(var(--foreground)); }
+.reading-header nav { margin: 0; }
+.reading-header .action-menu-panel:has(input[type="number"]) { width: 20rem; }
 .reader-tool { @apply inline-flex h-8 min-w-8 shrink-0 items-center justify-center rounded-md px-1.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground; }
 .reader-tool[aria-expanded="true"], .reader-tool[aria-pressed="true"], .action-menu[open] > .reader-tool { @apply bg-primary/10 text-primary; }
 .reader-views { @apply mr-1 inline-flex items-center gap-1 border-r border-border pr-2; }
@@ -248,8 +250,19 @@
 .reading-step { @apply inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1.5 hover:bg-accent hover:text-foreground disabled:opacity-40; }
 .reading-thread { max-width: var(--reading-width, 56rem); }
 .reading-thread > :not([hidden]) ~ :not([hidden]) { margin-top: var(--reading-gap, 1rem); }
-.reading-thread .reading-activity { margin-block: .5rem; }
+.reading-thread .reading-activity { margin-block: .25rem; }
 .reading-thread > .reading-activity { padding-left: 2.5rem; }
+.reading-thread > .reading-activity > button { padding: .25rem .5rem .25rem 0; }
+.reading-thread > :not([hidden]) ~ .reading-activity,
+.reading-thread > :not([hidden]) ~ [data-continuation] { margin-top: calc(var(--reading-gap) * .5); }
+.reading-thread > .reading-activity + [data-continuation] { margin-top: .25rem; }
+.reading-thread .reply-continuation { position: relative; padding-left: 2.5rem; }
+.reply-inline-actions { position: absolute; left: -.5rem; top: 0; display: flex; align-items: center; }
+.reply-inline-actions button { width: 1.375rem; height: 1.75rem; justify-content: center; }
+@media (hover: hover) and (pointer: fine) {
+  .reply-body:not(:hover,:focus-within) :is(.reply-copy,.reply-inline-actions) { opacity: 0; }
+  .reply-copy, .reply-inline-actions { transition: opacity .12s ease-out; }
+}
 .reading-thread .prose, .reading-thread .find-source {
   font-size: var(--reading-size, 1rem);
   line-height: var(--reading-leading, 1.8);
@@ -266,12 +279,36 @@
 .message-workspace[data-wrap="true"] .reader-code,
 .message-workspace[data-wrap="true"] .reader-code * { white-space: pre-wrap !important; overflow-wrap: anywhere; }
 .reading-thread .reader-code { max-height: 32rem; overflow: auto; }
-.reading-thread .group\/assistant > div:last-child > div:first-child > span.text-xs { opacity: .75; font-size: .7rem; }
+.reading-thread .reply-body .prose > :first-child { margin-top: 0; }
+.reading-thread .reply-body .prose > :last-child { margin-bottom: 0; }
+.reading-thread .reply-body .prose + .prose { margin-top: .65em; }
+.reading-composer > .max-w-4xl { max-width: var(--reading-width); margin-inline: auto; }
+.reading-composer .chat-entry {
+  container-type: inline-size;
+  display: flex; gap: .5rem; align-items: flex-end; position: relative;
+  padding: .5rem 1rem; border-top: 0;
+}
+.reading-composer .chat-entry-model { margin: 0; flex-shrink: 0; min-height: 2.375rem; }
+.reading-composer .chat-entry-model button { background: transparent; border-color: transparent; }
+.reading-composer .chat-entry-model button:hover { background: hsl(var(--accent)); }
+.reading-composer .chat-entry-model button span { max-width: min(11rem, 20cqw); }
+.reading-composer .chat-entry-help { display: none; }
+.reading-composer .chat-entry-input { flex: 1; min-width: 0; }
+.reading-composer .chat-entry-input textarea { min-width: 0; min-height: 2.375rem; }
+.reading-composer .chat-entry-input button { margin-bottom: .1875rem; }
+.reading-composer .chat-entry-status {
+  position: absolute; bottom: 100%; left: 1rem; max-width: calc(100% - 2rem);
+  border: 1px solid hsl(var(--border)); border-radius: .5rem; background: hsl(var(--card));
+  padding: .4rem .75rem; font-size: .75rem; z-index: 2;
+}
+@container (max-width: 30rem) {
+  .reading-composer .chat-entry-model button span { max-width: 4rem; }
+}
 @media (max-width: 680px) {
   .reading-header .action-menu { position: static; }
   .reading-header .action-menu-panel { top: auto; right: .75rem; margin-top: .25rem; }
   .reading-header .toolbar-button { padding-inline: .45rem; }
-  .reading-thread > .reading-activity { padding-left: .5rem; }
+  .reading-composer .chat-entry { padding-inline: .5rem; gap: .25rem; }
 }
 .no-select {
   user-select: none;

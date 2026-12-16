@@ -155,6 +155,7 @@ function DeferredMessagePlaceholder({
 
 function DeferredThreadMessage({
   node,
+  continuation,
   find,
   eager,
   viewportRef,
@@ -163,6 +164,7 @@ function DeferredThreadMessage({
   messageOffset,
 }: {
   node: ThreadDisplayNode;
+  continuation: boolean;
   find?: FindSelection | null;
   eager: boolean;
   viewportRef?: RefObject<HTMLDivElement | null>;
@@ -220,6 +222,7 @@ function DeferredThreadMessage({
       ref={containerRef}
       data-user-msg-id={userMessageId}
       data-message-index={messageOffset + node.originalIndex}
+      data-continuation={continuation || undefined}
     >
       {activated || eager
         ? <FindRow.Provider value={row}>{renderContent()}</FindRow.Provider>
@@ -485,8 +488,8 @@ export const MessageThread = memo(function MessageThread({
     [messages, messageOffset],
   );
   const isThreaded = false;
-  const rows = useMemo(() => readingRows(messages, mode).map(({ start, end, details }) => ({
-    start, end, details,
+  const rows = useMemo(() => readingRows(messages, mode).map(({ start, end, details, continuation }) => ({
+    start, end, details, continuation,
     blocks: details ? messages.slice(start, end).flatMap((message) => message.content) : [],
   })), [messages, mode]);
   // Map each user-message id (uuid or fallback) to its 0-based ordinal so
@@ -532,7 +535,7 @@ export const MessageThread = memo(function MessageThread({
     return ids;
   }, [flatNodes, priorityMessageId, shouldDefer]);
 
-  const renderMessageContent = (node: ThreadDisplayNode, threadFold?: ThreadFoldControl) => {
+  const renderMessageContent = (node: ThreadDisplayNode, threadFold?: ThreadFoldControl, continuation = false) => {
     const msg = node.message;
     const messageLayout = isThreaded ? "thread" : "default";
 
@@ -624,6 +627,7 @@ export const MessageThread = memo(function MessageThread({
         <div onContextMenu={(event) => handleAssistantContextMenu(event, node)}>
           <AssistantMessage
             message={msg}
+            continuation={continuation}
             source={source}
             toolResults={toolResults}
             showTimestamp={showTimestamp}
@@ -637,16 +641,17 @@ export const MessageThread = memo(function MessageThread({
     );
   };
 
-  const renderMessage = (node: ThreadDisplayNode, threadFold?: ThreadFoldControl) => (
+  const renderMessage = (node: ThreadDisplayNode, threadFold?: ThreadFoldControl, continuation = false) => (
     <DeferredThreadMessage
       key={node.id}
       node={node}
+      continuation={continuation}
       find={find}
       eager={!shouldDefer || eagerNodeIds?.has(node.id) === true || find?.active.messageIndex === messageOffset + node.originalIndex || readingIndex === messageOffset + node.originalIndex}
       viewportRef={viewportRef}
       isThreaded={isThreaded}
       messageOffset={messageOffset}
-      renderContent={() => renderMessageContent(node, threadFold)}
+      renderContent={() => renderMessageContent(node, threadFold, continuation)}
     />
   );
 
@@ -679,8 +684,8 @@ export const MessageThread = memo(function MessageThread({
       <ReadingModeContext.Provider value={mode}>
       <div className="reading-thread mx-auto max-w-4xl space-y-4 px-4 py-4">
         {forkError && <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">{t("分叉失败：")}{forkError}</div>}
-        {rows.map(({ start, end, details, blocks }) => {
-          if (!details) return renderMessage(roots[start]);
+        {rows.map(({ start, end, details, blocks, continuation }) => {
+          if (!details) return renderMessage(roots[start], undefined, continuation);
           const active = find?.active.messageIndex;
           const target = active !== undefined && active >= start + messageOffset && active < end + messageOffset
             ? active - messageOffset : undefined;

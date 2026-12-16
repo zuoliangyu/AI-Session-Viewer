@@ -18,6 +18,7 @@ export type ToolResultLookup = Map<string, { content: string; isError: boolean }
 
 interface Props {
   message: DisplayMessage;
+  continuation?: boolean;
   source: string;
   /** tool_use id → result from the following tool message, so viewers like
    *  Read can show the file they read instead of "无内容". */
@@ -33,6 +34,7 @@ const MARKDOWN_CLASS_NAME = "prose prose-sm max-w-none p-0 text-sm leading-relax
 
 export const AssistantMessage = memo(function AssistantMessage({
   message,
+  continuation = false,
   source,
   toolResults,
   showTimestamp,
@@ -80,6 +82,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   };
 
   const isThreadLayout = layout === "thread";
+  const joined = continuation && (messageExpanded || !!highlight);
   const metaContent = (
     <>
       <button
@@ -89,19 +92,19 @@ export const AssistantMessage = memo(function AssistantMessage({
       >
         {messageExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
       </button>
-      <span className="text-sm font-medium">{assistantName}</span>
-      {threadAnchor && (
+      {!joined && <span className="text-sm font-semibold">{assistantName}</span>}
+      {!joined && threadAnchor && (
         <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
           {threadAnchor}
         </span>
       )}
-      {showModel && message.model && (
+      {!joined && showModel && message.model && (
         <span className="rounded bg-muted/50 px-1.5 py-0.5 text-xs text-muted-foreground">
           {message.model}
         </span>
       )}
-      {showTimestamp && message.timestamp && (
-        <span className="text-xs text-muted-foreground">
+      {!joined && showTimestamp && message.timestamp && (
+        <span className="text-[11px] text-muted-foreground">
           {formatTime(message.timestamp, timeZone)}
         </span>
       )}
@@ -110,26 +113,20 @@ export const AssistantMessage = memo(function AssistantMessage({
   const copyButton = hasTextContent ? (
     <button
       onClick={handleCopy}
-      className="ml-auto inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-      title={t("复制消息")}
+      className="reply-copy ml-auto inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+      aria-label={copied ? t("已复制") : t("复制消息")}
+      title={copied ? t("已复制") : t("复制消息")}
     >
-      {copied ? (
-        <>
-          <Check className="h-3.5 w-3.5 text-success" />
-          {t("已复制")}</>
-      ) : (
-        <>
-          <Copy className="h-3.5 w-3.5" />
-          {t("复制文本")}</>
-      )}
+      {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
     </button>
   ) : null;
 
   return (
-    <div className={`group/assistant ${isThreadLayout ? "w-full" : "flex gap-3"}`}>
-      {!isThreadLayout && <SourceAvatar source={source} />}
+    <div className={`reply-body group/assistant ${joined ? "reply-continuation" : isThreadLayout ? "w-full" : "flex gap-3"}`}>
+      {!joined && !isThreadLayout && <SourceAvatar source={source} />}
       <div className="min-w-0 flex-1">
-        <div className={`mb-1 flex gap-2 ${isThreadLayout ? "items-center flex-wrap" : "items-center flex-wrap"}`}>
+        <div className={joined ? "reply-inline-actions" : "mb-1 flex flex-wrap items-center gap-2"}
+          title={joined && showTimestamp && message.timestamp ? formatTime(message.timestamp, timeZone) : undefined}>
           {metaContent}
           {copyButton}
         </div>
@@ -192,6 +189,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   );
 }, (prevProps, nextProps) => (
   prevProps.message === nextProps.message &&
+  prevProps.continuation === nextProps.continuation &&
   prevProps.source === nextProps.source &&
   prevProps.showTimestamp === nextProps.showTimestamp &&
   prevProps.showModel === nextProps.showModel &&

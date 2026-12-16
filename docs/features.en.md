@@ -57,6 +57,10 @@ Markdown, syntax highlighting, tool calls/results, and collapsible thinking/reas
 
 Hover over a session card or focus it to reveal shortcuts for bookmarks, tags, export and resume. Touch devices always show these actions. Select **⋯** for secondary actions or right-click the card or press **Shift+F10** for the full menu.
 
+Smart and text-only modes align consecutive replies within a turn. A new question or a change of model starts a new header. Hover over a section or focus it with the keyboard to copy it. Full mode keeps individual message headers.
+
+Click the loaded message count beside the title to load all messages. For long conversations, open **⋯** to jump to a percentage. The model selector sits beside the input, which grows for multiline drafts.
+
 Switch between messages, the question summary and the Codex trace directly from the reader toolbar. Search, question index, split view and focus mode have dedicated buttons. Use **Aa** for reading mode and typography. The **⋯** menu contains timestamps, model names, expansion, split direction, session metadata, costs and resume commands. The question index starts collapsed and remembers your preference.
 
 The Codex trace view includes turns, approximate steps, tool duration and failures, reasoning, sub-agents, context compaction, and token breakdowns. It handles legacy and `history_base` segmented rollouts; see [TRAJECTORY.md](../TRAJECTORY.md).

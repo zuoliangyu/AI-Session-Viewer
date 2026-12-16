@@ -51,13 +51,23 @@ export function summarize(blocks: DisplayContentBlock[]) {
 
 // Keep absolute indices intact. Never merge through a question or a text reply.
 export function readingRows(messages: DisplayMessage[], mode: ReadingMode) {
-  const rows: Array<{ start: number; end: number; details: boolean }> = [];
+  const rows: Array<{ start: number; end: number; details: boolean; continuation: boolean }> = [];
+  let reply: DisplayMessage | undefined;
   for (const [i, message] of messages.entries()) {
     const details = mode !== "full" && message.role !== "user" &&
       message.content.length > 0 && message.content.every((block) => block.type !== "text");
     const last = rows[rows.length - 1];
-    if (details && last?.details) last.end = i + 1;
-    else rows.push({ start: i, end: i + 1, details });
+    if (details && last?.details) {
+      last.end = i + 1;
+      continue;
+    }
+    // An intervening activity summary doesn't start a new answer. Keep each
+    // original index addressable for search, copy, links and scroll restoration.
+    const body = mode !== "full" && message.role === "assistant" && !details;
+    const continuation = body && !!reply &&
+      (!reply.model || !message.model || message.model === reply.model);
+    rows.push({ start: i, end: i + 1, details, continuation });
+    if (!details) reply = body ? message : undefined;
   }
   return rows;
 }

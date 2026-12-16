@@ -174,9 +174,9 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   return (
     <>
-      <div className="border-t border-border bg-card px-4 py-3">
+      <div className="chat-entry border-t border-border bg-card px-4 py-3">
         {/* Model selector row */}
-        <div className="flex items-center gap-2 mb-2">
+        <div className="chat-entry-model flex items-center gap-2 mb-2">
           <button
             onClick={openModelSelector}
             disabled={isStreaming}
@@ -187,11 +187,12 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             <span className="max-w-[12rem] truncate text-foreground">{modelDisplay}</span>
             <ChevronDown className="w-3 h-3 text-muted-foreground" />
           </button>
-          <span className="text-[10px] text-muted-foreground">
+          <span className="chat-entry-help text-[10px] text-muted-foreground">
             {t("Ctrl+K 或 /model 切换 · /rename &lt;名字&gt; 改别名")}</span>
           {hint && (
             <span
-              className={`ml-auto text-[10px] truncate max-w-[40%] ${
+              role="status"
+              className={`chat-entry-status ml-auto text-[10px] truncate max-w-[40%] ${
                 hint.kind === "error" ? "text-destructive" : "text-success"
               }`}
               title={hint.text}
@@ -202,7 +203,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
         </div>
 
         {/* Input row */}
-        <div className="flex items-end gap-2">
+        <div className="chat-entry-input flex items-end gap-2">
           <textarea
             ref={textareaRef}
             value={text}

@@ -1361,12 +1361,12 @@ export function MessagesPage() {
         "--reading-size": reader.size + "px", "--reading-leading": reader.leading,
         "--reading-code": reader.code + "px",
         "--reading-width": { narrow: "42rem", medium: "54rem", wide: "68rem", full: "100%" }[reader.width],
-        "--reading-gap": { compact: "0.625rem", normal: "1.375rem", loose: "2rem" }[reader.spacing],
+        "--reading-gap": { compact: "0.625rem", normal: "1rem", loose: "1.75rem" }[reader.spacing],
       } as React.CSSProperties}>
       {/* Header */}
       <div className="reading-header shrink-0 border-b border-border bg-card px-4 py-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-1 items-center gap-2 min-w-0 basis-60">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1" title={resolvedSessionTitle || t("会话")}>
             {!focus && <Breadcrumbs
               items={[
                 projectId.startsWith("<codex-direct>/")
@@ -1382,34 +1382,19 @@ export function MessagesPage() {
             {focus && <p className="text-sm font-medium truncate">
               {resolvedSessionTitle}
             </p>}
-            {!focus && <p className="text-xs text-muted-foreground flex items-center gap-1.5 flex-wrap">
-              {messages.length < messagesTotal ? (
+          </div>
+          {!focus && viewMode === "messages" && !matchedOnly && (messages.length < messagesTotal || loadingAll) && (
                 <button
                   onClick={handleLoadAll}
                   disabled={!messagesHasMore && !messagesHasNewer && !loadingAll}
-                  className="inline-flex items-center gap-1 rounded border border-border/60 bg-background/50 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent transition-colors disabled:opacity-60"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-muted/60 px-2 py-1 text-[11px] tabular-nums text-muted-foreground hover:text-primary hover:bg-accent disabled:opacity-60"
                   title={loadingAll ? t("点击中止加载") : t("点击一次性加载全部历史消息")}
                 >
                   {loadingAll && <Loader2 className="w-3 h-3 animate-spin" />}
-                  {t("已加载")}{messages.length} / {messagesTotal}
-                  <span className="text-primary">{loadingAll ? t("·中止") : t("·加载全部")}</span>
+                  <span className="sr-only">{t("已加载")}</span>{messages.length}/{messagesTotal}
+                  <span className={loadingAll ? "text-primary" : "sr-only"}>{loadingAll ? t("·中止") : t("·加载全部")}</span>
                 </button>
-              ) : (
-                <span>{messagesTotal} {t("条消息")}</span>
-              )}
-              {session?.gitBranch && <span>· {session.gitBranch}</span>}
-              <span>· {assistantName}</span>
-              {showJumpControls && (
-                <>
-                  <span className="text-border">·</span>
-                  <JumpToPercentControl
-                    onJump={handleJumpToPercent}
-                    disabled={messagesLoading}
-                  />
-                </>
-              )}
-            </p>}
-          </div>
+          )}
         </div>
         <div className="reader-toolbar flex min-w-0 flex-wrap items-center gap-1">
           {!focus && (
@@ -1446,6 +1431,9 @@ export function MessagesPage() {
           </>}
           {!focus && <>
           <ActionMenu compact label={<Ellipsis className="h-4 w-4" />} title={t("更多操作")}>
+            {showJumpControls && <div className="border-b border-border p-2">
+              <JumpToPercentControl onJump={handleJumpToPercent} disabled={messagesLoading} />
+            </div>}
             {viewMode === "messages" && <>
               <label><span>{t("消息时间")}</span><input type="checkbox" checked={showTimestamp} onChange={toggleTimestamp} /></label>
               <label><span>{t("模型名称")}</span><input type="checkbox" checked={showModel} onChange={toggleModel} /></label>
@@ -1455,6 +1443,9 @@ export function MessagesPage() {
               <div className="my-1 border-t border-border" />
             </>}
             <p>{t("会话信息")}</p>
+            <div className="truncate px-3 text-xs text-muted-foreground" title={session?.gitBranch ?? undefined}>
+              {assistantName} · {messagesTotal} {t("条消息")}{session?.gitBranch && ` · ${session.gitBranch}`}
+            </div>
             {sourceSupportsStats(source) && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
             {resolvedSessionId && <button onClick={() => setEditingSession(true)}><Tag className="h-4 w-4" />{t("编辑标签和别名")}</button>}
             {source === "claude" && filePath && <button onClick={() => setRepairOpen(true)}><Wrench className="h-4 w-4" />{t("修复 thinking 块")}</button>}
@@ -1670,7 +1661,7 @@ export function MessagesPage() {
               }`}
             >
               {viewMode === "messages" && !matchedOnly && questionTocItems.length > 0 && (
-                <nav aria-label={t("问答导航")} className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/20 px-3 py-1 text-xs text-muted-foreground">
+                <nav aria-label={t("问答导航")} className="flex shrink-0 items-center gap-2 border-b border-border bg-muted/20 px-3 text-xs text-muted-foreground">
                   <button className="reading-step" disabled={messagesLoading || currentQuestion <= 0}
                     onClick={() => handleQuestionSelect(questionTocItems[currentQuestion - 1].id)}>
                     <ArrowUp className="h-3.5 w-3.5" />{t("上一问")}
@@ -1870,7 +1861,7 @@ export function MessagesPage() {
       )}
 
       {/* Scroll buttons */}
-      <div className="absolute bottom-20 right-6 flex flex-col gap-2">
+      <div className={`absolute ${focus ? "bottom-4" : "bottom-16"} right-6 flex flex-col gap-2`}>
         {showScrollUp && (
           <button
             onClick={scrollToTop}
