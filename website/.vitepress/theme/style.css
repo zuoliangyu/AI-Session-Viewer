@@ -302,6 +302,12 @@
   padding-top: 26px !important;
 }
 
+@media (max-width: 480px) {
+  .VPHero .actions { margin-inline: -4px; }
+  .VPHero .actions .action { padding-inline: 4px; }
+  .VPHero .actions .VPButton { padding-inline: 11px; font-size: 13px; }
+}
+
 @media (min-width: 960px) {
   .VPHero .container {
     flex-direction: row !important;

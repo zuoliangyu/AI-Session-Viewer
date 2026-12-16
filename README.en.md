@@ -26,7 +26,7 @@ The viewer reads local session files. Browsing does not upload them to a cloud s
 
 **Interface language:** Chinese is the default on every system. To use English, click **设置 (Settings)** in the lower-left corner, open **显示设置 (Display)**, and select **English** under **界面语言 / Language**. The change takes effect immediately and is remembered after restarting. Session content and custom names are not translated.
 
-**What's new in v3.7.3:** This release updates `serde_json` to address three security advisories and includes all v3.7.2 improvements: independent machine selection per browser tab, tag and alias recovery, corrected Codex usage totals, retries for pagination and search, and on-demand Markdown rendering and syntax highlighting. See [CHANGELOG.md](./CHANGELOG.md#373---2026-12-13).
+**New in v3.8.0** — Press `Ctrl+F` (`⌘F` on macOS) to search a whole conversation. Choose Text only, Smart or Full in `Aa`, scroll through long sessions and pick up where you left off. [Try the demo](https://zuoliangyu.github.io/AI-Session-Viewer/en/) · [Read the changelog](./CHANGELOG.md#380---2026-12-16)
 
 **Upgrade notes:** **Repair thinking blocks** rewrites the original session file in place after backing it up to the `repair-backups` folder in the app data directory; exit any Claude Code using the session first. Building from source requires **Rust ≥ 1.91**. Clippy, Rust tests, and the TypeScript check for this release are verified by CI.
 
@@ -37,10 +37,10 @@ The viewer reads local session files. Browsing does not upload them to a cloud s
 <table>
   <tr>
     <td><img src="./img/messages.png" width="400" alt="Message view and position rail"></td>
-    <td><img src="./img/projects.png" width="400" alt="Projects"></td>
+    <td><img src="./img/reading-settings-dark.png" width="400" alt="Reading settings in dark mode"></td>
   </tr>
   <tr>
-    <td><img src="./img/tool-viewers.png" width="400" alt="Tool call viewers"></td>
+    <td><img src="./img/sessions.png" width="400" alt="Session card shortcuts"></td>
     <td><img src="./img/stats.png" width="400" alt="Token and cost statistics"></td>
   </tr>
 </table>

@@ -1,20 +1,24 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { useData } from 'vitepress'
+import ReaderDemo from './ReaderDemo.vue'
 
 const { lang } = useData()
 const en = computed(() => lang.value === 'en')
 
-type TabId = 'sessions' | 'search' | 'stats'
-const activeTab = ref<TabId>('sessions')
+type TabId = 'reader' | 'sessions' | 'search' | 'stats'
+const activeTab = ref<TabId>('reader')
+const starred = ref<string[]>([])
+function toggleStar(id: string) {
+  starred.value = starred.value.includes(id) ? starred.value.filter((item) => item !== id) : [...starred.value, id]
+}
 const selectedId = ref('7f3c2a91')
 
 const t = computed(() =>
   en.value
     ? {
         aria: 'Interactive preview of AI Session Viewer',
-        tabs: { sessions: 'Sessions', search: 'Search', stats: 'Stats' },
-        project: '~/projects/dashboard',
+        tabs: { reader: 'Reader', sessions: 'Sessions', search: 'Search', stats: 'Stats' },
         sessionsHint: 'Click a session to see its resume command',
         sessionsBadge: '6 sources',
         resume: 'Resume',
@@ -33,8 +37,7 @@ const t = computed(() =>
       }
     : {
         aria: 'AI Session Viewer 功能交互示意',
-        tabs: { sessions: '会话', search: '搜索', stats: '统计' },
-        project: '~/projects/dashboard',
+        tabs: { reader: '阅读', sessions: '会话', search: '搜索', stats: '统计' },
         sessionsHint: '点击会话查看续聊命令',
         sessionsBadge: '六种来源',
         resume: '续聊',
@@ -54,7 +57,7 @@ const t = computed(() =>
 )
 
 const tabs = computed(() =>
-  (['sessions', 'search', 'stats'] as TabId[]).map((id) => ({ id, label: t.value.tabs[id] })),
+  (['reader', 'sessions', 'search', 'stats'] as TabId[]).map((id) => ({ id, label: t.value.tabs[id] })),
 )
 
 const sessions = computed(() => [
@@ -119,15 +122,13 @@ const bars = [
       <div class="asv-hero-title">
         <span class="asv-window-dots" aria-hidden="true"><i /><i /><i /></span>
         <span class="asv-hero-doc">AI Session Viewer</span>
-        <span class="asv-hero-pill">{{ t.project }}</span>
       </div>
-      <div class="asv-hero-tabs" role="tablist">
+      <div class="asv-hero-tabs" role="group" :aria-label="t.aria">
         <button
           v-for="tab in tabs"
           :key="tab.id"
           type="button"
-          role="tab"
-          :aria-selected="activeTab === tab.id"
+          :aria-pressed="activeTab === tab.id"
           class="asv-hero-tab"
           :class="{ active: activeTab === tab.id }"
           @click="activeTab = tab.id"
@@ -137,21 +138,20 @@ const bars = [
       </div>
     </div>
 
+    <ReaderDemo v-show="activeTab === 'reader'" />
     <div v-if="activeTab === 'sessions'" class="asv-hero-body">
       <div class="asv-hero-subbar">
         <span>{{ t.sessionsHint }}</span>
         <span class="asv-hero-chip">{{ t.sessionsBadge }}</span>
       </div>
       <div class="asv-list">
-        <button
+        <div
           v-for="item in sessions"
           :key="item.id"
-          type="button"
           class="asv-row"
           :class="{ selected: item.id === selectedId }"
-          @click="selectedId = item.id"
         >
-          <div class="asv-row-left">
+          <button class="asv-row-left" :aria-pressed="item.id === selectedId" @click="selectedId = item.id">
             <span class="asv-node" :class="item.kind" />
             <div class="asv-row-text">
               <div class="asv-row-title">
@@ -160,9 +160,15 @@ const bars = [
               </div>
               <div class="asv-row-meta">{{ item.meta }}</div>
             </div>
-          </div>
-          <code class="asv-hash">{{ item.id }}</code>
-        </button>
+          </button>
+          <button class="asv-star" :aria-pressed="starred.includes(item.id)"
+            :aria-label="(en ? 'Bookmark ' : '收藏 ') + item.title" @click="toggleStar(item.id)">
+            <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.7"
+              :fill="starred.includes(item.id) ? 'currentColor' : 'none'" aria-hidden="true">
+              <path d="m12 2 3 6.5 7 1-5 5 1.2 7L12 18l-6.2 3.5 1.2-7-5-5 7-1z"/>
+            </svg>
+          </button>
+        </div>
       </div>
       <div class="asv-hero-detail">
         <span class="asv-detail-label">{{ t.resume }}</span>
@@ -193,7 +199,7 @@ const bars = [
       </div>
     </div>
 
-    <div v-else class="asv-hero-body">
+    <div v-else-if="activeTab === 'stats'" class="asv-hero-body">
       <div class="asv-hero-subbar">
         <span>{{ t.statsHint }}</span>
         <span class="asv-hero-chip">{{ t.statsBadge }}</span>
@@ -371,12 +377,19 @@ const bars = [
 }
 
 .asv-row-left {
+  flex: 1;
+  text-align: left;
   display: flex;
   align-items: flex-start;
   gap: 9px;
   min-width: 0;
 }
 
+.asv-star { padding: 6px; border-radius: 6px; color: var(--asv-muted); }
+.asv-star:hover, .asv-star[aria-pressed=true] { color: #d58a18; }
+@media (hover: hover) and (pointer: fine) {
+  .asv-row:not(:hover,:focus-within) .asv-star[aria-pressed=false] { opacity: 0; }
+}
 .asv-node {
   width: 8px;
   height: 8px;
@@ -593,7 +606,7 @@ const bars = [
   .asv-hero-tabs {
     width: 100%;
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .asv-hero-tab {

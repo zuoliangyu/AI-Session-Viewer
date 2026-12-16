@@ -53,7 +53,11 @@ Session cards show the first prompt or alias, message count, branch, and creatio
 
 Pagination and jumps validate both session and window identity before applying results. Load all stays with its original session and stops on navigation or window replacement. Directory jumps are disabled while messages load.
 
-Markdown, syntax highlighting, tool calls/results, and collapsible thinking/reasoning blocks are supported. The latest 30 messages load first; earlier messages load on demand without losing the scroll position. Large blocks initially use plain-text previews, with Markdown rendering available explicitly.
+Markdown, syntax highlighting, tool calls and collapsible reasoning are supported. The latest 30 messages load first. Scrolling loads adjacent messages on demand. The main pane remembers the last 100 reading positions by node, source and session. Direct links take priority.
+
+Press `Ctrl+F` (`⌘F` on macOS) to search parsed questions and replies across all pages. Optionally include reasoning, tool calls and output. Use `Enter` or `Shift+Enter` to cycle through matches and `Esc` to close. Matching is literal and ignores ASCII case. Text truncated by a provider is unavailable.
+
+Under **Aa**, choose Smart to group tool activity, Text only to keep prose and error alerts, or Full to see individual messages. Click a grouped summary to expand it.
 
 Hover over a session card or focus it to reveal shortcuts for bookmarks, tags, export and resume. Touch devices always show these actions. Select **⋯** for secondary actions or right-click the card or press **Shift+F10** for the full menu.
 

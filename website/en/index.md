@@ -5,8 +5,8 @@ titleTemplate: Browser for AI coding sessions
 
 hero:
   name: AI Session Viewer
-  text: All your AI coding sessions, in one place
-  tagline: One viewer for local sessions from Claude Code, Codex CLI, Grok CLI, Oh My Pi, Gemini CLI and Antigravity. Full-text search, token and cost statistics, one-click resume. Reads local files only and uploads nothing.
+  text: Pick up where you left off
+  tagline: Browse local sessions from six AI coding tools. Search for a phrase, jump back to the code and expand tool output to check the details. Your conversations stay on your machine.
   actions:
     - theme: brand
       text: Download for free
@@ -25,8 +25,8 @@ features:
     link: /en/guide/features#six-sources
     linkText: Sources
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>'
-    title: The whole conversation
-    details: Markdown and syntax highlighting; Read, Edit, Bash and other tool calls each get their own view, and Edit calls show a diff. Jump around long sessions with the prompt outline and position bar.
+    title: Read at your own pace
+    details: Search a whole session with Ctrl+F. Use Aa to switch between Text only, Smart and Full or adjust type size and spacing. Reopen the session at your last reading position.
     link: /en/guide/features
     linkText: Message view
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M8 17v-5"/><path d="M13 17V8"/><path d="M18 17v-3"/></svg>'

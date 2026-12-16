@@ -5,6 +5,14 @@ description: AI Session Viewer 常见问题：Claude Code 续聊报 400（thinki
 
 # 常见问题
 
+## 如何切换阅读模式？为什么有些工具输出不见了？
+
+在会话的「消息」视图点 **Aa → 阅读模式**。默认的智能阅读会合并连续的思考和工具记录，点击计数行即可展开。精简阅读保留正文与错误提示，完整阅读按原顺序逐条显示。这些设置只影响显示，不改写会话文件。
+
+## 如何查找较早的工具输出？
+
+按 `Ctrl+F`（macOS 用 `⌘F`），勾选「包含思考、工具调用和输出」。无需先加载全部消息。搜索覆盖当前会话各页已解析的内容，数据源解析时已截去的文本无法匹配。
+
 ## 续聊报 400：`each thinking block must contain thinking` 或 `Invalid signature in thinking block`
 
 同一个 Claude Code 会话在切换供应商或中转站后继续对话时，可能出现这两种报错：

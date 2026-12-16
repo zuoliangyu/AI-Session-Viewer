@@ -32,7 +32,7 @@
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **What's New（v3.7.3）**：升级 `serde_json` 修复三项依赖安全问题，并包含 v3.7.2 的全部改进：Web 标签页独立选择机器、回收站恢复标签与别名、Codex 用量统计修正、翻页与搜索重试，以及 Markdown 和代码高亮按需加载。详见 [CHANGELOG.md](./CHANGELOG.md#373---2026-12-13)。
+> **v3.8.0 新增会话内搜索和阅读模式**。按 `Ctrl+F` 搜索整段对话，点击 `Aa` 在精简、智能、完整阅读之间切换。长对话可以连续滚动，下次打开时回到上次的阅读位置。[体验官网演示](https://zuoliangyu.github.io/AI-Session-Viewer/) · [查看更新日志](./CHANGELOG.md#380---2026-12-16)
 >
 > **升级提示**：「修复 thinking 块」会直接改写原会话文件，改写前自动备份到应用数据目录的 `repair-backups` 文件夹；请先退出正在使用该会话的 Claude Code。源码构建需要 **Rust ≥ 1.91**。本版本的 Clippy、Rust 测试与 TypeScript 检查以 CI 为准。
 >
@@ -43,10 +43,10 @@
 <table>
   <tr>
     <td><img src="./img/messages.png" width="400" alt="消息详情与位置条"></td>
-    <td><img src="./img/projects.png" width="400" alt="项目列表"></td>
+    <td><img src="./img/reading-settings-dark.png" width="400" alt="暗色主题下的阅读设置"></td>
   </tr>
   <tr>
-    <td><img src="./img/tool-viewers.png" width="400" alt="工具调用查看器"></td>
+    <td><img src="./img/sessions.png" width="400" alt="会话卡片快捷操作"></td>
     <td><img src="./img/stats.png" width="400" alt="Token 与花费统计"></td>
   </tr>
 </table>

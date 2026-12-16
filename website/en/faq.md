@@ -5,6 +5,14 @@ description: "AI Session Viewer FAQ: 400 errors when resuming Claude Code sessio
 
 # FAQ
 
+## Where are reading modes and tool outputs?
+
+Open **Aa → Reading mode** in the message view. Smart groups consecutive reasoning and tool records. Select a summary to expand it. Text only keeps prose and error alerts. Full shows individual messages in order. Switching modes leaves the session file unchanged.
+
+## Can I find tool output from earlier in the conversation?
+
+Press `Ctrl+F` (`⌘F` on macOS) and select **Include reasoning, tool calls and output**. You can search parsed messages across all pages without loading them first. Text truncated by the source parser is unavailable.
+
 ## Resuming fails with 400: `each thinking block must contain thinking` or `Invalid signature in thinking block`
 
 When you continue the same Claude Code session after switching providers or relays, you may see one of these errors:

@@ -116,8 +116,16 @@ const EXPANDED = { messagesAllExpanded: 'true' };
 for (const theme of ['light', 'dark']) {
   const suffix = theme === 'dark' ? '-dark' : '';
   await capture(`projects${suffix}`, { theme }, (page) => go(page, '/projects'));
-  await capture(`sessions${suffix}`, { theme }, (page) => go(page, darkTheme.project));
+  await capture(`sessions${suffix}`, { theme }, async (page) => {
+    await go(page, darkTheme.project);
+    await page.locator('.session-card').first().hover();
+  });
   await capture(`messages${suffix}`, { theme, storage: EXPANDED }, (page) => go(page, darkTheme.session));
+  await capture(`reading-settings${suffix}`, { theme, storage: EXPANDED }, async (page) => {
+    await go(page, darkTheme.session);
+    await page.locator('summary[aria-label="阅读设置"]').click();
+    await page.getByLabel('阅读模式').waitFor();
+  });
 }
 await capture('codex-projects', { source: 'codex' }, (page) => go(page, '/projects'));
 
@@ -127,7 +135,7 @@ await capture('messages-toc', { storage: { ...EXPANDED, messageTocCollapsed: 'fa
 );
 await capture(
   'tool-viewers',
-  { storage: { ...EXPANDED, 'asv.hideThinkingRepairHint': 'true' } },
+  { storage: { ...EXPANDED, 'asv.hideThinkingRepairHint': 'true', 'asv.reading.v1': JSON.stringify({ mode: 'full' }) } },
   async (page) => {
     await go(page, axios.session);
     // 滚到第一个 Edit 调用（差异视图）

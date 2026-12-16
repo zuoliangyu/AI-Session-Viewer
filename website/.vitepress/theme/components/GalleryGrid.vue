@@ -17,8 +17,15 @@ const shots: Shot[] = [
     id: 'messages',
     src: '/img/messages.png',
     dark: '/img/messages-dark.png',
-    zh: ['消息', '消息详情', 'Markdown 与代码高亮，右侧位置条标出每次提问，长会话也能快速跳转。'],
-    en: ['Messages', 'Message view', 'Markdown and syntax highlighting; the position bar marks every prompt in long sessions.'],
+    zh: ['消息', '连续阅读', '按问题前后跳转，滚动时自动加载相邻消息。下次打开，回到上次停下的地方。'],
+    en: ['Messages', 'Continuous reading', 'Jump between prompts, scroll through history and return to your last reading position.'],
+  },
+  {
+    id: 'reading-settings',
+    src: '/img/reading-settings.png',
+    dark: '/img/reading-settings-dark.png',
+    zh: ['阅读设置', '在 Aa 中切换阅读模式', '选择精简、智能或完整阅读，调整字号、行距、宽度和代码换行。'],
+    en: ['Reading', 'Choose a reading mode in Aa', 'Switch between Text only, Smart and Full. Adjust type size, spacing, width and code wrapping.'],
   },
   {
     id: 'tool-viewers',
@@ -37,8 +44,8 @@ const shots: Shot[] = [
     id: 'sessions',
     src: '/img/sessions.png',
     dark: '/img/sessions-dark.png',
-    zh: ['会话', '会话列表', '别名、标签、消息数与续聊命令一目了然，可批量导出或删除。'],
-    en: ['Sessions', 'Sessions', 'Aliases, tags, message counts and resume commands at a glance; export or delete in bulk.'],
+    zh: ['会话', '会话快捷操作', '悬停或聚焦卡片即可收藏、编辑标签、导出或续聊。右键查看完整菜单。'],
+    en: ['Sessions', 'Session shortcuts', 'Hover or focus a card to bookmark, edit, export or resume. Right-click for all actions.'],
   },
   {
     id: 'search',

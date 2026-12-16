@@ -41,8 +41,9 @@ The app scans the folders above when it starts:
 
 ## 4. Everyday use
 
-- **Read a session**: open a project and pick a session. Tool calls have dedicated viewers; use the prompt outline and position bar to jump around long sessions.
-- **Search** across all projects with global search.
+- **Open a session** by clicking its card. Hover or focus for shortcuts. Right-click or press `Shift+F10` for all actions.
+- **Choose a reading mode** under **Aa**. Smart groups tool calls into expandable summaries. Text only and Full are also available. Scroll in either direction and reopen a conversation where you left off.
+- **Find a phrase** in the message view with `Ctrl+F` (`⌘F` on macOS). Use `Enter` and `Shift+Enter` to cycle through matches and `Esc` to close. Use global search to look across projects.
 - **Resume** a session in your system terminal with one click, e.g. `claude --resume <id>` or `codex resume <id>`.
 - **Fork** from any prompt to start a new session from that turn; the original stays unchanged.
 - **Statistics**: tokens, cost, per-request bills and per-project cost rankings for each source.

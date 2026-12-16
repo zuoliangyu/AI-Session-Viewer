@@ -5,8 +5,8 @@ titleTemplate: AI 编程会话浏览器
 
 hero:
   name: AI Session Viewer
-  text: AI 编程会话，一处浏览
-  tagline: 统一查看 Claude Code、Codex CLI、Grok CLI、Oh My Pi、Gemini CLI 与 Antigravity 的本地会话。全文搜索、Token 与花费统计、一键续聊，只读本机文件，不上传任何数据。
+  text: 找到上次的代码，接着聊
+  tagline: 在一个地方查看六种 AI 编程工具的本地会话。搜索一句话，跳回当时的代码，展开工具输出核对细节。会话内容留在本机。
   actions:
     - theme: brand
       text: 免费下载
@@ -25,8 +25,8 @@ features:
     link: /guide/features#六种数据源
     linkText: 数据源
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>'
-    title: 完整还原对话
-    details: Markdown 与代码高亮，Read、Edit、Bash 等工具调用分别渲染，Edit 直接显示 Diff；长会话用提问目录和位置条跳转。
+    title: 按自己的节奏阅读
+    details: Ctrl+F 搜索整个会话。用 Aa 切换精简、智能和完整阅读，调整字号与行距。再次打开时自动回到上次的阅读位置。
     link: /guide/features#消息详情
     linkText: 消息详情
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M8 17v-5"/><path d="M13 17V8"/><path d="M18 17v-3"/></svg>'
@@ -54,7 +54,7 @@ features:
 <section class="asv-home-section">
   <div class="asv-section-head">
     <h2>界面预览</h2>
-    <p>演示数据均为虚构，点击图片可放大查看。</p>
+    <p>切换查看阅读设置、会话卡片和代码差异。点击图片放大，示例数据均为虚构。</p>
   </div>
   <GalleryGrid />
 </section>

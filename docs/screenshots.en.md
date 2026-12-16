@@ -8,19 +8,22 @@ The screenshots use fictional demo data served by the web build in Docker; the d
 **Projects and sessions**
 
 <table>
+  <tbody>
   <tr>
     <td><img src="../img/projects.png" width="400" alt="Project list with tags and the recent-projects sidebar"></td>
-    <td><img src="../img/sessions.png" width="400" alt="Session list with aliases, tags, and resume commands"></td>
+    <td><img src="../img/sessions.png" width="400" alt="Session card shortcuts"></td>
   </tr>
   <tr>
     <td align="center">Projects</td>
     <td align="center">Sessions</td>
   </tr>
+  </tbody>
 </table>
 
 **Reading sessions**
 
 <table>
+  <tbody>
   <tr>
     <td><img src="../img/messages.png" width="400" alt="Message view with breadcrumb and question ticks on the position rail"></td>
     <td><img src="../img/messages-toc.png" width="400" alt="Question index"></td>
@@ -28,6 +31,14 @@ The screenshots use fictional demo data served by the web build in Docker; the d
   <tr>
     <td align="center">Messages and position rail</td>
     <td align="center">Question index</td>
+  </tr>
+  <tr>
+    <td><img src="../img/reading-settings.png" width="400" alt="Aa reading settings"></td>
+    <td><img src="../img/reading-settings-dark.png" width="400" alt="Reading modes in dark theme"></td>
+  </tr>
+  <tr>
+    <td align="center">Reading modes and typography</td>
+    <td align="center">Reading settings in dark mode</td>
   </tr>
   <tr>
     <td><img src="../img/tool-viewers.png" width="400" alt="Tool call viewers"></td>
@@ -53,11 +64,13 @@ The screenshots use fictional demo data served by the web build in Docker; the d
     <td align="center">Codex trace view</td>
     <td align="center">Repair thinking blocks</td>
   </tr>
+  </tbody>
 </table>
 
 **Search, statistics, and settings**
 
 <table>
+  <tbody>
   <tr>
     <td><img src="../img/search.png" width="400" alt="Global search"></td>
     <td><img src="../img/stats.png" width="400" alt="Token statistics"></td>
@@ -82,11 +95,13 @@ The screenshots use fictional demo data served by the web build in Docker; the d
     <td align="center">Bookmarks</td>
     <td align="center">Chat settings</td>
   </tr>
+  </tbody>
 </table>
 
 **Multiple sources and dark theme**
 
 <table>
+  <tbody>
   <tr>
     <td><img src="../img/codex-projects.png" width="400" alt="Codex projects"></td>
     <td><img src="../img/projects-dark.png" width="400" alt="Projects in dark theme"></td>
@@ -103,4 +118,5 @@ The screenshots use fictional demo data served by the web build in Docker; the d
     <td align="center">Dark theme · sessions</td>
     <td align="center">Apps · session folders per source</td>
   </tr>
+  </tbody>
 </table>
