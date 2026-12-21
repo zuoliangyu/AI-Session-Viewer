@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [3.8.1] - 2026-12-21
+
+### Fixed
+
+- macOS 下会话卡片操作菜单中「删除会话」等非首个操作点击无反应：WebKit（WKWebView）点击按钮不会移动焦点，焦点落到 `body` 时原逻辑会提前卸载菜单，导致点击事件没有触发。现在只在焦点移到菜单外的元素时关闭菜单，点击菜单外部仍会正常关闭。
+
+---
+
 ## [3.8.0] - 2026-12-16
 
 ### Added

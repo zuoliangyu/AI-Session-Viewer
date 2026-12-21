@@ -111,7 +111,14 @@ export function SessionCard({ title, selected, selecting, actions, onOpen, child
       {open && createPortal(
         <div ref={menu} role="menu" aria-label={t("会话操作")} className="session-popup"
           onBlur={(event) => {
-            if (event.relatedTarget !== more.current && !event.currentTarget.contains(event.relatedTarget)) setAnchor(null);
+            const next = event.relatedTarget;
+            // WebKit (macOS WKWebView) does not focus buttons on click: pressing
+            // another menu item drops focus to <body> (relatedTarget null) on
+            // mousedown, which would unmount the menu before its click fires.
+            // Only close when focus moves to a real element outside the menu;
+            // outside clicks are already handled by the pointerdown listener.
+            if (!(next instanceof Node)) return;
+            if (next !== more.current && !event.currentTarget.contains(next)) setAnchor(null);
           }}
           onKeyDown={(event) => {
             if (event.key === "Escape") {

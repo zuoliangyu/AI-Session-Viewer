@@ -26,7 +26,7 @@ The viewer reads local session files. Browsing does not upload them to a cloud s
 
 **Interface language:** Chinese is the default on every system. To use English, click **设置 (Settings)** in the lower-left corner, open **显示设置 (Display)**, and select **English** under **界面语言 / Language**. The change takes effect immediately and is remembered after restarting. Session content and custom names are not translated.
 
-**New in v3.8.0** — Press `Ctrl+F` (`⌘F` on macOS) to search a whole conversation. Choose Text only, Smart or Full in `Aa`, scroll through long sessions and pick up where you left off. [Try the demo](https://zuoliangyu.github.io/AI-Session-Viewer/en/) · [Read the changelog](./CHANGELOG.md#380---2026-12-16)
+**Fixed in v3.8.1** — On macOS, menu items such as **Delete session** in the session card's action menu now respond when clicked; clicking outside the menu still closes it. Since v3.8.0, press `Ctrl+F` (`⌘F` on macOS) to search a whole conversation and choose Text only, Smart or Full in `Aa`. [Try the demo](https://zuoliangyu.github.io/AI-Session-Viewer/en/) · [Read the changelog](./CHANGELOG.md#381---2026-12-21)
 
 **Upgrade notes:** **Repair thinking blocks** rewrites the original session file in place after backing it up to the `repair-backups` folder in the app data directory; exit any Claude Code using the session first. Building from source requires **Rust ≥ 1.91**. Clippy, Rust tests, and the TypeScript check for this release are verified by CI.
 
