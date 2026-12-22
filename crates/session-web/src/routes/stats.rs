@@ -48,6 +48,8 @@ pub struct RequestLogQuery {
     pub page_size: Option<usize>,
     #[serde(default)]
     pub time_zone: Option<String>,
+    #[serde(default)]
+    pub source_deleted: Option<bool>,
 }
 
 pub async fn get_request_log(
@@ -61,6 +63,7 @@ pub async fn get_request_log(
         end_date: params.end_date.filter(|s| !s.is_empty()),
         model: params.model.filter(|s| !s.is_empty()),
         time_zone: params.time_zone.filter(|s| !s.is_empty()),
+        source_deleted: params.source_deleted,
     };
     let page = params.page.unwrap_or(0);
     let page_size = params.page_size.unwrap_or(200);

@@ -3,11 +3,15 @@ use parking_lot::Mutex;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
-use crate::models::message::{DisplayMessage, PaginatedMessages};
+use crate::models::message::{DisplayContentBlock, DisplayMessage, PaginatedMessages};
 
 const MESSAGE_CACHE_CAPACITY: usize = 20;
+/// Approximate ceiling for the text held by all cached messages. The entry
+/// stored last always stays, or paging through one huge session would parse
+/// it again for every page.
+const MESSAGE_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
 const WARM_TAIL_PAGES: usize = 4;
 
 /// Messages are shared behind an `Arc` so a cache hit (and the LRU
@@ -15,11 +19,53 @@ const WARM_TAIL_PAGES: usize = 4;
 /// page/range is ever copied out.
 #[derive(Debug, Clone)]
 pub struct CachedMessages {
-    modified_key: u64,
+    signature: FileSignature,
     total: usize,
     range_start: usize,
     messages: Arc<[DisplayMessage]>,
     is_complete: bool,
+    bytes: usize,
+}
+
+/// Rough heap size of parsed messages: their text plus the structs.
+fn approximate_bytes(messages: &[DisplayMessage]) -> usize {
+    let text = |value: &Option<String>| value.as_ref().map_or(0, String::len);
+    messages
+        .iter()
+        .map(|message| {
+            let blocks: usize = message
+                .content
+                .iter()
+                .map(|block| {
+                    std::mem::size_of::<DisplayContentBlock>()
+                        + match block {
+                            DisplayContentBlock::Text { text } => text.len(),
+                            DisplayContentBlock::Thinking { thinking } => thinking.len(),
+                            DisplayContentBlock::ToolUse { id, name, input } => {
+                                id.len() + name.len() + input.len()
+                            }
+                            DisplayContentBlock::ToolResult { tool_use_id, content, .. } => {
+                                tool_use_id.len() + content.len()
+                            }
+                            DisplayContentBlock::Reasoning { text } => text.len(),
+                            DisplayContentBlock::FunctionCall { name, arguments, call_id } => {
+                                name.len() + arguments.len() + call_id.len()
+                            }
+                            DisplayContentBlock::FunctionCallOutput { call_id, output } => {
+                                call_id.len() + output.len()
+                            }
+                            DisplayContentBlock::Image { .. } => 0,
+                        }
+                })
+                .sum();
+            std::mem::size_of::<DisplayMessage>()
+                + blocks
+                + text(&message.uuid)
+                + text(&message.parent_uuid)
+                + text(&message.timestamp)
+                + text(&message.model)
+        })
+        .sum()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -30,28 +76,23 @@ pub struct PageBounds {
 }
 
 impl CachedMessages {
-    fn full(modified_key: u64, messages: Arc<[DisplayMessage]>) -> Self {
+    fn full(signature: FileSignature, messages: Arc<[DisplayMessage]>) -> Self {
         let total = messages.len();
-        Self {
-            modified_key,
-            total,
-            range_start: 0,
-            messages,
-            is_complete: true,
-        }
+        Self::partial(signature, total, 0, messages)
     }
 
     fn partial(
-        modified_key: u64,
+        signature: FileSignature,
         total: usize,
         range_start: usize,
         messages: Arc<[DisplayMessage]>,
     ) -> Self {
         let is_complete = range_start == 0 && messages.len() == total;
         Self {
-            modified_key,
+            signature,
             total,
             range_start,
+            bytes: approximate_bytes(&messages),
             messages,
             is_complete,
         }
@@ -69,7 +110,7 @@ impl CachedMessages {
     }
 
     fn should_replace(&self, incoming: &Self) -> bool {
-        if self.modified_key != incoming.modified_key {
+        if self.signature != incoming.signature {
             return true;
         }
         if incoming.is_complete && !self.is_complete {
@@ -125,6 +166,22 @@ fn modified_key_of(modified: std::time::SystemTime) -> u64 {
         .as_secs()
         .saturating_mul(1_000_000_000)
         .saturating_add(duration.subsec_nanos() as u64)
+}
+
+/// Give a rewritten session its `original` time back, so it keeps its place in
+/// the lists, but a moment later: every cache recognizes changes by the
+/// [`FileSignature`], and a rewrite can leave the length as it was.
+pub(crate) fn restore_time_after_rewrite(path: &Path, original: std::time::SystemTime) {
+    // The second step is for file systems that only store (even) seconds.
+    for step in [Duration::from_millis(1), Duration::from_secs(2)] {
+        let Some(time) = original.checked_add(step) else {
+            return;
+        };
+        let _ = filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time));
+        if file_modified_key(path).is_ok_and(|key| key != modified_key_of(original)) {
+            return;
+        }
+    }
 }
 
 /// A file's modification time (nanoseconds since the epoch) and length:
@@ -210,11 +267,12 @@ pub fn paginate_from_range(
 
 fn get_cache_entry(path: &Path) -> Result<Option<CachedMessages>, String> {
     let key = cache_key(path);
-    let modified_key = file_modified_key(path)?;
+    let signature = FileSignature::of(path)
+        .ok_or_else(|| format!("Failed to read metadata of {}", path.display()))?;
     let mut cache = global_message_cache().lock();
 
     if let Some(entry) = cache.get(&key).cloned() {
-        if entry.modified_key == modified_key {
+        if entry.signature == signature {
             return Ok(Some(entry));
         }
     }
@@ -223,18 +281,32 @@ fn get_cache_entry(path: &Path) -> Result<Option<CachedMessages>, String> {
     Ok(None)
 }
 
-fn put_cache_entry(path: &Path, entry: CachedMessages) -> Result<(), String> {
-    let key = cache_key(path);
-    let mut cache = global_message_cache().lock();
+fn put_cache_entry(path: &Path, entry: CachedMessages) {
+    insert_within(
+        &mut global_message_cache().lock(),
+        cache_key(path),
+        entry,
+        MESSAGE_CACHE_MAX_BYTES,
+    );
+}
 
-    if let Some(existing) = cache.get(&key).cloned() {
-        if !existing.should_replace(&entry) {
-            return Ok(());
-        }
+/// Insert unless the cached entry is at least as good, then drop the least
+/// recently used entries until the cache fits `max_bytes` again.
+fn insert_within(
+    cache: &mut LruCache<String, CachedMessages>,
+    key: String,
+    entry: CachedMessages,
+    max_bytes: usize,
+) {
+    if cache.get(&key).is_some_and(|existing| !existing.should_replace(&entry)) {
+        return;
     }
-
     cache.put(key, entry);
-    Ok(())
+    let mut bytes: usize = cache.iter().map(|(_, entry)| entry.bytes).sum();
+    while bytes > max_bytes && cache.len() > 1 {
+        let Some((_, dropped)) = cache.pop_lru() else { break };
+        bytes = bytes.saturating_sub(dropped.bytes);
+    }
 }
 
 /// Share a complete snapshot with readers without cloning every message or
@@ -251,7 +323,7 @@ pub(crate) fn shared_messages(
     if FileSignature::of(path) != Some(before) {
         return Err("会话文件正在变化，请重试搜索".to_string());
     }
-    put_cache_entry(path, CachedMessages::full(before.modified_key, messages.clone()))?;
+    put_cache_entry(path, CachedMessages::full(before, messages.clone()));
     Ok(messages)
 }
 
@@ -300,20 +372,90 @@ pub fn get_cached_page(
     Ok(get_cache_entry(path)?.and_then(|entry| entry.to_page(page, page_size, from_end)))
 }
 
-pub fn store_full_messages(path: &Path, messages: &[DisplayMessage]) -> Result<(), String> {
-    let modified_key = file_modified_key(path)?;
-    put_cache_entry(path, CachedMessages::full(modified_key, Arc::from(messages)))
+/// Cache a complete parse. `before` is the file's signature from *before*
+/// parsing started: when the file changed meanwhile the result is not cached,
+/// so old content is never labelled with the new version.
+pub fn store_full_messages_at(path: &Path, before: FileSignature, messages: &[DisplayMessage]) {
+    store_partial_messages_at(path, before, messages.len(), 0, messages);
 }
 
-pub fn store_partial_messages(
+/// [`store_full_messages_at`] for the messages from `range_start` on.
+pub fn store_partial_messages_at(
     path: &Path,
+    before: FileSignature,
     total: usize,
     range_start: usize,
     messages: &[DisplayMessage],
-) -> Result<(), String> {
-    let modified_key = file_modified_key(path)?;
-    put_cache_entry(
-        path,
-        CachedMessages::partial(modified_key, total, range_start, Arc::from(messages)),
-    )
+) {
+    if FileSignature::of(path) == Some(before) {
+        put_cache_entry(
+            path,
+            CachedMessages::partial(before, total, range_start, Arc::from(messages)),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_length_rewrite_changes_the_signature() {
+        let path = std::env::temp_dir().join(format!("asv-rewrite-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "openai").unwrap();
+        let before = FileSignature::of(&path).unwrap();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        std::fs::write(&path, "custom").unwrap();
+        restore_time_after_rewrite(&path, time);
+        let after = FileSignature::of(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(after.len, before.len);
+        assert!(after.modified_key > before.modified_key);
+        assert!(after.modified_key - before.modified_key <= 2_000_000_000);
+    }
+
+    fn message(text: &str) -> DisplayMessage {
+        DisplayMessage {
+            uuid: None,
+            parent_uuid: None,
+            role: "user".to_string(),
+            timestamp: None,
+            model: None,
+            content: vec![DisplayContentBlock::Text { text: text.to_string() }],
+        }
+    }
+
+    #[test]
+    fn a_file_changed_while_parsing_is_not_cached() {
+        let path = std::env::temp_dir().join(format!("asv-state-{}.jsonl", uuid::Uuid::new_v4()));
+        std::fs::write(&path, "one\n").unwrap();
+        let before = FileSignature::of(&path).unwrap();
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        store_full_messages_at(&path, before, &[message("one")]);
+        assert!(get_cached_full_messages(&path).unwrap().is_none());
+
+        let before = FileSignature::of(&path).unwrap();
+        store_full_messages_at(&path, before, &[message("one"), message("two")]);
+        assert_eq!(get_cached_full_messages(&path).unwrap().unwrap().len(), 2);
+        clear_message_cache_for_path(&path);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_cache_is_bounded_by_bytes_but_keeps_the_newest_entry() {
+        let entry = |size: usize| {
+            CachedMessages::full(FileSignature::default(), Arc::from([message(&"x".repeat(size))]))
+        };
+        let mut cache = LruCache::new(NonZeroUsize::new(20).unwrap());
+        insert_within(&mut cache, "a".into(), entry(4_000), 10_000);
+        insert_within(&mut cache, "b".into(), entry(4_000), 10_000);
+        assert_eq!(cache.len(), 2);
+        insert_within(&mut cache, "c".into(), entry(4_000), 10_000);
+        assert!(!cache.contains("a"));
+        assert!(cache.contains("b") && cache.contains("c"));
+        insert_within(&mut cache, "huge".into(), entry(50_000), 10_000);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains("huge"));
+    }
 }

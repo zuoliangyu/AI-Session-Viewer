@@ -6,6 +6,7 @@ import { useParams, useNavigate } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAppStore } from "../../stores/appStore";
 import {
+  Archive,
   MessageSquare,
   Check,
   Clock,
@@ -33,7 +34,8 @@ import { ExportFormatMenu } from "./ExportFormatMenu";
 import { ScanProgressView } from "../common/ScanProgressView";
 import { ProjectSkillsPanel } from "../skills/ProjectSkillsPanel";
 import { saveExport, saveExportMany } from "../../services/exportHelpers";
-import type { ExportFormat, SessionIndexEntry } from "../../types";
+import type { ExportContent, ExportFormat, SessionIndexEntry } from "../../types";
+import { errorText } from "../../utils/errors";
 import { formatDateOnly, formatDateTime } from "../../utils/dateTime";
 import { getResumeCommand } from "../../utils/resumeCommand";
 import { isRemoteNodeActive } from "../../services/nodeConfig";
@@ -102,8 +104,9 @@ export function SessionsPage() {
 
   const [showCleanDialog, setShowCleanDialog] = useState(false);
   const [cleanSelected, setCleanSelected] = useState<Set<string>>(new Set());
-  const [cleanError, setCleanError] = useState<string | null>(null);
+  const [cleanFailures, setCleanFailures] = useState<{ filePath: string; name: string; reason: string }[]>([]);
   const [cleaning, setCleaning] = useState(false);
+  const [archivedOnly, setArchivedOnly] = useState(false);
 
   // 多选模式（批量导出 / 批量删除）
   const [selectMode, setSelectMode] = useState(false);
@@ -140,6 +143,7 @@ export function SessionsPage() {
   const corruptSessions = invalidSessions.filter((s) => s.status === "corrupt");
 
   useEffect(() => {
+    setArchivedOnly(false);
     if (projectId) {
       selectProject(projectId);
     }
@@ -233,16 +237,20 @@ export function SessionsPage() {
       },
     ];
     if (canResume(session)) {
+      // Codex refuses to resume an archived thread until it is unarchived.
+      const blocked = session.archived
+        ? t("已归档的 Codex 会话需先执行 codex unarchive {{id}} 取消归档，才能续聊", { id: sessionId })
+        : null;
       const hint = source === "antigravity" && antigravityGeminiDir(filePath)
         ? "\n" + t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY") : "";
       if (USE_TAURI_TRANSPORT) actions.push({
-        label: t("终端续聊"), title: t("在终端中恢复此会话") + hint, icon: Play, quick: true,
-        run: (event) => handleResume(event, sessionId, session.projectPath || session.cwd || project?.displayPath || null, filePath),
+        label: t("终端续聊"), title: blocked ?? t("在终端中恢复此会话") + hint, icon: Play, quick: true,
+        run: blocked ? undefined : (event) => handleResume(event, sessionId, session.projectPath || session.cwd || project?.displayPath || null, filePath),
       });
       actions.push({
-        label: copied ? t("已复制") : t("复制命令"), title: t("复制恢复命令") + hint,
+        label: copied ? t("已复制") : t("复制命令"), title: blocked ?? t("复制恢复命令") + hint,
         icon: copied ? Check : Copy, quick: !USE_TAURI_TRANSPORT,
-        run: (event) => handleCopyCommand(event, sessionId, filePath),
+        run: blocked ? undefined : (event) => handleCopyCommand(event, sessionId, filePath),
       });
     }
     if (source === "codex") actions.push({
@@ -276,13 +284,19 @@ export function SessionsPage() {
     }
   };
 
-  // Filter sessions by tags
-  const filteredSessions =
-    tagFilter.length > 0
-      ? sessions.filter((s) =>
-          tagFilter.every((t) => s.tags?.includes(t))
-        )
-      : sessions;
+  // Filter sessions by tags and archive state. The archive filter only applies
+  // while there is something archived, or its button would vanish while active.
+  const archivedCount = sessions.filter((s) => s.archived).length;
+  const showArchivedOnly = archivedOnly && archivedCount > 0;
+  const filteredSessions = useMemo(
+    () =>
+      tagFilter.length > 0 || showArchivedOnly
+        ? sessions.filter(
+            (s) => (!showArchivedOnly || s.archived) && tagFilter.every((tag) => s.tags?.includes(tag)),
+          )
+        : sessions,
+    [sessions, tagFilter, showArchivedOnly],
+  );
 
   // 预计算每个会话的日期文案：date-fns 较重，几百行 × 每行两次会在切换选择
   // 模式（整列表重渲染）时造成明显卡顿。按 sessions 缓存，仅在会话列表变化时重算。
@@ -334,10 +348,10 @@ export function SessionsPage() {
   });
 
   // 单会话导出
-  const handleExportSingle = async (s: SessionIndexEntry, fmt: ExportFormat) => {
+  const handleExportSingle = async (s: SessionIndexEntry, fmt: ExportFormat, scope: ExportContent) => {
     setExportError(null);
     try {
-      const content = await api.exportSession(source, s.filePath, fmt);
+      const content = await api.exportSession(source, s.filePath, fmt, scope);
       await saveExport(content, sessionFilenameBase(s), fmt);
     } catch (err) {
       setExportError(typeof err === "string" ? err : String(err));
@@ -346,14 +360,14 @@ export function SessionsPage() {
   };
 
   // 批量导出：逐个取内容再一次性保存到目录（Tauri）或逐个下载（Web）
-  const handleBatchExport = async (fmt: ExportFormat) => {
+  const handleBatchExport = async (fmt: ExportFormat, scope: ExportContent) => {
     if (selectedSessions.length === 0) return;
     setBatchBusy(true);
     setExportError(null);
     try {
       const items = [];
       for (const s of selectedSessions) {
-        const content = await api.exportSession(source, s.filePath, fmt);
+        const content = await api.exportSession(source, s.filePath, fmt, scope);
         items.push({ content, filenameBase: sessionFilenameBase(s) });
       }
       await saveExportMany(items, fmt);
@@ -401,6 +415,35 @@ export function SessionsPage() {
     }
   };
 
+  // 清理空会话：后端逐个重新读取，确认为空才移入回收站。
+  const handleClean = async () => {
+    const targets = emptySessions.filter((s) => cleanSelected.has(s.filePath));
+    if (targets.length === 0) return;
+    setCleaning(true);
+    setCleanFailures([]);
+    try {
+      const results = await Promise.allSettled(
+        targets.map((s) => deleteSession(s.filePath, s.sessionId, true)),
+      );
+      const failures = results.flatMap((result, index) =>
+        result.status === "rejected"
+          ? [{
+              filePath: targets[index].filePath,
+              name: sessionFilenameBase(targets[index]),
+              reason: errorText(result.reason),
+            }]
+          : [],
+      );
+      // selectProject 会重读全分类并自动重填 sessions + invalidSessions
+      await selectProject(projectId);
+      setCleanFailures(failures);
+      setCleanSelected(new Set());
+      if (failures.length === 0) setShowCleanDialog(false);
+    } finally {
+      setCleaning(false);
+    }
+  };
+
   return (
     <div className="flex flex-col h-full">
       <div className="workspace-list-header">
@@ -416,11 +459,23 @@ export function SessionsPage() {
         description={project?.displayPath}
         actions={<>
           <select aria-label={t("会话显示方式")} className="toolbar-button" value={sessionView} onChange={(event) => { setSessionView(event.target.value); localStorage.setItem("sessionLayout", event.target.value); }}><option value="grid">{t("网格")}</option><option value="list">{t("列表")}</option></select>
+          {archivedCount > 0 && (
+            <button
+              type="button"
+              aria-pressed={showArchivedOnly}
+              onClick={() => setArchivedOnly(!showArchivedOnly)}
+              title={t("只看已归档的会话")}
+              className={`toolbar-button ${showArchivedOnly ? "border-primary text-primary" : ""}`}
+            >
+              <Archive className="w-3.5 h-3.5" />
+              {t("已归档")} ({archivedCount})
+            </button>
+          )}
           {canDelete && emptySessions.length > 0 && (
             <button
               onClick={() => {
                 setCleanSelected(new Set(emptySessions.map((s) => s.filePath)));
-                setCleanError(null);
+                setCleanFailures([]);
                 setShowCleanDialog(true);
               }}
               className="toolbar-button hover:text-destructive"
@@ -524,7 +579,7 @@ export function SessionsPage() {
         />
       ) : filteredSessions.length === 0 ? (
         <EmptyState
-          title={tagFilter.length > 0 ? t("没有匹配筛选条件的会话。") : t("此项目没有会话记录。")}
+          title={tagFilter.length > 0 || showArchivedOnly ? t("没有匹配筛选条件的会话。") : t("此项目没有会话记录。")}
         />
       ) : (
         <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative", width: "100%" }}>
@@ -595,9 +650,23 @@ export function SessionsPage() {
                     )}
                   <div className="session-metadata mt-auto flex items-center gap-x-3 gap-y-1 pt-2 text-xs text-muted-foreground">
                     {session.messageCount != null && (
-                      <span className="flex items-center gap-1">
+                      <span className="flex items-center gap-1" title={session.messageCountPending ? t("正在后台统计消息数量") : undefined}>
                         <MessageSquare className="w-3 h-3" />
-                        {session.messageCount} {t("条消息")}</span>
+                        {!session.messageCountPending
+                          ? <>{session.messageCount} {t("条消息")}</>
+                          : session.messageCount > 0
+                            ? t("{{count}}+ 条消息（统计中）", { count: session.messageCount })
+                            : t("消息统计中")}</span>
+                    )}
+                    {session.archived && (
+                      <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning" title={t("此会话已在 Codex 中归档")}>
+                        {t("已归档")}
+                      </span>
+                    )}
+                    {session.compressed && (
+                      <span className="rounded bg-muted px-1.5 py-0.5" title={t("Codex 已把这个闲置会话压缩为 .jsonl.zst，查看、搜索和导出不受影响")}>
+                        {t("已压缩")}
+                      </span>
                     )}
                     <div className="session-secondary">
                     {session.gitBranch && (
@@ -710,7 +779,18 @@ export function SessionsPage() {
             <h3 className="text-lg font-semibold mb-1">{t("清理空会话")}</h3>
             <p className="text-sm text-muted-foreground mb-4">
               {t("以下会话没有消息记录，选择后点击删除。")}</p>
-            {cleanError && <p className="mb-4 text-sm text-destructive">{cleanError}</p>}
+            {cleanFailures.length > 0 && (
+              <div role="alert" className="mb-4 max-h-40 overflow-y-auto rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+                <p className="mb-1 font-medium">{t("{{count}} 个会话未清理：", { count: cleanFailures.length })}</p>
+                <ul className="space-y-1">
+                  {cleanFailures.map((failure) => (
+                    <li key={failure.filePath} className="break-words" title={failure.filePath}>
+                      <span className="font-mono">{failure.name}</span>{" · "}{failure.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="space-y-1 max-h-60 overflow-y-auto mb-4">
               {emptySessions.map((s) => (
                 <label
@@ -756,35 +836,14 @@ export function SessionsPage() {
                 <button
                   onClick={() => {
                     setShowCleanDialog(false);
-                    setCleanError(null);
+                    setCleanFailures([]);
                   }}
                   disabled={cleaning}
                   className="px-4 py-2 text-sm rounded-md border border-border hover:bg-accent transition-colors"
                 >
                   {t("取消")}</button>
                 <button
-                  onClick={async () => {
-                    if (cleanSelected.size === 0) return;
-                    setCleaning(true);
-                    setCleanError(null);
-                    try {
-                      const targets = emptySessions.filter((s) => cleanSelected.has(s.filePath));
-                      const results = await Promise.allSettled(
-                        targets.map((s) => deleteSession(s.filePath, s.sessionId))
-                      );
-                      const failed = results.find((result) => result.status === "rejected");
-                      if (failed?.status === "rejected") throw failed.reason;
-                      // selectProject 会重读全分类并自动重填 sessions + invalidSessions
-                      await selectProject(projectId);
-                      setShowCleanDialog(false);
-                      setCleanSelected(new Set());
-                    } catch (err) {
-                      console.error("Failed to clean sessions:", err);
-                      setCleanError(err instanceof Error ? err.message : String(err));
-                    } finally {
-                      setCleaning(false);
-                    }
-                  }}
+                  onClick={() => void handleClean()}
                   disabled={cleaning || cleanSelected.size === 0}
                   className="px-4 py-2 text-sm rounded-md bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors"
                 >
@@ -844,7 +903,7 @@ export function SessionsPage() {
         <ExportFormatMenu
           anchorRect={exportMenu.rect}
           onClose={() => setExportMenu(null)}
-          onPick={(fmt) => handleExportSingle(exportMenu.session, fmt)}
+          onPick={(fmt, scope) => handleExportSingle(exportMenu.session, fmt, scope)}
         />
       )}
 
@@ -854,7 +913,7 @@ export function SessionsPage() {
           anchorRect={batchExportRect}
           title={t("导出选中 {{v0}} 个", { v0: selectedSessions.length })}
           onClose={() => setBatchExportRect(null)}
-          onPick={(fmt) => handleBatchExport(fmt)}
+          onPick={(fmt, scope) => handleBatchExport(fmt, scope)}
         />
       )}
 

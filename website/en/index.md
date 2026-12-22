@@ -31,7 +31,7 @@ features:
     linkText: Message view
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M8 17v-5"/><path d="M13 17V8"/><path d="M18 17v-3"/></svg>'
     title: Search and cost statistics
-    details: Full-text search across projects and sources, with results that open the exact message. Tokens and cost by day, model and project, down to per-request bills.
+    details: Full-text search across all projects of the current source, with results that open the exact message. Tokens and cost by day, model and project, down to per-request bills.
     link: /en/guide/features
     linkText: How it is counted
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>'

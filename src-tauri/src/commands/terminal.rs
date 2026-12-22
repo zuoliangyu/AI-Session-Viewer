@@ -1,11 +1,14 @@
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
+use serde_json::Value;
 use session_core::fork::{ForkRequest, ForkResult};
 use session_core::metadata::validate_session_id;
-use session_core::models::session::{SessionsIndex, SessionsIndexFileEntry};
+use session_core::models::session::SessionsIndexFileEntry;
 use session_core::parser::jsonl as claude_parser;
+use session_core::persistence::replace_file_preserving;
 use session_core::sources::resume_command_for_session;
 #[cfg(test)]
 use session_core::sources::resume_command;
@@ -232,38 +235,86 @@ fn resolve_project_path(source: &str, project_path: &str, file_path: Option<&str
 /// Ensure a session entry exists in sessions-index.json so that
 /// `claude --resume {id}` can discover it. Orphan sessions (e.g. from
 /// Ctrl+C exits) exist on disk but are missing from the index.
+///
+/// Best effort: a failure is logged and the terminal opens anyway.
 fn ensure_session_in_index(session_id: &str, file_path: &str, project_path: &str) {
     let session_file = Path::new(file_path);
-    let parent = match session_file.parent() {
-        Some(p) => p,
-        None => return,
-    };
-
-    let index_path = parent.join("sessions-index.json");
-
-    // Read existing index or create a new one
-    let mut index: SessionsIndex = if index_path.exists() {
-        match fs::read_to_string(&index_path)
-            .ok()
-            .and_then(|c| serde_json::from_str(&c).ok())
-        {
-            Some(idx) => idx,
-            None => return, // Can't parse existing index, don't risk corrupting it
-        }
-    } else {
-        SessionsIndex {
-            version: Some(1),
-            entries: Vec::new(),
-            original_path: Some(project_path.to_string()),
-        }
-    };
-
-    // Already in index — nothing to do
-    if index.entries.iter().any(|e| e.session_id == session_id) {
+    let Some(parent) = session_file.parent() else {
         return;
+    };
+    let result = add_to_index(
+        &parent.join("sessions-index.json"),
+        session_id,
+        project_path,
+        || build_index_entry(session_id, session_file, project_path),
+    );
+    if let Err(error) = result {
+        eprintln!("[terminal] Failed to add session {session_id} to the Claude index: {error}");
     }
+}
 
-    // Build an entry from the JSONL file metadata (one pass over the file).
+/// Add an entry unless the session is already listed. Claude Code rewrites
+/// this file too, so it is only replaced if it still holds what was read here;
+/// otherwise the new content is read and checked again.
+fn add_to_index(
+    index_path: &Path,
+    session_id: &str,
+    project_path: &str,
+    build_entry: impl FnOnce() -> SessionsIndexFileEntry,
+) -> Result<(), String> {
+    const ATTEMPTS: u32 = 3;
+    const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+    let mut build_entry = Some(build_entry);
+    let mut entry = Value::Null;
+    let mut last_error = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_DELAY);
+        }
+        let (original, mut index) = match fs::read(index_path) {
+            Ok(bytes) => {
+                // Edited as plain JSON to keep fields this app doesn't know.
+                let index: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("unreadable index, left unchanged: {e}"))?;
+                (bytes, index)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                Vec::new(),
+                serde_json::json!({ "version": 1, "entries": [], "originalPath": project_path }),
+            ),
+            Err(error) => return Err(error.to_string()),
+        };
+        let entries = index
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .ok_or("the index has no entries list, left unchanged")?;
+        if entries
+            .iter()
+            .any(|e| e.get("sessionId").and_then(Value::as_str) == Some(session_id))
+        {
+            return Ok(());
+        }
+        if let Some(build) = build_entry.take() {
+            entry = serde_json::to_value(build()).map_err(|e| e.to_string())?;
+        }
+        entries.push(entry.clone());
+
+        let updated = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
+        match replace_file_preserving(index_path, &original, &updated) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+/// Build an entry from the JSONL file metadata (one pass over the file).
+fn build_index_entry(
+    session_id: &str,
+    session_file: &Path,
+    project_path: &str,
+) -> SessionsIndexFileEntry {
     let scan = claude_parser::scan_session_file_once(session_file);
     let (first_prompt, git_branch, cwd, message_count) = match scan {
         Some(scan) => (
@@ -299,9 +350,9 @@ fn ensure_session_in_index(session_id: &str, file_path: &str, project_path: &str
         })
     });
 
-    index.entries.push(SessionsIndexFileEntry {
+    SessionsIndexFileEntry {
         session_id: session_id.to_string(),
-        full_path: Some(file_path.to_string()),
+        full_path: Some(session_file.to_string_lossy().into_owned()),
         file_mtime: mtime,
         first_prompt,
         message_count: Some(message_count),
@@ -310,14 +361,6 @@ fn ensure_session_in_index(session_id: &str, file_path: &str, project_path: &str
         git_branch,
         project_path: cwd.or_else(|| Some(project_path.to_string())),
         is_sidechain: Some(false),
-    });
-
-    // Write back (atomic: tmp + rename)
-    if let Ok(json) = serde_json::to_string_pretty(&index) {
-        let tmp_path = index_path.with_extension("json.tmp");
-        if fs::write(&tmp_path, &json).is_ok() {
-            let _ = fs::rename(&tmp_path, &index_path);
-        }
     }
 }
 
@@ -331,7 +374,105 @@ fn normalize_path(path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{resume_command, validate_shell_safe_session_id};
+    use super::{
+        add_to_index, build_index_entry, resume_command, validate_shell_safe_session_id, Value,
+    };
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ai-session-viewer-terminal-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn listed_ids(index_path: &Path) -> Vec<String> {
+        let index: Value = serde_json::from_slice(&fs::read(index_path).unwrap()).unwrap();
+        let entries = index["entries"].as_array().unwrap();
+        entries
+            .iter()
+            .map(|e| e["sessionId"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn index_entry_is_added_once_and_unknown_fields_survive() {
+        let dir = TempDir::new();
+        let index_path = dir.0.join("sessions-index.json");
+        let entry = |id: &'static str| move || build_index_entry(id, Path::new("x.jsonl"), "/p");
+
+        add_to_index(&index_path, "a", "/p", entry("a")).unwrap();
+        assert_eq!(listed_ids(&index_path), ["a"]);
+
+        fs::write(
+            &index_path,
+            r#"{"version":1,"future":true,"entries":[{"sessionId":"a","summary":"kept"}]}"#,
+        )
+        .unwrap();
+        add_to_index(&index_path, "b", "/p", entry("b")).unwrap();
+        assert_eq!(listed_ids(&index_path), ["a", "b"]);
+        let index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        assert_eq!(index["future"], true);
+        assert_eq!(index["entries"][0]["summary"], "kept");
+
+        let before = fs::read(&index_path).unwrap();
+        add_to_index(&index_path, "b", "/p", || panic!("already listed")).unwrap();
+        assert_eq!(fs::read(&index_path).unwrap(), before);
+    }
+
+    #[test]
+    fn index_changed_meanwhile_is_read_again() {
+        let dir = TempDir::new();
+        let index_path = dir.0.join("sessions-index.json");
+        // The entry is built between reading and writing the index, so
+        // changing the file there acts as a concurrent Claude Code.
+        let changed_while_building = |content: &'static str| {
+            let index_path = index_path.clone();
+            move || {
+                fs::write(&index_path, content).unwrap();
+                build_index_entry("mine", Path::new("x.jsonl"), "/p")
+            }
+        };
+
+        let other = r#"{"version":1,"entries":[{"sessionId":"other"}]}"#;
+        add_to_index(&index_path, "mine", "/p", changed_while_building(other)).unwrap();
+        assert_eq!(listed_ids(&index_path), ["other", "mine"]);
+
+        fs::write(&index_path, other).unwrap();
+        let registered = r#"{"version":1,"entries":[{"sessionId":"mine"}]}"#;
+        add_to_index(
+            &index_path,
+            "mine",
+            "/p",
+            changed_while_building(registered),
+        )
+        .unwrap();
+        assert_eq!(listed_ids(&index_path), ["mine"]);
+    }
+
+    #[test]
+    fn unreadable_index_is_left_unchanged() {
+        let dir = TempDir::new();
+        let index_path = dir.0.join("sessions-index.json");
+        for content in ["", "{broken", "[]", r#"{"version":1}"#] {
+            fs::write(&index_path, content).unwrap();
+            assert!(add_to_index(&index_path, "a", "/p", || panic!("not needed")).is_err());
+            assert_eq!(fs::read_to_string(&index_path).unwrap(), content);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -20,8 +20,15 @@ export interface BackupSummary {
   createdAt: string;
   targetProvider: string;
   changedSessionCount: number;
-  /** `sync` (rollout / SQLite rewrite or clone) or `repair` (config.toml only). */
+  /** `sync` (rollout / SQLite rewrite or clone), `repair` (config.toml only)
+   *  or `restore` (saved automatically before a restore). */
   kind: string;
+}
+
+/** A session file an operation left untouched, and why. */
+export interface SessionFailure {
+  path: string;
+  reason: string;
 }
 
 export interface ProviderSyncStatus {
@@ -41,6 +48,10 @@ export interface ProviderSyncStatus {
   mismatchedRollouts: number;
   mismatchedArchived: number;
   mismatchedSqliteThreads: number;
+  /** `.jsonl.zst` rollouts, included in the stats but never rewritten.
+   *  Absent when a remote node runs an older version. */
+  compressedRollouts?: number;
+  mismatchedCompressed?: number;
   encryptedWarnings: EncryptedWarning[];
   backups: BackupSummary[];
   missingProviders: MissingProvider[];
@@ -54,15 +65,19 @@ export interface SyncResult {
   updatedRollouts: number;
   updatedSqliteRows: number;
   globalStateUpdated: boolean;
+  globalStateError?: string | null;
   configUpdated: boolean;
-  skippedLocked: string[];
+  failedRollouts?: SessionFailure[];
+  /** Compressed sessions still saved under another provider. */
+  skippedCompressed?: string[];
 }
 
 export interface CloneResult {
   backupDir: string;
   targetProvider: string;
   cloned: number;
-  skipped: string[];
+  /** Nodes older than 3.9 send only the paths. */
+  skipped: Array<SessionFailure | string>;
   newSessionIds: string[];
   encryptedSessionIds: string[];
 }
@@ -77,6 +92,9 @@ export interface RestoreOptions {
 export interface RestoreResult {
   restoredFiles: number;
   restoredSessions: number;
+  failedSessions?: SessionFailure[];
+  /** Backup of the state right before the restore. */
+  safetyBackupDir?: string;
 }
 
 /** Provider id referenced by sessions that Codex cannot resolve (neither

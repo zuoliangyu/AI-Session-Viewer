@@ -1,6 +1,8 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { useCallback, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { hitTicks } from "../../services/findPosition";
+import type { FindSelection } from "../../services/sessionFind";
 import { getQuestionHue } from "./questionPalette";
 
 export interface RailMarker {
@@ -20,8 +22,14 @@ interface Props {
   markers?: RailMarker[];
   activeMarkerId?: string | null;
   onMarkerClick?: (id: string) => void;
+  /** Hits of the search inside this session, drawn along the left edge. */
+  find?: FindSelection | null;
+  /** Number of messages the hit positions refer to. */
+  total?: number;
 }
 
+/** Ticks closer than this would only overlap, so their hits share one. */
+const HIT_TICK_PX = 3;
 const clampPercent = (value: number) => Math.max(0, Math.min(100, value));
 
 /**
@@ -37,10 +45,25 @@ export function SessionPositionRail({
   markers = [],
   activeMarkerId = null,
   onMarkerClick,
+  find = null,
+  total = 0,
 }: Props) {
   const { t } = useTranslation();
   const [hoveredMarker, setHoveredMarker] = useState<RailMarker | null>(null);
   const trackRef = useRef<HTMLDivElement>(null);
+  const [trackHeight, setTrackHeight] = useState(0);
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const observer = new ResizeObserver(() => setTrackHeight(track.clientHeight));
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, []);
+  const byMessage = find?.byMessage;
+  const hits = useMemo(
+    () => byMessage && trackHeight > 0 && total > 0 ? hitTicks(byMessage, total, trackHeight / HIT_TICK_PX) : [],
+    [byMessage, total, trackHeight],
+  );
   const pointerIdRef = useRef<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const [dragPercent, setDragPercent] = useState(0);
@@ -118,6 +141,22 @@ export function SessionPositionRail({
           }`}
           style={{ top: `${displayPercent}%` }}
         />
+        {/* Search hits; the track itself handles the click, so a tick is not a target. */}
+        {hits.map((hit) => (
+          <div
+            key={hit.percent}
+            aria-hidden="true"
+            className="pointer-events-none absolute right-full mr-px h-0.5 w-2 -translate-y-1/2 rounded-full bg-warning"
+            style={{ top: `${hit.percent}%`, opacity: Math.min(1, 0.55 + hit.count * 0.1) }}
+          />
+        ))}
+        {find && total > 0 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute right-full mr-px h-1 w-3 -translate-y-1/2 rounded-full bg-orange-600"
+            style={{ top: `${clampPercent((find.active.messageIndex / Math.max(1, total - 1)) * 100)}%` }}
+          />
+        )}
         {/* User-question ticks, placed at their true position in the session */}
         {markers.map((marker, index) => {
           const hue = getQuestionHue(index);

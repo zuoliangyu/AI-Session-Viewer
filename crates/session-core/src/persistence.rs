@@ -75,6 +75,93 @@ impl Drop for StateLock {
     }
 }
 
+/// Replace a file owned by another program (`~/.claude.json`, a CLI's
+/// settings, …) after editing the bytes read earlier. `expected` is exactly
+/// what the caller read; the replacement is refused when the file has changed
+/// since, so a running CLI's update is never overwritten with stale content.
+///
+/// A missing file reads as empty: pass an empty `expected` to create it. The
+/// new content goes through a uniquely named temporary file in the same
+/// directory that takes over the original's permissions; a symbolic link is
+/// followed, so the link itself stays in place.
+pub fn replace_file_preserving(
+    path: &Path,
+    expected: &[u8],
+    new: &[u8],
+) -> Result<(), String> {
+    let describe = |error: std::io::Error| format!("保存 {} 失败：{error}", path.display());
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
+        Err(error) => return Err(describe(error)),
+    };
+    let original = match fs::metadata(&target) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(describe(error)),
+    };
+    let ensure_unchanged = || -> Result<(), String> {
+        let current = match fs::read(&target) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(describe(error)),
+        };
+        if current == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} 已被其他程序修改，未覆盖，请重试",
+                path.display()
+            ))
+        }
+    };
+    ensure_unchanged()?;
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("保存 {} 失败：缺少上级目录", path.display()))?;
+    let temporary = parent.join(format!(".asv-write-{}.tmp", uuid::Uuid::new_v4()));
+    let result = write_temporary(&temporary, original.as_ref(), new)
+        .map_err(describe)
+        // Checked again right before the rename to keep the window minimal.
+        .and_then(|()| ensure_unchanged())
+        .and_then(|()| fs::rename(&temporary, &target).map_err(describe));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Create `temporary` with `bytes`. These files can hold credentials, so on
+/// Unix the file is private from the start and only then takes over the
+/// original's owner and mode.
+fn write_temporary(
+    temporary: &Path,
+    original: Option<&fs::Metadata>,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temporary)?;
+    file.write_all(bytes)?;
+    if let Some(metadata) = original {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Only root can give files away; for the usual single-user case
+            // the owner already matches and a failure changes nothing.
+            let _ = std::os::unix::fs::chown(temporary, Some(metadata.uid()), Some(metadata.gid()));
+        }
+        file.set_permissions(metadata.permissions())?;
+    }
+    file.sync_all()
+}
+
 /// Only absence is an empty store. Invalid/unreadable data must never be
 /// mistaken for empty state by a writer and overwritten on its next update.
 pub(crate) fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
@@ -195,6 +282,62 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{broken");
+    }
+
+    fn temporary_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(".asv-write-")
+            })
+            .count()
+    }
+
+    #[test]
+    fn replace_file_preserving_refuses_concurrent_changes() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.json");
+        fs::write(&path, b"old").unwrap();
+
+        replace_file_preserving(&path, b"old", b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        // Another program rewrote the file after the caller read "new".
+        fs::write(&path, b"theirs").unwrap();
+        assert!(replace_file_preserving(&path, b"new", b"ours").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(temporary_files(&dir.0), 0);
+    }
+
+    #[test]
+    fn replace_file_preserving_creates_only_an_absent_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("settings.json");
+        assert!(replace_file_preserving(&path, b"expected", b"new").is_err());
+        assert!(!path.exists());
+        replace_file_preserving(&path, b"", b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(temporary_files(&dir.0), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_preserving_keeps_mode_and_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let target = dir.0.join("real.json");
+        let link = dir.0.join("link.json");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        replace_file_preserving(&link, b"old", b"new").unwrap();
+        let link_type = fs::symlink_metadata(&link).unwrap().file_type();
+        assert!(link_type.is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
     }
 
     #[test]

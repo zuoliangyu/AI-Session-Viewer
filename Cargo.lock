@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "ai-session-viewer"
-version = "3.8.1"
+version = "3.9.0"
 dependencies = [
  "chrono",
  "notify",
@@ -36,7 +36,6 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
- "tauri-plugin-fs",
  "tauri-plugin-process",
  "tauri-plugin-shell",
  "tauri-plugin-updater",
@@ -4176,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "session-core"
-version = "3.8.1"
+version = "3.9.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4203,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "session-web"
-version = "3.8.1"
+version = "3.9.0"
 dependencies = [
  "axum",
  "clap",

@@ -2,9 +2,11 @@ import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
 import { memo, useMemo } from "react";
 import type { DisplayMessage } from "../../types";
-import { ChevronDown, ChevronRight, Wrench, Brain, Copy, Check } from "lucide-react";
-import { formatTime, cleanMessageText, stripAnsi } from "./utils";
-import { ToolViewer } from "../chat/tool-viewers/ToolViewers";
+import { ChevronDown, ChevronRight, Brain, Copy, Check } from "lucide-react";
+import { formatTime, cleanMessageText } from "./utils";
+import type { ToolCallBlock as ToolCallContent } from "../../services/toolCalls";
+import { ToolCallBlock } from "./ToolCallBlock";
+import { ImageBlock } from "./ImageBlock";
 import { MarkdownContent } from "./MarkdownContent";
 import { useFindRow } from "./FindHighlight";
 import { useReadingBlocks } from "./ReadingGroups";
@@ -25,9 +27,6 @@ interface Props {
   toolResults?: ToolResultLookup;
   showTimestamp: boolean;
   showModel: boolean;
-  threadAnchor?: string | null;
-  threadHint?: string | null;
-  layout?: "default" | "thread";
 }
 
 const MARKDOWN_CLASS_NAME = "prose prose-sm max-w-none p-0 text-sm leading-relaxed [&>*:first-child]:mt-0 [&>*:last-child]:mb-0";
@@ -39,9 +38,6 @@ export const AssistantMessage = memo(function AssistantMessage({
   toolResults,
   showTimestamp,
   showModel,
-  threadAnchor,
-  threadHint,
-  layout = "default",
 }: Props) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
@@ -67,6 +63,7 @@ export const AssistantMessage = memo(function AssistantMessage({
     if (raw) {
       return raw.length > 140 ? `${raw.slice(0, 140)}…` : raw;
     }
+    if (message.content.some((b) => b.type === "image")) return t("（图片）");
     const hasTool = message.content.some((b) => b.type === "tool_use" || b.type === "function_call");
     if (hasTool) return t("（工具调用）");
     const hasThinking = message.content.some((b) => b.type === "thinking" || b.type === "reasoning");
@@ -81,7 +78,6 @@ export const AssistantMessage = memo(function AssistantMessage({
     await copy(copyText);
   };
 
-  const isThreadLayout = layout === "thread";
   const joined = continuation && (messageExpanded || !!highlight);
   const metaContent = (
     <>
@@ -93,11 +89,6 @@ export const AssistantMessage = memo(function AssistantMessage({
         {messageExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
       </button>
       {!joined && <span className="text-sm font-semibold">{assistantName}</span>}
-      {!joined && threadAnchor && (
-        <span className="rounded-full border border-border bg-muted/60 px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-          {threadAnchor}
-        </span>
-      )}
       {!joined && showModel && message.model && (
         <span className="rounded bg-muted/50 px-1.5 py-0.5 text-xs text-muted-foreground">
           {message.model}
@@ -122,19 +113,14 @@ export const AssistantMessage = memo(function AssistantMessage({
   ) : null;
 
   return (
-    <div className={`reply-body group/assistant ${joined ? "reply-continuation" : isThreadLayout ? "w-full" : "flex gap-3"}`}>
-      {!joined && !isThreadLayout && <SourceAvatar source={source} />}
+    <div className={`reply-body group/assistant ${joined ? "reply-continuation" : "flex gap-3"}`}>
+      {!joined && <SourceAvatar source={source} />}
       <div className="min-w-0 flex-1">
         <div className={joined ? "reply-inline-actions" : "mb-1 flex flex-wrap items-center gap-2"}
           title={joined && showTimestamp && message.timestamp ? formatTime(message.timestamp, timeZone) : undefined}>
           {metaContent}
           {copyButton}
         </div>
-        {threadHint && (
-          <div className="mb-2 text-[11px] text-muted-foreground">
-            {threadHint}
-          </div>
-        )}
         {!messageExpanded && !highlight ? (
           <button
             onClick={() => setMessageExpanded(true)}
@@ -158,29 +144,22 @@ export const AssistantMessage = memo(function AssistantMessage({
             );
           }
           if (block.type === "thinking") {
-            return <ThinkingBlock key={i} thinking={block.thinking} layout={layout} />;
+            return <ThinkingBlock key={i} thinking={block.thinking} />;
           }
           if (block.type === "reasoning") {
-            return <ReasoningBlock key={i} text={block.text} layout={layout} />;
+            return <ReasoningBlock key={i} text={block.text} />;
           }
-          if (block.type === "tool_use") {
+          if (block.type === "tool_use" || block.type === "function_call") {
             return (
-              <ToolViewer
+              <ToolCallBlock
                 key={i}
-                name={block.name}
-                input={block.input}
-                result={toolResults?.get(block.id) ?? null}
+                block={block}
+                result={toolResults?.get(callIdOf(block)) ?? null}
               />
             );
           }
-          if (block.type === "function_call") {
-            return (
-              <FunctionCallBlock
-                key={i}
-                name={block.name}
-                arguments={block.arguments}
-              />
-            );
+          if (block.type === "image") {
+            return <ImageBlock key={`${i}-${block.image_ref}`} block={block} />;
           }
           return null;
         })}
@@ -191,17 +170,29 @@ export const AssistantMessage = memo(function AssistantMessage({
   prevProps.message === nextProps.message &&
   prevProps.continuation === nextProps.continuation &&
   prevProps.source === nextProps.source &&
+  sameToolResults(nextProps.message, prevProps.toolResults, nextProps.toolResults) &&
   prevProps.showTimestamp === nextProps.showTimestamp &&
-  prevProps.showModel === nextProps.showModel &&
-  prevProps.threadAnchor === nextProps.threadAnchor &&
-  prevProps.threadHint === nextProps.threadHint &&
-  prevProps.layout === nextProps.layout
+  prevProps.showModel === nextProps.showModel
 ));
 
-function ThinkingBlock({ thinking, layout = "default" }: { thinking: string; layout?: "default" | "thread" }) {
+function callIdOf(block: ToolCallContent): string {
+  return block.type === "tool_use" ? block.id : block.call_id;
+}
+
+// The lookup is rebuilt with every loaded page; only results of this
+// message's own calls matter.
+function sameToolResults(message: DisplayMessage, previous?: ToolResultLookup, next?: ToolResultLookup): boolean {
+  return previous === next || message.content.every((block) => {
+    if (block.type !== "tool_use" && block.type !== "function_call") return true;
+    const before = previous?.get(callIdOf(block));
+    const after = next?.get(callIdOf(block));
+    return before?.content === after?.content && before?.isError === after?.isError;
+  });
+}
+
+function ThinkingBlock({ thinking }: { thinking: string }) {
   const { t } = useTranslation();
   const { expanded, setExpanded } = useExpandAllControl(false);
-  const isThreadLayout = layout === "thread";
 
   return (
     <div className="mt-2 mb-2">
@@ -217,11 +208,7 @@ function ThinkingBlock({ thinking, layout = "default" }: { thinking: string; lay
         )}
       </button>
       {expanded && (
-        <div className={`mt-1 whitespace-pre-wrap text-xs text-muted-foreground ${
-          isThreadLayout
-            ? "rounded-md border border-border/60 bg-muted/15 px-2.5 py-2"
-            : "border-l-2 border-muted pl-5"
-        }`}>
+        <div className="mt-1 whitespace-pre-wrap border-l-2 border-muted pl-5 text-xs text-muted-foreground">
           {thinking}
         </div>
       )}
@@ -229,10 +216,9 @@ function ThinkingBlock({ thinking, layout = "default" }: { thinking: string; lay
   );
 }
 
-function ReasoningBlock({ text, layout = "default" }: { text: string; layout?: "default" | "thread" }) {
+function ReasoningBlock({ text }: { text: string }) {
   const { t } = useTranslation();
   const { expanded, setExpanded } = useExpandAllControl(true);
-  const isThreadLayout = layout === "thread";
 
   return (
     <div className="mt-2 mb-2">
@@ -248,45 +234,8 @@ function ReasoningBlock({ text, layout = "default" }: { text: string; layout?: "
         )}
       </button>
       {expanded && (
-        <div className={`mt-1 whitespace-pre-wrap text-xs text-muted-foreground ${
-          isThreadLayout
-            ? "rounded-md border border-border/60 bg-muted/15 px-2.5 py-2"
-            : "border-l-2 border-muted pl-5"
-        }`}>
+        <div className="mt-1 whitespace-pre-wrap border-l-2 border-muted pl-5 text-xs text-muted-foreground">
           {text}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function FunctionCallBlock({ name, arguments: args }: { name: string; arguments: string }) {
-  useTranslation();
-  const { expanded, setExpanded } = useExpandAllControl(true);
-  const cleanedArgs = useMemo(() => {
-    const cleaned = stripAnsi(args);
-    return cleaned.length > 5000
-      ? cleaned.slice(0, 5000) + "\n... (truncated)"
-      : cleaned;
-  }, [args]);
-
-  return (
-    <div className="mt-2 mb-2 border border-border rounded-md overflow-hidden">
-      <button
-        onClick={() => setExpanded(!expanded)}
-        className="w-full flex items-center gap-2 px-3 py-2 text-xs bg-muted/50 hover:bg-muted transition-colors"
-      >
-        <Wrench className="w-3.5 h-3.5 text-success" />
-        <span className="font-mono font-medium">{name}</span>
-        {expanded ? (
-          <ChevronDown className="w-3 h-3 ml-auto" />
-        ) : (
-          <ChevronRight className="w-3 h-3 ml-auto" />
-        )}
-      </button>
-      {expanded && (
-        <div className="p-3 text-xs font-mono bg-muted/20 overflow-x-auto">
-          <pre className="whitespace-pre-wrap break-all">{cleanedArgs}</pre>
         </div>
       )}
     </div>

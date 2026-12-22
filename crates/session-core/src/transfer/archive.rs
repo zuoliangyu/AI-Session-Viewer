@@ -25,12 +25,37 @@ use crate::paths::SessionSourceKind;
 use crate::provider::{codex, gemini, grok, omp};
 
 pub const FORMAT: &str = "ai-session-viewer-archive";
-pub const VERSION: u32 = 1;
+/// The newest archive version this build reads.
+///
+/// - 1: plain transcripts only.
+/// - 2: may contain compressed Codex rollouts (`.jsonl.zst`), which version 1
+///   readers reject. Archives without any are still written as version 1, so
+///   older apps can import them; for version 2 they ask to be upgraded.
+pub const VERSION: u32 = 2;
+const PLAIN_VERSION: u32 = 1;
+
+/// The lowest version that describes `sources`.
+pub fn version_for(sources: &[ManifestSource]) -> u32 {
+    let compressed = sources
+        .iter()
+        .flat_map(|source| &source.projects)
+        .flat_map(|project| &project.sessions)
+        .any(|session| codex::is_compressed_rollout(Path::new(&session.primary)));
+    if compressed {
+        VERSION
+    } else {
+        PLAIN_VERSION
+    }
+}
 pub const MANIFEST: &str = "manifest.json";
 pub const CODEX_THREADS: &str = "extras/codex/threads.jsonl";
 pub const CODEX_SESSION_INDEX: &str = "extras/codex/session_index.jsonl";
 pub const CODEX_VIEWER_META: &str = "extras/codex/viewer-meta.json";
 pub const GEMINI_VIEWER_META: &str = "extras/gemini/viewer-meta.json";
+pub const GROK_VIEWER_META: &str = "extras/grok/viewer-meta.json";
+pub const OMP_VIEWER_META: &str = "extras/omp/viewer-meta.json";
+/// Only a backup, like the Antigravity sessions themselves.
+pub const ANTIGRAVITY_VIEWER_META: &str = "extras/antigravity/viewer-meta.json";
 pub const BOOKMARKS: &str = "extras/bookmarks.json";
 
 /// Shown wherever an Antigravity archive could be imported.
@@ -181,9 +206,7 @@ pub fn validate_layout(kind: SessionSourceKind, rel: &str) -> Result<(), String>
         SessionSourceKind::Codex => {
             parts.len() >= 2
                 && matches!(parts[0], "sessions" | "archived_sessions")
-                && parts.last().is_some_and(|name| {
-                    name.starts_with("rollout-") && name.ends_with(".jsonl")
-                })
+                && parts.last().is_some_and(|name| codex::is_rollout_name(name))
         }
         SessionSourceKind::Grok => parts.len() >= 3,
         SessionSourceKind::Omp => !parts.is_empty(),
@@ -481,6 +504,34 @@ mod tests {
             "sessions/2026/01/01/rollout-x.jsonl"
         )
         .is_ok());
+        assert!(validate_layout(
+            SessionSourceKind::Codex,
+            "archived_sessions/rollout-x.jsonl.zst"
+        )
+        .is_ok());
+        assert!(validate_layout(SessionSourceKind::Codex, "sessions/rollout-x.zst").is_err());
+        assert!(validate_layout(SessionSourceKind::Codex, "auth.json").is_err());
+    }
+
+    #[test]
+    fn only_archives_with_compressed_rollouts_need_the_new_version() {
+        let source = |primary: &str| ManifestSource {
+            source: "codex".to_string(),
+            projects: vec![ManifestProject {
+                id: "/p".to_string(),
+                name: "p".to_string(),
+                path: Some("/p".to_string()),
+                sessions: vec![ManifestSession {
+                    id: "a".to_string(),
+                    primary: primary.to_string(),
+                    files: Vec::new(),
+                }],
+                files: Vec::new(),
+            }],
+        };
+        let plain = "sessions/2026/01/01/rollout-x.jsonl";
+        assert_eq!(version_for(&[source(plain)]), 1);
+        assert_eq!(version_for(&[source(plain), source(&format!("{plain}.zst"))]), 2);
     }
 
     #[test]

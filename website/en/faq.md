@@ -23,7 +23,7 @@ When you continue the same Claude Code session after switching providers or rela
 Fix it with version 3.7.0 or later:
 
 1. Quit any Claude Code process using that session.
-2. Choose "Repair thinking blocks" from the session list's action menu or the Details menu on the message page. When you open a session with empty thinking blocks, the banner at the top can repair it too.
+2. Choose "Repair thinking blocks" from the session list's action menu or the **⋯** menu on the message page. When you open a session with empty thinking blocks, the banner at the top can repair it too.
 3. Pick a mode and confirm:
    - **Remove empty thinking only** (default) fixes `each thinking block must contain thinking`.
    - **Remove all thinking** also removes thinking with content and `redacted_thinking`, which fixes the signature error.
@@ -35,13 +35,13 @@ The repair rewrites the session file in place and keeps the session ID. A backup
 
 1. Make sure you have used the CLI and its session folder exists, e.g. `~/.claude/projects/` for Claude Code or `~/.codex/sessions/` for Codex. The full list is in [Get started](/en/start#2-make-sure-you-have-session-data).
 2. Open Tools → Apps to see each source's session folder and whether it was detected.
-3. Check that the right source is selected at the top of the sidebar. If you set `GROK_HOME`, Grok CLI sessions are read from `$GROK_HOME/sessions/`.
+3. Check that the right source is selected in the narrow rail on the left of the sidebar. If you set `GROK_HOME`, Grok CLI sessions are read from `$GROK_HOME/sessions/`. `CLAUDE_CONFIG_DIR` and `CODEX_HOME` work the same way, but the variable must be set for the app itself: an app started from its desktop icon does not see variables set only in a terminal.
 
 Session folders created after the app starts are picked up automatically; no restart needed.
 
 ## Does it upload my sessions?
 
-No. The app only reads files on your machine, needs no account, and never sends session content to any server. The only network use is checking for updates, the optional daily price list update, and the local CLI when you choose to chat from inside the app. The web build runs on your own server, so your data does not go through any third party either.
+No. The app only reads files on your machine, needs no account, and never sends session content to any server. The only network use is checking for updates, the optional daily price list update, remote images you click to load, remote machines you connect to, and, when you choose to chat from inside the app, the local CLI and the model list. The web build runs on your own server, so your data does not go through any third party either.
 
 ## Can I recover deleted sessions?
 
@@ -49,7 +49,7 @@ Yes. Deleting sessions or projects, or cleaning up empty projects, moves them to
 
 ## How do I resume a session in the terminal?
 
-Click Resume in the session list or on the message page. The app opens your system terminal and runs:
+Click Resume in the session list or on the message page. The desktop app opens your system terminal and runs the command below; the web version copies it:
 
 | Source | Command |
 |---|---|
@@ -60,11 +60,11 @@ Click Resume in the session list or on the message page. The app opens your syst
 | Gemini CLI | `gemini --resume <id>` |
 | Antigravity | `agy --resume <id>` (CLI sessions only) |
 
-Gemini CLI and `agy` only look for sessions in the current project. One-click resume changes to the right folder for you; if you copy the command, run it from the session's project folder.
+Gemini CLI and `agy` only look for sessions in the current project. One-click resume changes to the right folder for you; if you copy the command, run it from the session's project folder. For an archived Codex session, run `codex unarchive <id>` first.
 
 ## How do updates differ between installer and portable builds?
 
-Installers (`.exe` / `.msi` / `.dmg` / `.deb`) download, install and restart from inside the app. The Windows portable build opens the GitHub Release page when a new version is out, and you replace it manually.
+Installers (`.exe` / `.msi` / `.dmg` / `.deb` / `.rpm` / `.AppImage`) download, install and restart from inside the app. The Windows portable build opens the GitHub Release page when a new version is out, and you replace it manually. Version 3.8.1 and earlier mistake `.msi` installs for the portable build; install a newer version by hand once first.
 
 ## Accessing the web build over a LAN or the internet
 
@@ -78,7 +78,7 @@ You can also use the `ASV_HOST`, `ASV_PORT` and `ASV_TOKEN` environment variable
 
 ## Where does the app keep its own data?
 
-Bookmarks, the recycle bin, aliases and tags, statistics caches and repair backups live in the app data directory:
+Bookmarks, the recycle bin, aliases and tags, statistics caches, the usage record and repair backups live in the app data directory (aliases and tags of Claude and Codex sessions stay in those tools' own data directories):
 
 - Windows: `%APPDATA%\ai-session-viewer`
 - macOS: `~/Library/Application Support/ai-session-viewer`

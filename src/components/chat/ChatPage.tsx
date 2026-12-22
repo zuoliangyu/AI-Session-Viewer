@@ -9,8 +9,9 @@ import { useAppStore } from "../../stores/appStore";
 import { ChatHeader } from "./ChatHeader";
 import { ChatInput } from "./ChatInput";
 import { StreamingMessage, getLinkedToolUseIds } from "./StreamingMessage";
+import { BackToBottomButton, ChatError, StoppedNotice, StreamingIndicator } from "./LiveMessages";
 import { FolderSelector } from "./FolderSelector";
-import { MessageSquarePlus, AlertCircle } from "lucide-react";
+import { MessageSquarePlus } from "lucide-react";
 import type { ChatMessage } from "../../types/chat";
 import { SourceAssistantIcon } from "../common/SourceAvatar";
 import { getAssistantName, sourceHasCliConfig, sourceHasModelList, sourceSupportsInlineChat } from "../../utils/sources";
@@ -18,15 +19,13 @@ import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { normalizeToolName } from "./tool-viewers/ToolViewers";
 import { ScrollArea } from "../ScrollArea";
-import { subscribeToChatWebSocketMessages } from "../../services/webApi";
-import { isActualChatError } from "./chatError";
-import { isRemoteNodeActive } from "../../services/nodeConfig";
-import { chatCompletionSucceeded, historyHasCompletedTurn } from "../../services/chatLifecycle";
+import { ErrorBoundary } from "../ui/ErrorBoundary";
+import { MessageFallback } from "../message/MessageFallback";
+import { historyHasCompletedTurn, latestReply } from "../../services/chatLifecycle";
 import { useChatPageLifecycle } from "../../hooks/useChatPageLifecycle";
+import { useFollowBottom } from "../../hooks/useFollowBottom";
+import { usePaneChatStream } from "../../hooks/usePaneChatStream";
 import { api } from "../../services/api";
-
-declare const __IS_TAURI__: boolean;
-const USE_TAURI_TRANSPORT = __IS_TAURI__ && !isRemoteNodeActive();
 
 /** Enable virtual scrolling when there are more turns than this */
 const VIRTUAL_THRESHOLD = 30;
@@ -42,154 +41,10 @@ interface ToolResultSummary {
   isError: boolean;
 }
 
-interface LatestAssistantMessagePreview {
-  key: string;
-  preview: string;
-}
-
 interface ChatDerivedState {
   toolResultMap: Map<string, ToolResultSummary>;
   turns: Turn[];
   linkedToolUseIds: Set<string>;
-  latestAssistantMessage: LatestAssistantMessagePreview | null;
-}
-
-function usePaneChatStream(paneId: string, streamIdOverride: string | null) {
-  const turnId = useChatStore((state) => state.panes[paneId]?.turnId ?? 0);
-  const paneStreamId = useChatStore(
-    useCallback((state) => state.panes[paneId]?.streamId ?? null, [paneId])
-  );
-  // Prefer the pane's live streamId; fall back to the URL-derived override
-  // so a freshly navigated pane can still receive its first frames.
-  const targetStreamId = paneStreamId ?? streamIdOverride;
-  const cleanupRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    if (!targetStreamId) return;
-    const isCurrentTurn = () => {
-      const pane = useChatStore.getState().getPaneState(paneId);
-      return pane.turnId === turnId && pane.streamId === targetStreamId && pane.completion === null;
-    };
-
-    if (USE_TAURI_TRANSPORT) {
-      const { addStreamLineToPane, completePane, setPaneError } = useChatStore.getState();
-      let cancelled = false;
-
-      const setupListeners = async () => {
-        const { listen } = await import("@tauri-apps/api/event");
-        if (cancelled) return;
-
-        const unlistenOutput = await listen<string>(
-          `chat-output:${targetStreamId}`,
-          (event) => {
-            if (!cancelled && isCurrentTurn()) {
-              addStreamLineToPane(paneId, event.payload);
-            }
-          }
-        );
-        if (cancelled) {
-          unlistenOutput();
-          return;
-        }
-
-        const unlistenError = await listen<string>(
-          `chat-error:${targetStreamId}`,
-          (event) => {
-            if (!cancelled && isCurrentTurn() && isActualChatError(event.payload)) {
-              setPaneError(paneId, event.payload);
-            }
-          }
-        );
-        if (cancelled) {
-          unlistenOutput();
-          unlistenError();
-          return;
-        }
-
-        const unlistenComplete = await listen<string>(
-          `chat-complete:${targetStreamId}`,
-          (event) => {
-            if (!cancelled && isCurrentTurn()) {
-              completePane(paneId, targetStreamId, turnId, chatCompletionSucceeded(event.payload));
-            }
-          }
-        );
-        if (cancelled) {
-          unlistenOutput();
-          unlistenError();
-          unlistenComplete();
-          return;
-        }
-
-        cleanupRef.current = () => {
-          unlistenOutput();
-          unlistenError();
-          unlistenComplete();
-        };
-      };
-
-      setupListeners();
-
-      return () => {
-        cancelled = true;
-        if (cleanupRef.current) {
-          cleanupRef.current();
-          cleanupRef.current = null;
-        }
-      };
-    }
-
-    const unsubscribe = subscribeToChatWebSocketMessages((rawMessage) => {
-      const { addStreamLineToPane, setPaneStreaming, setPaneError, completePane } = useChatStore.getState();
-
-      try {
-        if (!isCurrentTurn()) return;
-        const data = JSON.parse(rawMessage);
-        const type = typeof data?.type === "string" ? data.type : "";
-        const payload =
-          typeof data?.data === "string"
-            ? data.data
-            : typeof data?.payload === "string"
-              ? data.payload
-              : "";
-        const eventSessionId =
-          typeof data?.sessionId === "string"
-            ? data.sessionId
-            : typeof data?.session_id === "string"
-              ? data.session_id
-              : null;
-
-        // Strict per-stream routing: untagged frames or other panes' frames
-        // are dropped here so multiple chat panes on the same socket can run
-        // concurrently without crosstalk.
-        if (!eventSessionId || eventSessionId !== targetStreamId) {
-          return;
-        }
-
-        if (type === "output" || type === "chunk") {
-          if (payload) {
-            addStreamLineToPane(paneId, payload);
-          }
-        } else if (type === "error" || type === "auth_required") {
-          if (type === "auth_required") {
-            setPaneStreaming(paneId, false);
-            window.dispatchEvent(new CustomEvent("asv-auth-required"));
-          }
-          if (payload && isActualChatError(payload)) {
-            setPaneError(paneId, payload);
-          }
-        } else if (type === "complete" || type === "done") {
-          completePane(paneId, targetStreamId, turnId, chatCompletionSucceeded(data));
-        }
-      } catch {
-        // ignore non-JSON messages
-      }
-    });
-
-    return () => {
-      unsubscribe();
-    };
-  }, [paneId, targetStreamId, turnId]);
 }
 
 function getNormalizedCommandInput(input: string): string {
@@ -274,7 +129,6 @@ function buildChatDerivedState(messages: ChatMessage[]): ChatDerivedState {
   let currentMessages: ChatMessage[] = [];
   let turnIndex = 0;
   let tokens = 0;
-  let latestAssistantMessage: LatestAssistantMessagePreview | null = null;
 
   for (const message of messages) {
     for (const block of message.content) {
@@ -284,14 +138,6 @@ function buildChatDerivedState(messages: ChatMessage[]): ChatDerivedState {
           isError: block.isError,
         });
       }
-    }
-
-    if (message.role === "assistant") {
-      const text = message.content.find((block) => block.type === "text");
-      latestAssistantMessage = {
-        key: `${message.id}:${message.timestamp}`,
-        preview: text && "text" in text ? text.text.slice(0, 80) : t("有新回复"),
-      };
     }
 
     const isUserText = message.role === "user" && message.content.some((block) => block.type === "text");
@@ -330,7 +176,6 @@ function buildChatDerivedState(messages: ChatMessage[]): ChatDerivedState {
     toolResultMap,
     turns,
     linkedToolUseIds,
-    latestAssistantMessage,
   };
 }
 
@@ -358,7 +203,8 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
   const setPaneSource = useChatStore((state) => state.setPaneSource);
   const [expandVersion, setExpandVersion] = useState(0);
   const [allExpanded, setAllExpanded] = useState(true);
-  const { isActive, sessionId, streamId, projectPath, model, messages, isStreaming, error, source } = pane;
+  const expansion = useMemo(() => ({ expanded: allExpanded, version: expandVersion }), [allExpanded, expandVersion]);
+  const { isActive, sessionId, streamId, projectPath, model, messages, isStreaming, error, retryNotice, source } = pane;
   const navigate = useNavigate();
   const [handoffPending, setHandoffPending] = useState(false);
 
@@ -470,23 +316,22 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
 
   const cliAvailable = availableClis.some((c) => c.cliType === source);
 
-  const { toolResultMap, turns, linkedToolUseIds, latestAssistantMessage } = useMemo(
+  const { toolResultMap, turns, linkedToolUseIds } = useMemo(
     () => buildChatDerivedState(messages),
-    [messages, t]
+    [messages]
   );
+  const latestAssistantMessage = useMemo(() => latestReply(messages), [messages]);
 
   const useVirtual = turns.length > VIRTUAL_THRESHOLD;
 
-  // Auto-scroll to bottom on new messages
-  useEffect(() => {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    // Scroll to bottom
-    el.scrollTop = el.scrollHeight;
-  }, [messages.length, isStreaming]);
+  const { detached, jumpToBottom } = useFollowBottom(scrollContainerRef, {
+    active: messages.length > 0 || isStreaming,
+    turnId: pane.turnId,
+    viewKey: `${paneId}:${urlSessionId ?? ""}`,
+  });
 
   useReplyNotification(
-    latestAssistantMessage?.key ?? null,
+    latestAssistantMessage?.id ?? null,
     t("{{v0}} 有新回复", { v0: cliLabel }),
     latestAssistantMessage?.preview || t("点击查看最新对话")
   );
@@ -508,12 +353,13 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
         onCollapseAll={handleCollapseAll}
       />
 
+      <div className="relative flex min-h-0 flex-1 flex-col">
       <ScrollArea
         className="flex-1 min-h-0"
         viewportRef={scrollContainerRef}
         viewportClassName="h-full"
       >
-        <ExpandAllProvider value={{ expanded: allExpanded, version: expandVersion }}>
+        <ExpandAllProvider value={expansion}>
           {!isActive && messages.length === 0 ? (
           <EmptyState
             projectPath={projectPath}
@@ -529,6 +375,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
             linkedToolUseIds={linkedToolUseIds}
             isStreaming={isStreaming}
             error={error}
+            retryNotice={retryNotice}
             scrollContainer={scrollContainerRef}
             onSubmitAnswers={handleSubmitAnswers}
           />
@@ -536,6 +383,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
           <div className="max-w-4xl mx-auto px-4 py-4">
             {turns.map((turn) => (
               <TurnBlock
+                key={turn.turnIndex}
                 turn={turn}
                 source={source}
                 toolResultMap={toolResultMap}
@@ -543,7 +391,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
                 onSubmitAnswers={handleSubmitAnswers}
               />
             ))}
-            <StreamingAndError isStreaming={isStreaming} error={error} />
+            <StreamingAndError isStreaming={isStreaming} error={error} retryNotice={retryNotice} />
             {handoffPending && (
               <p role="status" className="py-3 text-center text-xs text-muted-foreground">
                 {t("正在打开会话页…")}
@@ -553,11 +401,11 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
         )}
         </ExpandAllProvider>
       </ScrollArea>
+      {detached && <BackToBottomButton onClick={jumpToBottom} />}
+      </div>
 
       <div className="max-w-4xl mx-auto w-full">
-        {pane.completion === "cancelled" && (
-          <p role="status" className="px-4 py-2 text-sm text-muted-foreground">{t("已取消，输入和已收到的回复已保留。")}</p>
-        )}
+        <div className="px-4"><StoppedNotice completion={pane.completion} /></div>
         <ChatInput
           paneId={paneId}
           onSend={handleSend}
@@ -578,6 +426,7 @@ function VirtualizedTurns({
   linkedToolUseIds,
   isStreaming,
   error,
+  retryNotice,
   scrollContainer,
   onSubmitAnswers,
 }: {
@@ -587,6 +436,7 @@ function VirtualizedTurns({
   linkedToolUseIds: Set<string>;
   isStreaming: boolean;
   error: string | null;
+  retryNotice: string | null;
   scrollContainer: React.RefObject<HTMLDivElement | null>;
   onSubmitAnswers: (answers: string) => void;
 }) {
@@ -620,7 +470,7 @@ function VirtualizedTurns({
                   transform: `translateY(${item.start}px)`,
                 }}
               >
-                <StreamingAndError isStreaming={isStreaming} error={error} />
+                <StreamingAndError isStreaming={isStreaming} error={error} retryNotice={retryNotice} />
               </div>
             );
           }
@@ -683,15 +533,17 @@ function TurnBlock({
       )}
       <div className="space-y-1">
         {turn.displayMessages.map((msg) => (
-          <StreamingMessage
-            source={source}
-            key={msg.id}
-            message={msg}
-            toolResultMap={toolResultMap}
-            linkedToolUseIds={linkedToolUseIds}
-            onSubmitAnswers={onSubmitAnswers}
-            interactiveQuestions
-          />
+          <ErrorBoundary key={msg.id} resetKey={msg}
+            fallback={(reason, retry) => <MessageFallback content={msg.content} error={reason} retry={retry} />}>
+            <StreamingMessage
+              source={source}
+              message={msg}
+              toolResultMap={toolResultMap}
+              linkedToolUseIds={linkedToolUseIds}
+              onSubmitAnswers={onSubmitAnswers}
+              interactiveQuestions
+            />
+          </ErrorBoundary>
         ))}
       </div>
     </div>
@@ -703,28 +555,16 @@ function TurnBlock({
 function StreamingAndError({
   isStreaming,
   error,
+  retryNotice,
 }: {
   isStreaming: boolean;
   error: string | null;
+  retryNotice: string | null;
 }) {
-  useTranslation();
   return (
     <>
-      {isStreaming && (
-        <div className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
-          <div className="flex gap-1">
-            <div className="w-1.5 h-1.5 bg-muted-foreground rounded-full animate-bounce [animation-delay:-0.3s]" />
-            <div className="w-1.5 h-1.5 bg-muted-foreground rounded-full animate-bounce [animation-delay:-0.15s]" />
-            <div className="w-1.5 h-1.5 bg-muted-foreground rounded-full animate-bounce" />
-          </div>
-        </div>
-      )}
-      {error && (
-        <div className="flex items-center gap-2 py-2 text-sm text-destructive">
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          {error}
-        </div>
-      )}
+      {isStreaming && <StreamingIndicator retryNotice={retryNotice} />}
+      {error && <ChatError error={error} />}
     </>
   );
 }

@@ -9,16 +9,21 @@ import type {
   QuestionIndexEntry,
   SessionBlockMatch,
   MessageLocation,
-  SearchResult,
+  MessageImage,
+  SearchOptions,
+  SearchResponse,
   TokenUsageSummary,
   RequestLogPage,
   RequestLogFilter,
   ProjectCostEntry,
   SessionCostSummary,
   PricingStatus,
+  SearchIndexStatus,
+  UsageLedgerStatus,
   Bookmark,
   DeleteLevel,
   DeleteResult,
+  ExportContent,
   ExportFormat,
   ScanProgress,
   RecycledItem,
@@ -38,6 +43,7 @@ import type {
   RestoreResult,
 } from "../types/providerSync";
 import type {
+  TransferExportPreview,
   TransferExportRequest,
   TransferImportOptions,
   TransferJob,
@@ -176,6 +182,17 @@ export async function buildAuthenticatedWebSocketUrl(path: string): Promise<stri
   return url.toString();
 }
 
+/** A server without the requested route answers with its web page and status
+ *  200, so an older node must be recognized by the content type. */
+async function readJson<T>(resp: Response): Promise<T> {
+  if (!resp.headers.get("content-type")?.includes("json")) {
+    throw new Error(outdatedNodeMessage());
+  }
+  return resp.json();
+}
+
+const outdatedNodeMessage = () => t("该机器上的服务版本较旧，不支持此功能，请先升级");
+
 async function apiFetch<T>(path: string, params?: Record<string, string>): Promise<T> {
   const url = new URL(path, getApiBaseUrl());
   if (params) {
@@ -197,7 +214,7 @@ async function apiFetch<T>(path: string, params?: Record<string, string>): Promi
     throw new Error(text || resp.statusText);
   }
 
-  return resp.json();
+  return readJson(resp);
 }
 
 async function apiDelete<T>(path: string, params?: Record<string, string>): Promise<T> {
@@ -221,7 +238,7 @@ async function apiDelete<T>(path: string, params?: Record<string, string>): Prom
     throw new Error(text || resp.statusText);
   }
 
-  return resp.json();
+  return readJson(resp);
 }
 
 export async function getProjects(source: string): Promise<ProjectEntry[]> {
@@ -251,7 +268,7 @@ export async function refreshSessionsCache(
   source: string,
   projectId: string
 ): Promise<SessionIndexEntry[]> {
-  return getSessions(source, projectId);
+  return apiFetch("/api/sessions", { source, projectId, refresh: "true" });
 }
 
 export async function getInvalidSessions(
@@ -317,6 +334,15 @@ export async function getMessageLocation(
   return apiFetch("/api/messages/location", { source, filePath, messageId });
 }
 
+/** Fetch one image of a message; `imageRef` comes from its image block. */
+export async function getMessageImage(
+  source: string,
+  filePath: string,
+  imageRef: string,
+): Promise<MessageImage> {
+  return apiFetch("/api/message-image", { source, filePath, imageRef });
+}
+
 export async function getTrajectory(
   source: string,
   filePath: string,
@@ -338,8 +364,23 @@ export async function globalSearch(
   query: string,
   maxResults: number = 50,
   scope: string = "all",
-): Promise<SearchResult[]> {
-  return apiFetch("/api/search", { source, query, maxResults: String(maxResults), scope });
+  options: SearchOptions = {},
+): Promise<SearchResponse> {
+  const response = await apiFetch<SearchResponse | SearchResponse["results"]>("/api/search", {
+    source,
+    query,
+    maxResults: String(maxResults),
+    scope,
+    ...(options.tags?.length ? { tags: JSON.stringify(options.tags) } : {}),
+    ...(options.clientId ? { clientId: options.clientId, sequence: String(options.sequence ?? 0) } : {}),
+  });
+  // Nodes older than 3.9 return the bare result list and ignore the tags.
+  if (!Array.isArray(response)) return response;
+  const tags = options.tags ?? [];
+  return {
+    results: response.filter((result) => tags.every((tag) => result.tags?.includes(tag))),
+    truncated: response.length >= maxResults,
+  };
 }
 
 export async function getStats(source: string, timeZone: string): Promise<TokenUsageSummary> {
@@ -359,7 +400,25 @@ export async function getRequestLog(
   if (filter.page !== undefined) params.page = String(filter.page);
   if (filter.pageSize !== undefined) params.pageSize = String(filter.pageSize);
   if (filter.timeZone) params.timeZone = filter.timeZone;
-  return apiFetch("/api/stats/requests", params);
+  if (typeof filter.sourceDeleted === "boolean") params.sourceDeleted = String(filter.sourceDeleted);
+  const page = await apiFetch<RequestLogPage>("/api/stats/requests", params);
+  // An older node ignores the filter and returns every request.
+  if (filter.sourceDeleted && page.records.some((record) => record.sourceDeleted === undefined)) {
+    throw new Error(outdatedNodeMessage());
+  }
+  return page;
+}
+
+export async function getUsageLedgerStatus(): Promise<UsageLedgerStatus> {
+  return apiFetch("/api/usage-ledger");
+}
+
+export async function setUsageLedgerDeleteWithSession(enabled: boolean): Promise<UsageLedgerStatus> {
+  return apiPut("/api/usage-ledger/delete-with-session", { enabled });
+}
+
+export async function clearDeletedUsage(): Promise<UsageLedgerStatus> {
+  return apiPost("/api/usage-ledger/clear-deleted", {});
 }
 
 export async function getProjectCosts(source: string): Promise<ProjectCostEntry[]> {
@@ -385,16 +444,37 @@ export async function refreshPricing(): Promise<PricingStatus> {
   return apiPost("/api/pricing/refresh", {});
 }
 
+export async function getSearchIndexStatus(): Promise<SearchIndexStatus> {
+  return apiFetch("/api/search-index");
+}
+
+/** Turning the index off deletes it. */
+export async function setSearchIndexEnabled(enabled: boolean): Promise<SearchIndexStatus> {
+  return apiPut("/api/search-index", { enabled });
+}
+
+export async function rebuildSearchIndex(): Promise<SearchIndexStatus> {
+  return apiPost("/api/search-index/rebuild", {});
+}
+
+export async function clearSearchIndex(): Promise<SearchIndexStatus> {
+  return apiDelete("/api/search-index");
+}
+
+/** `onlyIfEmpty`: clean-up of empty sessions; the backend reads the file again
+ *  and refuses when it has messages or cannot be read. */
 export async function deleteSession(
   filePath: string,
   source?: string,
   projectId?: string,
-  sessionId?: string
+  sessionId?: string,
+  onlyIfEmpty = false,
 ): Promise<void> {
   const params: Record<string, string> = { filePath };
   if (source) params.source = source;
   if (projectId) params.projectId = projectId;
   if (sessionId) params.sessionId = sessionId;
+  if (onlyIfEmpty) params.onlyIfEmpty = "true";
   await apiDelete("/api/sessions", params);
 }
 
@@ -409,13 +489,15 @@ export async function deleteProject(
 export async function exportSession(
   source: string,
   filePath: string,
-  format: ExportFormat
+  format: ExportFormat,
+  content: ExportContent = "full",
 ): Promise<string> {
   // 导出端点返回 text/plain 正文（非 JSON），单独处理。
   const url = new URL("/api/export", getApiBaseUrl());
   url.searchParams.set("source", source);
   url.searchParams.set("filePath", filePath);
   url.searchParams.set("format", format);
+  url.searchParams.set("content", content);
 
   const resp = await withAuthRetry(() =>
     fetch(url.toString(), { headers: applyAuthHeader({}) }),
@@ -427,6 +509,11 @@ export async function exportSession(
   if (!resp.ok) {
     const text = await resp.text();
     throw new Error(text || resp.statusText);
+  }
+  // An older node ignores `content` and exports everything, reasoning and tool
+  // output included. Never pass that off as the reduced export.
+  if (content !== "full" && resp.headers.get("x-export-content") !== content) {
+    throw new Error(outdatedNodeMessage());
   }
   return resp.text();
 }
@@ -443,6 +530,10 @@ export async function getScanProgress(): Promise<ScanProgress> {
 
 // Session archive transfer. In web mode an archive "handle" is the id of an
 // upload stored on the server; finished exports are downloaded from there.
+export async function previewTransferExport(request: TransferExportRequest): Promise<TransferExportPreview> {
+  return apiPost<TransferExportPreview>("/api/transfer/export/preview", request);
+}
+
 export async function startTransferExport(
   request: TransferExportRequest,
   _outputPath: string | null,
@@ -641,7 +732,7 @@ async function apiPut<T>(path: string, body: unknown): Promise<T> {
     throw new Error(text || resp.statusText);
   }
 
-  return resp.json();
+  return readJson(resp);
 }
 
 export async function updateSessionMeta(
@@ -736,7 +827,7 @@ async function apiPost<T>(path: string, body: unknown): Promise<T> {
     throw new Error(text || resp.statusText);
   }
 
-  return resp.json();
+  return readJson(resp);
 }
 
 // Provider Sync API

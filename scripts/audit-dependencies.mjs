@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { basename, dirname, resolve } from "node:path";
@@ -7,6 +7,8 @@ import { loadVerifiedPatches } from "./verify-vendored-patches.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const localCrates = new Set(["ai-session-viewer", "session-core", "session-web"]);
+/** Every directory with its own package-lock.json: app, website, screenshots. */
+const npmProjects = [".", "website", "scripts/demo"];
 
 // Cargo generates these fields as plain quoted strings. Reject unknown sources
 // instead of silently skipping git/private dependencies.
@@ -138,7 +140,51 @@ export async function queryRustPackages(packages, request = requestJson) {
   return findings.flatMap(({ pkg, ids }) => [...ids].map((id) => ({ pkg, advisory: details.get(id) })));
 }
 
-function auditNpm() {
+/**
+ * Check one `npm audit --json` report. Returns the number of advisories that
+ * are not covered by an exception. `lock` supplies the installed versions, so
+ * an exception stops applying as soon as the package is upgraded.
+ */
+export function reviewNpmReport(label, report, lock, exceptions, usedExceptions) {
+  const entries = report.vulnerabilities;
+  const total = report.metadata?.vulnerabilities?.total;
+  if (!Number.isInteger(total) || total < 0 || !entries || typeof entries !== "object" || Array.isArray(entries)
+    || Object.keys(entries).length !== total) {
+    throw new Error(`Invalid or inconsistent npm audit result: ${label}`);
+  }
+  let blocking = 0;
+  let advisories = 0;
+  const seen = new Set();
+  for (const [name, entry] of Object.entries(entries)) {
+    if (!Array.isArray(entry.via) || !entry.via.length) throw new Error(`Invalid npm audit entry: ${label} ${name}`);
+    for (const via of entry.via) {
+      // A string names another affected package, which has its own entry.
+      if (typeof via === "string") {
+        if (!Object.hasOwn(entries, via)) throw new Error(`Unresolved npm audit entry: ${label} ${name} -> ${via}`);
+        continue;
+      }
+      const id = /\/(GHSA-[0-9a-z-]+)$/.exec(via.url ?? "")?.[1] ?? `npm:${via.source}`;
+      const versions = [...new Set(entry.nodes.map((node) => lock.packages[node]?.version))];
+      for (const version of versions) {
+        const key = `${via.name}@${version}:${id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        advisories++;
+        const exception = exceptions.find((item) => item.name === via.name && item.version === version && item.advisory === id);
+        if (exception) usedExceptions.add(exception);
+        else blocking++;
+        const line = `[${exception ? "exception" : "vulnerability"}] ${label}: ${key} (${via.severity}) — ${via.title}`;
+        if (exception) console.log(`${line}\n  Until ${exception.expires}: ${exception.reason}`);
+        else console.error(line);
+      }
+    }
+  }
+  if (total > 0 && advisories === 0) throw new Error(`npm audit reported packages without advisories: ${label}`);
+  console.log(`[npm] ${label}: ${advisories} advisories, ${blocking} blocking`);
+  return blocking;
+}
+
+function auditNpm(directory, exceptions, usedExceptions) {
   // Invoke npm's JS entry point directly; never pass arguments through cmd/sh.
   const nodeDir = dirname(process.execPath);
   const npmCli = [process.env.npm_execpath,
@@ -148,7 +194,7 @@ function auditNpm() {
     .find((path) => basename(path) === "npm-cli.js");
   if (!npmCli) throw new Error("Cannot locate npm-cli.js; run with an official Node.js/npm installation");
   const result = spawnSync(process.execPath, [npmCli, "audit", "--json", "--package-lock-only", "--ignore-scripts", "--no-update-notifier"], {
-    cwd: root, encoding: "utf8", windowsHide: true,
+    cwd: resolve(root, directory), encoding: "utf8", windowsHide: true,
     timeout: 120_000, maxBuffer: 16 * 1024 * 1024,
   });
   if (result.error) throw result.error;
@@ -156,15 +202,11 @@ function auditNpm() {
   if (report.error || !report.metadata?.vulnerabilities || ![0, 1].includes(result.status)) {
     throw new Error(`npm audit unavailable: ${report.error?.summary ?? result.stderr ?? result.status}`);
   }
-  const total = report.metadata.vulnerabilities.total;
-  if (!Number.isInteger(total) || total < 0 || !report.vulnerabilities
-    || typeof report.vulnerabilities !== "object" || Array.isArray(report.vulnerabilities)
-    || Object.keys(report.vulnerabilities).length !== total || (total === 0 && result.status !== 0)) {
+  if (report.metadata.vulnerabilities.total === 0 && result.status !== 0) {
     throw new Error("Invalid or inconsistent npm audit result");
   }
-  console.log(`[npm] ${total} affected package entries`);
-  for (const [name, entry] of Object.entries(report.vulnerabilities ?? {})) console.error(`  ${name}: ${entry.severity} (${entry.range})`);
-  return total;
+  const lock = JSON.parse(readFileSync(resolve(root, directory, "package-lock.json"), "utf8"));
+  return reviewNpmReport(directory, report, lock, exceptions, usedExceptions);
 }
 
 export async function main() {
@@ -172,12 +214,16 @@ export async function main() {
   validateExceptions(exceptions);
   const verifiedPatches = await loadVerifiedPatches();
   const packages = parseCargoLock(await readFile(new URL("../Cargo.lock", import.meta.url), "utf8"), verifiedPatches);
-  const npmCount = auditNpm();
+  const usedExceptions = new Set();
+  let npmCount = 0;
+  for (const directory of npmProjects) {
+    if (existsSync(resolve(root, directory, "package-lock.json"))) npmCount += auditNpm(directory, exceptions, usedExceptions);
+    else console.log(`[npm] ${directory}: no package-lock.json, skipped`);
+  }
   const findings = await queryRustPackages(packages);
   let blockers = 0;
   let warnings = 0;
   let remediated = 0;
-  const usedExceptions = new Set();
   const seen = new Set();
   for (const { pkg, advisory } of findings) {
     const ids = [advisory.id, ...(advisory.aliases ?? [])];

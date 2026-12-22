@@ -5,7 +5,8 @@
   "description": "生成虚构演示数据并在 Docker 中截取界面截图（不属于应用构建）",
   "scripts": {
     "data": "node generate-demo-data.mjs ../../.tmp-demo-home",
-    "shots": "node take-screenshots.mjs"
+    "shots": "node take-screenshots.mjs",
+    "smoke": "node smoke.mjs"
   },
   "dependencies": {
     "playwright-core": "1.65.2"

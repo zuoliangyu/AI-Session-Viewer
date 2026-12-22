@@ -203,6 +203,29 @@ fn codex_native_turn_ids_disambiguate_repeated_and_rolled_back_prompts() {
 }
 
 #[test]
+fn archived_codex_sessions_are_refused_before_calling_codex() {
+    let kind = SessionSourceKind::Codex;
+    let archived = Path::new("/c/archived_sessions/rollout-a.jsonl");
+    assert!(ensure_not_archived(kind, archived).unwrap_err().contains("codex unarchive"));
+    assert!(ensure_not_archived(kind, Path::new("/c/sessions/2026/01/02/rollout-a.jsonl.zst")).is_ok());
+    assert!(ensure_not_archived(SessionSourceKind::Claude, archived).is_ok());
+}
+
+#[test]
+fn a_broken_claude_index_does_not_undo_the_fork() {
+    let fixture = Fixture::new();
+    let path = fixture.transcript(&[
+        json!({"type":"user","uuid":"u1","parentUuid":null,"sessionId":"old","cwd":"/project","message":{"role":"user","content":"question"}}),
+    ]);
+    let index = fixture.0.join("sessions-index.json");
+    fs::write(&index, "{broken").unwrap();
+    let parsed = read_records(&path).unwrap();
+    let fork = fork_files(SessionSourceKind::Claude, &path, &parsed, 0).unwrap();
+    assert!(Path::new(&fork.new_file_path).is_file());
+    assert_eq!(fs::read(&index).unwrap(), b"{broken");
+}
+
+#[test]
 fn codex_pagination_has_stable_targets_and_hides_rolled_back_turns() {
     let fixture = Fixture::new();
     let mut rows = Vec::new();

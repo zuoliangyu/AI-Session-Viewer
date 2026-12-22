@@ -21,7 +21,12 @@ fn signature(path: &Path) -> Result<Signature, String> {
 // ── Disk mirror ──
 
 /// v4: project IDs include Codex Desktop's direct-chat date buckets.
-const DISK_VERSION: u32 = 4;
+/// v5: turns without a model keep the previous one, and usage before the
+/// first known model is attributed to it.
+///
+/// Also the parser version of the usage ledger's Codex entries: raise it
+/// whenever `parse_usage_file` counts differently.
+pub(super) const DISK_VERSION: u32 = 5;
 
 #[derive(serde::Deserialize)]
 struct DiskEntry {

@@ -16,74 +16,99 @@ use session_core::watcher_batch::{
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(300);
 const MAX_BATCH_DURATION: Duration = Duration::from_secs(1);
 const WATCH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+/// Pause before starting over when the watcher could not be created or died.
+const RESPAWN_DELAY: Duration = Duration::from_secs(5);
 
 /// Start watching every provider's session directory for changes.
 /// Emits "fs-change" events to the frontend when files are modified.
 /// Events are debounced to avoid flooding the frontend during batch operations.
-pub fn start_watcher(app_handle: AppHandle) -> Result<(), String> {
-    let directories = provider_roots();
-
-    std::thread::spawn(move || {
-        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
-
-        let mut watcher = match RecommendedWatcher::new(tx, Config::default()) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("Failed to create watcher: {}", e);
-                return;
-            }
-        };
-
-        let mut watched = [RootWatchState::default(); ROOT_COUNT];
-        let mut changed = HashSet::new();
-        let mut invalidated = HashSet::new();
-
-        loop {
-            // A provider may create its session root after the application
-            // starts. Retry missing roots periodically instead of giving up
-            // at startup when the user has no sessions yet.
-            let changed_roots =
-                sync_watches(&mut watcher, &directories, &mut watched, &invalidated);
-            invalidated.clear();
-            changed.extend(changed_roots.iter().cloned());
-
-            if !changed.is_empty() {
-                let paths: Vec<PathBuf> = changed.drain().collect();
-                dispatch_invalidation(&directories, &paths, &changed_roots);
-
-                let paths: Vec<String> = paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-
-                let _ = app_handle.emit("fs-change", paths);
-            }
-
-            let first = match rx.recv_timeout(WATCH_REFRESH_INTERVAL) {
-                Ok(event) => event,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            };
-            let events =
-                collect_until_quiet(first, DEBOUNCE_DURATION, MAX_BATCH_DURATION, |timeout| {
-                    rx.recv_timeout(timeout)
-                });
-            for event in events {
-                match event {
-                    Ok(event) => {
-                        let resets = matches!(
-                            event.kind,
-                            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
-                        );
-                        absorb_event(event.paths, resets, &mut changed, &mut invalidated);
-                    }
-                    Err(error) => eprintln!("Watch error: {error}"),
-                }
-            }
-        }
+///
+/// Like the web server's watcher, this runs in a supervisor loop: a transient
+/// failure (OS handle exhaustion, a network share unmounting) must not leave
+/// the UI without automatic refresh until the app is restarted.
+pub fn start_watcher(app_handle: AppHandle) {
+    // Registered once, outside the retry loop, so it also works while no
+    // watcher could be created. No path is reported: the UI then reloads its
+    // lists only. A directory would count as a change to every session below
+    // it and re-read the open one, although only list entries were updated.
+    let counts_handle = app_handle.clone();
+    session_core::provider::codex::on_counts_changed(move || {
+        let _ = counts_handle.emit("fs-change", Vec::<String>::new());
     });
 
-    Ok(())
+    std::thread::spawn(move || {
+        // Files may have changed while no watcher was running.
+        let mut missed_changes = false;
+        loop {
+            if let Err(error) = run_watcher_once(&app_handle, missed_changes) {
+                eprintln!("Failed to create watcher: {error}");
+            }
+            missed_changes = true;
+            eprintln!(
+                "File watcher stopped; restarting in {}s",
+                RESPAWN_DELAY.as_secs()
+            );
+            std::thread::sleep(RESPAWN_DELAY);
+        }
+    });
+}
+
+/// One pass of the watcher loop. Returns when the watcher cannot be created
+/// or its event stream ends.
+fn run_watcher_once(app_handle: &AppHandle, missed_changes: bool) -> notify::Result<()> {
+    let directories = provider_roots();
+    let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
+    let mut watcher = RecommendedWatcher::new(tx, Config::default())?;
+
+    let mut watched = [RootWatchState::default(); ROOT_COUNT];
+    let mut changed = HashSet::new();
+    let mut invalidated = HashSet::new();
+    if missed_changes {
+        // Marking every root as invalidated makes the first pass refresh it.
+        invalidated.extend(directories.iter().flatten().cloned());
+    }
+
+    loop {
+        // A provider may create its session root after the application
+        // starts. Retry missing roots periodically instead of giving up
+        // at startup when the user has no sessions yet.
+        let changed_roots = sync_watches(&mut watcher, &directories, &mut watched, &invalidated);
+        invalidated.clear();
+        changed.extend(changed_roots.iter().cloned());
+
+        if !changed.is_empty() {
+            let paths: Vec<PathBuf> = changed.drain().collect();
+            dispatch_invalidation(&directories, &paths, &changed_roots);
+
+            let paths: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+
+            let _ = app_handle.emit("fs-change", paths);
+        }
+
+        let first = match rx.recv_timeout(WATCH_REFRESH_INTERVAL) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        let events = collect_until_quiet(first, DEBOUNCE_DURATION, MAX_BATCH_DURATION, |timeout| {
+            rx.recv_timeout(timeout)
+        });
+        for event in events {
+            match event {
+                Ok(event) => {
+                    let resets = matches!(
+                        event.kind,
+                        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                    );
+                    absorb_event(event.paths, resets, &mut changed, &mut invalidated);
+                }
+                Err(error) => eprintln!("Watch error: {error}"),
+            }
+        }
+    }
 }
 
 fn sync_watches(

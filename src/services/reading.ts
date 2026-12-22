@@ -49,13 +49,19 @@ export function summarize(blocks: DisplayContentBlock[]) {
   return { calls, thoughts, outputs, errors };
 }
 
+/** Text and images are what a message says; an image after a tool result
+ *  belongs to that result. */
+export function isProse(message: DisplayMessage, block: DisplayContentBlock) {
+  return block.type === "text" || (block.type === "image" && message.role !== "tool");
+}
+
 // Keep absolute indices intact. Never merge through a question or a text reply.
 export function readingRows(messages: DisplayMessage[], mode: ReadingMode) {
   const rows: Array<{ start: number; end: number; details: boolean; continuation: boolean }> = [];
   let reply: DisplayMessage | undefined;
   for (const [i, message] of messages.entries()) {
     const details = mode !== "full" && message.role !== "user" &&
-      message.content.length > 0 && message.content.every((block) => block.type !== "text");
+      message.content.length > 0 && !message.content.some((block) => isProse(message, block));
     const last = rows[rows.length - 1];
     if (details && last?.details) {
       last.end = i + 1;
@@ -94,7 +100,10 @@ export function currentQuestionAt(
 
 export interface ReadingPosition { index: number; offset: number; bottom: boolean }
 
-const positionsKey = "asv.reading.positions.v1";
+// v2: image-only messages are listed now, which shifts the index of every
+// message after one. Indices saved before that may point at another message.
+const positionsKey = "asv.reading.positions.v2";
+const obsoletePositionsKey = "asv.reading.positions.v1";
 export function readPosition(key: string): ReadingPosition | null {
   try {
     const value = JSON.parse(localStorage.getItem(positionsKey) ?? "{}")[key];
@@ -110,5 +119,6 @@ export function savePosition(key: string, value: ReadingPosition) {
     delete positions[key];
     const recent = Object.fromEntries(Object.entries(positions).slice(-99));
     localStorage.setItem(positionsKey, JSON.stringify({ ...recent, [key]: value }));
+    localStorage.removeItem(obsoletePositionsKey);
   } catch { /* Reading still works with storage disabled. */ }
 }

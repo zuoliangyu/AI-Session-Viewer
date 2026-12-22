@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use crate::parser::path_encoder::get_projects_dir;
 use crate::provider::{antigravity, claude, codex, gemini, grok, omp};
 
-/// Number of watched provider roots: Claude, Codex, Grok, OMP, Gemini, the
-/// four Antigravity brain directories (IDE, CLI, IDE profile, ACP) and
-/// cc-switch's agy profiles directory.
-pub const ROOT_COUNT: usize = 10;
+/// Number of watched provider roots: Claude, Codex (`sessions/` and
+/// `archived_sessions/`), Grok, OMP, Gemini, the four Antigravity brain
+/// directories (IDE, CLI, IDE profile, ACP) and cc-switch's agy profiles
+/// directory.
+pub const ROOT_COUNT: usize = 11;
 
 /// `(invalidate everything, invalidate these paths)` for one watched root.
 type RootInvalidator = (fn(), fn(&[PathBuf]));
@@ -17,6 +18,7 @@ type RootInvalidator = (fn(), fn(&[PathBuf]));
 /// Cache invalidators index-aligned with [`provider_roots`].
 const ROOT_INVALIDATORS: [RootInvalidator; ROOT_COUNT] = [
     (claude::invalidate_cache, claude::invalidate_paths),
+    (codex::invalidate_sessions_cache, codex::invalidate_paths),
     (codex::invalidate_sessions_cache, codex::invalidate_paths),
     (grok::invalidate_sessions_cache, grok::invalidate_paths),
     (omp::invalidate_sessions_cache, omp::invalidate_paths),
@@ -36,6 +38,7 @@ pub fn provider_roots() -> [Option<PathBuf>; ROOT_COUNT] {
     [
         get_projects_dir(),
         codex::get_sessions_dir(),
+        codex::get_archived_sessions_dir(),
         grok::get_sessions_dir(),
         omp::get_sessions_dir(),
         gemini::get_sessions_dir(),
@@ -56,6 +59,7 @@ pub fn dispatch_invalidation(
     paths: &[PathBuf],
     changed_roots: &HashSet<PathBuf>,
 ) {
+    crate::search_index::sessions_changed();
     for (root, (invalidate_all, invalidate_paths)) in roots.iter().zip(ROOT_INVALIDATORS) {
         let Some(root) = root else { continue };
         if changed_roots.contains(root) {
@@ -158,6 +162,10 @@ pub fn is_session_file_change(path: &Path) -> bool {
     }
     path.extension()
         .is_some_and(|ext| ext == "jsonl" || ext == "json")
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(codex::is_rollout_name)
 }
 
 /// Collect events until no new event arrives for a full `quiet_period`.
@@ -296,6 +304,8 @@ mod tests {
             "/p/.session-viewer-meta.json"
         )));
         assert!(!is_session_file_change(Path::new("/p/notes.txt")));
+        assert!(is_session_file_change(Path::new("/s/rollout-a.jsonl.zst")));
+        assert!(!is_session_file_change(Path::new("/s/other.zst")));
     }
 
     #[test]

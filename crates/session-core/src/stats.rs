@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -13,25 +14,81 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::pricing;
 use crate::models::stats::{
-    DailyTokenEntry, ProjectCostEntry, RequestLogPage, RequestRecord, SessionCostSummary,
-    TokenUsageSummary,
+    DailyTokenEntry, DeletedUsage, ProjectCostEntry, RequestLogPage, RequestRecord,
+    SessionCostSummary, TokenUsageSummary,
 };
 use crate::parser::path_encoder::{decode_project_path_validated, get_projects_dir};
 use crate::provider::codex;
 use crate::state::FileSignature;
+use crate::usage_ledger::{
+    self, DeletedFile, DeletedView, FileUsage, LedgerRequest, LiveFile, UsageLedger,
+};
 
 // ── Public entry point ──────────────────────────────────────────────────────
 
 pub fn get_stats(source: &str, time_zone: Option<&str>) -> Result<TokenUsageSummary, String> {
     let time_zone = parse_time_zone(time_zone)?;
-    match source {
+    let mut summary = match source {
         "claude" => get_claude_stats(time_zone),
         "codex" => codex::get_stats(time_zone),
         _ if crate::transcript_stats::is_transcript_source(source) => {
             crate::transcript_stats::get_stats(source, time_zone)
         }
         _ => Err(format!("Unknown source: {}", source)),
+    }?;
+    summary.ledger_warning = usage_ledger::warning();
+    Ok(summary)
+}
+
+// ── Usage ledger ────────────────────────────────────────────────────────────
+
+/// Bring the ledger up to date with a source's files.
+pub(crate) fn record_usage(source: &str) -> Result<(), String> {
+    match source {
+        "claude" => ensure_claude_cache_fresh(),
+        "codex" => codex::collect_requests().map(|_| ()),
+        _ => crate::transcript_stats::collect_requests(source).map(|_| ()),
     }
+}
+
+/// Directories holding a source's usage files, spelled as its lists do.
+pub(crate) fn usage_roots(source: &str) -> Vec<PathBuf> {
+    match source {
+        "claude" => get_projects_dir().into_iter().collect(),
+        "codex" => codex::get_sessions_dir()
+            .into_iter()
+            .chain(codex::get_archived_sessions_dir())
+            .collect(),
+        _ => crate::transcript_stats::usage_roots(source),
+    }
+}
+
+/// Record the usage files at or below `paths`, without looking at others.
+pub(crate) fn record_paths(
+    ledger: &UsageLedger,
+    source: &str,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    let roots = usage_roots(source);
+    let listed: Vec<PathBuf> = paths
+        .iter()
+        .map(|path| usage_ledger::listed_path(&roots, path))
+        .collect();
+    match source {
+        "claude" => roots
+            .iter()
+            .try_for_each(|root| record_claude_paths(ledger, root, &listed)),
+        "codex" => codex::record_paths(ledger, &listed),
+        _ => crate::transcript_stats::record_paths(ledger, source, &listed),
+    }
+}
+
+/// Set when files were deleted or the ledger was cleared, so that the next
+/// read does not reuse a refresh from just before.
+static REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn refresh_on_next_read() {
+    REFRESH_REQUESTED.store(true, Ordering::Relaxed);
 }
 
 fn parse_time_zone(time_zone: Option<&str>) -> Result<Tz, String> {
@@ -63,6 +120,8 @@ pub struct RequestLogFilter {
     pub end_date: Option<String>,
     pub model: Option<String>,
     pub time_zone: Option<String>,
+    /// Only requests whose session file is gone (`true`) or exists (`false`).
+    pub source_deleted: Option<bool>,
 }
 
 pub fn get_request_log(
@@ -90,7 +149,7 @@ pub fn get_request_log(
     }
 
     ensure_claude_cache_fresh()?;
-    with_claude_cache(|cache| {
+    with_claude_cache(|cache, deleted| {
         // First pass: count + accumulate totals over the filtered set, so we
         // can return accurate aggregates without materialising the full list.
         let mut matched_count = 0usize;
@@ -104,7 +163,10 @@ pub fn get_request_log(
         // we know which slice the caller wants.
         let mut hits: Vec<(&str, &CompactRecord, &FileStat)> = Vec::new();
 
-        for (file_key, rec, fs) in unique_requests(cache) {
+        for (file_key, rec, fs) in unique_requests(cache, deleted) {
+            if filter.source_deleted.is_some_and(|wanted| wanted != fs.deleted) {
+                continue;
+            }
             if let Some(pid) = filter.project_id.as_deref() {
                 if fs.project_id != pid {
                     continue;
@@ -172,6 +234,9 @@ fn paginate_records(
     time_zone: Tz,
 ) -> RequestLogPage {
     records.retain(|r| {
+        if filter.source_deleted.is_some_and(|wanted| wanted != r.source_deleted) {
+            return false;
+        }
         if let Some(pid) = filter.project_id.as_deref() {
             if r.project_id != pid {
                 return false;
@@ -254,8 +319,8 @@ pub fn get_project_costs(source: &str) -> Result<Vec<ProjectCostEntry>, String> 
     }
 
     ensure_claude_cache_fresh()?;
-    with_claude_cache(|cache| {
-        let records: Vec<RequestRecord> = unique_requests(cache)
+    with_claude_cache(|cache, deleted| {
+        let records: Vec<RequestRecord> = unique_requests(cache, deleted)
             .into_iter()
             .map(|(key, rec, fs)| compact_to_record(key, rec, fs, "claude"))
             .collect();
@@ -287,14 +352,14 @@ pub fn get_session_cost(source: &str, file_path: &str) -> Result<SessionCostSumm
     }
 
     ensure_claude_cache_fresh()?;
-    with_claude_cache(|cache| {
+    with_claude_cache(|cache, deleted| {
         if !cache.files.contains_key(file_path) {
             return Ok(empty_session_summary(source, file_path));
         }
         // A session's subagents write `<dir>/<session>/subagents/*.jsonl`;
         // their requests belong to this session's bill.
         let subagent_dir = Path::new(file_path).with_extension("").join("subagents");
-        let records: Vec<RequestRecord> = unique_requests(cache)
+        let records: Vec<RequestRecord> = unique_requests(cache, deleted)
             .into_iter()
             .filter(|(key, _, _)| *key == file_path || Path::new(key).starts_with(&subagent_dir))
             .map(|(key, rec, fs)| compact_to_record(key, rec, fs, "claude"))
@@ -454,6 +519,9 @@ struct CacheCreationBreakdown {
 ///     enclosing FileStat / cache key).
 ///   - Derived cost/model/day aggregates are rebuilt from requests so pricing
 ///     and the selected time zone can change without rescanning JSONL files.
+///
+/// Also the parser version of the usage ledger's Claude entries: raise it
+/// whenever `scan_file` counts differently.
 const CACHE_VERSION: u32 = 9;
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -487,7 +555,13 @@ struct FileStat {
     /// half the on-disk JSON.
     #[serde(default)]
     requests: Vec<CompactRecord>,
+    /// The file is gone; its requests come from the usage ledger.
+    #[serde(skip)]
+    deleted: bool,
 }
+
+/// Deleted files by their last path. Never written to the stats cache.
+type DeletedStats = HashMap<String, FileStat>;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct CompactRecord {
@@ -542,28 +616,41 @@ fn file_start(stat: &FileStat) -> &str {
 
 /// Every billable Claude request exactly once. A message id that appears in
 /// several files (resume / fork copy history into the new file) keeps its
-/// best row, owned by the earliest-starting file on ties.
-fn unique_requests(cache: &AsvStatsCache) -> Vec<(&str, &CompactRecord, &FileStat)> {
-    let mut files: Vec<(&String, &FileStat)> = cache.files.iter().collect();
-    files.sort_by(|a, b| file_start(a.1).cmp(file_start(b.1)).then_with(|| a.0.cmp(b.0)));
+/// best row, owned by the earliest-starting file on ties. Deleted files only
+/// add messages that no existing file has.
+fn unique_requests<'a>(
+    cache: &'a AsvStatsCache,
+    deleted: &'a DeletedStats,
+) -> Vec<(&'a str, &'a CompactRecord, &'a FileStat)> {
+    let oldest_first = |files: &'a HashMap<String, FileStat>| {
+        let mut files: Vec<(&'a str, &'a FileStat)> = files
+            .iter()
+            .map(|(key, stat)| (key.as_str(), stat))
+            .collect();
+        files.sort_by_cached_key(|&(key, stat)| (file_start(stat), key));
+        files
+    };
+    let mut files = oldest_first(&cache.files);
+    files.extend(oldest_first(deleted));
 
-    let mut out: Vec<(&str, &CompactRecord, &FileStat)> = Vec::new();
+    let mut out: Vec<(&'a str, &'a CompactRecord, &'a FileStat)> = Vec::new();
     let mut by_id: HashMap<&str, usize> = HashMap::new();
     for (key, stat) in files {
         for rec in &stat.requests {
             let Some(id) = rec.k.as_deref() else {
-                out.push((key.as_str(), rec, stat));
+                out.push((key, rec, stat));
                 continue;
             };
             match by_id.get(id) {
                 Some(&index) => {
-                    if rec.supersedes(out[index].1) {
-                        out[index] = (key.as_str(), rec, stat);
+                    let (_, held, owner) = out[index];
+                    if owner.deleted == stat.deleted && rec.supersedes(held) {
+                        out[index] = (key, rec, stat);
                     }
                 }
                 None => {
                     by_id.insert(id, out.len());
-                    out.push((key.as_str(), rec, stat));
+                    out.push((key, rec, stat));
                 }
             }
         }
@@ -594,7 +681,171 @@ fn compact_to_record(
         is_priced: pricing::is_priced(&rec.m),
         duration_ms: rec.d,
         message_uuid: rec.u.clone(),
+        source_deleted: fs_entry.deleted,
     }
+}
+
+// ── Claude files in the usage ledger ────────────────────────────────────────
+
+/// How the ledger knows a Claude transcript. Session files are named by a
+/// UUID, and everything below `<session>/` belongs to it, so the path inside
+/// the project directory identifies a file even after the project moved.
+fn claude_live_file(
+    projects_dir: &Path,
+    path: &Path,
+    project_id: &str,
+    signature: Option<FileSignature>,
+) -> LiveFile {
+    let project_dir = projects_dir.join(project_id);
+    let parts: Vec<String> = path
+        .strip_prefix(&project_dir)
+        .unwrap_or(path)
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let first = parts.first().map(String::as_str).unwrap_or("");
+    let session_id = first.strip_suffix(".jsonl").unwrap_or(first).to_string();
+    let mut identity = parts.join("/");
+    if parts.len() == 1 && first.starts_with("agent-") {
+        // Older versions kept subagents here under short, not globally unique
+        // ids. Their requests carry message ids, which still prevents
+        // counting them twice after a move.
+        identity = format!("{project_id}/{identity}");
+    }
+    LiveFile {
+        path: path.to_string_lossy().into_owned(),
+        identity,
+        project_id: project_id.to_string(),
+        session_path: project_dir
+            .join(format!("{session_id}.jsonl"))
+            .to_string_lossy()
+            .into_owned(),
+        session_id,
+        signature,
+    }
+}
+
+fn claude_file_usage(stat: &FileStat, session_id: &str) -> FileUsage {
+    let requests = stat
+        .requests
+        .iter()
+        .map(|rec| {
+            let cache_write_1h = rec.cw1.min(rec.cw);
+            LedgerRequest {
+                request_id: rec.k.clone(),
+                message_uuid: rec.u.clone(),
+                session_id: match rec.s.as_deref() {
+                    Some(id) if id == session_id => None,
+                    other => Some(other.unwrap_or("").to_string()),
+                },
+                timestamp: rec.t.clone(),
+                model: rec.m.clone(),
+                tokens: pricing::TokenCounts {
+                    input: rec.i,
+                    cache_read: rec.cr,
+                    cache_write_5m: rec.cw - cache_write_1h,
+                    cache_write_1h,
+                    output: rec.o,
+                },
+                duration_ms: rec.d,
+                is_final: rec.f,
+                ..LedgerRequest::default()
+            }
+        })
+        .collect();
+    FileUsage {
+        requests,
+        ..FileUsage::default()
+    }
+}
+
+fn deleted_file_stat(file: DeletedFile) -> (String, FileStat) {
+    let DeletedFile { path, project_id, session_id, usage, .. } = file;
+    let requests: Vec<CompactRecord> = usage
+        .requests
+        .into_iter()
+        .map(|request| CompactRecord {
+            t: request.timestamp,
+            m: request.model,
+            i: request.tokens.input,
+            o: request.tokens.output,
+            cr: request.tokens.cache_read,
+            cw: request.tokens.cache_write_5m + request.tokens.cache_write_1h,
+            cw1: request.tokens.cache_write_1h,
+            d: request.duration_ms,
+            s: request
+                .session_id
+                .or_else(|| Some(session_id.clone()))
+                .filter(|id| !id.is_empty()),
+            u: request.message_uuid,
+            k: request.request_id,
+            f: request.is_final,
+        })
+        .collect();
+    let session_ids: HashSet<String> = requests.iter().filter_map(|rec| rec.s.clone()).collect();
+    let stat = FileStat {
+        project_id,
+        session_ids: session_ids.into_iter().collect(),
+        message_count: requests.len() as u64,
+        requests,
+        deleted: true,
+        ..FileStat::default()
+    };
+    (path, stat)
+}
+
+/// Record the scanned files and pick up the usage of deleted ones.
+fn reconcile_claude(
+    ledger: &UsageLedger,
+    projects_dir: &Path,
+    paths: &[(PathBuf, String)],
+    cache: &AsvStatsCache,
+    deleted: &mut DeletedView<DeletedStats>,
+) {
+    let live: Vec<LiveFile> = paths
+        .iter()
+        .map(|(path, project_id)| {
+            let scanned = cache.files.get(path.to_string_lossy().as_ref());
+            claude_live_file(projects_dir, path, project_id, scanned.map(|stat| stat.signature))
+        })
+        .collect();
+    let result = ledger.reconcile("claude", CACHE_VERSION, &live, deleted.known(), &|file| {
+        let stat = cache.files.get(&file.path)?;
+        Some(claude_file_usage(stat, &file.session_id))
+    });
+    deleted.apply(result, |files| files.into_iter().map(deleted_file_stat).collect());
+}
+
+fn record_claude_paths(
+    ledger: &UsageLedger,
+    projects_dir: &Path,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    let mut live = Vec::new();
+    for path in paths {
+        let Some(project) = path
+            .strip_prefix(projects_dir)
+            .ok()
+            .and_then(|inside| inside.components().next())
+        else {
+            continue;
+        };
+        let project_id = project.as_os_str().to_string_lossy().into_owned();
+        let mut files = Vec::new();
+        if path.is_dir() {
+            collect_project_jsonl_paths(&projects_dir.join(&project_id), &project_id, &mut files);
+            files.retain(|(file, _)| file.starts_with(path));
+        } else {
+            files.push((path.clone(), project_id));
+        }
+        live.extend(files.iter().map(|(file, project_id)| {
+            claude_live_file(projects_dir, file, project_id, file_signature(file))
+        }));
+    }
+    ledger.record("claude", CACHE_VERSION, &live, &|file| {
+        let stat = scan_file(Path::new(&file.path), &file.project_id)?;
+        (Some(stat.signature) == file.signature).then(|| claude_file_usage(&stat, &file.session_id))
+    })
 }
 
 fn compact_cost(rec: &CompactRecord) -> f64 {
@@ -647,6 +898,7 @@ const REFRESH_THROTTLE: Duration = Duration::from_millis(750);
 
 struct CacheState {
     cache: AsvStatsCache,
+    deleted: DeletedView<DeletedStats>,
     /// `None` until the first successful refresh has populated `cache`.
     last_refresh: Option<Instant>,
     /// Set when we've mutated `cache` in memory but not yet flushed to disk.
@@ -664,6 +916,7 @@ fn cache_state() -> &'static Mutex<CacheState> {
         let pristine = cache_path().map(|p| !p.exists()).unwrap_or(true);
         Mutex::new(CacheState {
             cache: load_cache_from_disk(),
+            deleted: DeletedView::default(),
             last_refresh: None,
             dirty: false,
             is_first_build: pristine,
@@ -692,6 +945,10 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
         guard.cache = AsvStatsCache::default();
         guard.cache.version = CACHE_VERSION;
         guard.last_refresh = Some(Instant::now());
+        if let Some(ledger) = usage_ledger::shared() {
+            let state: &mut CacheState = &mut guard;
+            reconcile_claude(ledger, &projects_dir, &[], &state.cache, &mut state.deleted);
+        }
         return Ok(());
     }
 
@@ -699,8 +956,9 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
 
     // Throttle fast path. The cache file is up to date and we just confirmed
     // it within REFRESH_THROTTLE — skip the IO entirely.
+    let forced = REFRESH_REQUESTED.swap(false, Ordering::Relaxed);
     if let Some(ts) = guard.last_refresh {
-        if ts.elapsed() < REFRESH_THROTTLE {
+        if !forced && ts.elapsed() < REFRESH_THROTTLE {
             return Ok(());
         }
     }
@@ -750,6 +1008,12 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
         any_change = true;
     }
 
+    // Record what was scanned; usage of files that are gone comes from there.
+    if let Some(ledger) = usage_ledger::shared() {
+        let state: &mut CacheState = &mut guard;
+        reconcile_claude(ledger, &projects_dir, &all_paths, &state.cache, &mut state.deleted);
+    }
+
     if any_change || guard.cache.version != CACHE_VERSION {
         guard.cache.version = CACHE_VERSION;
         guard.dirty = true;
@@ -770,15 +1034,15 @@ fn ensure_claude_cache_fresh() -> Result<(), String> {
     Ok(())
 }
 
-fn with_claude_cache<T>(f: impl FnOnce(&AsvStatsCache) -> T) -> T {
+fn with_claude_cache<T>(f: impl FnOnce(&AsvStatsCache, &DeletedStats) -> T) -> T {
     let guard = cache_state().lock();
-    f(&guard.cache)
+    f(&guard.cache, &guard.deleted.files)
 }
 
 fn get_claude_stats(time_zone: Tz) -> Result<TokenUsageSummary, String> {
     ensure_claude_cache_fresh()?;
     let mut guard = cache_state().lock();
-    let summary = merge_into_summary(&guard.cache, time_zone);
+    let summary = merge_into_summary(&guard.cache, &guard.deleted.files, time_zone);
     // `is_first_build` is true exactly once, on the response that finishes
     // the very first scan. Subsequent calls report false.
     let was_first_build = guard.is_first_build && guard.pristine;
@@ -792,16 +1056,6 @@ fn get_claude_stats(time_zone: Tz) -> Result<TokenUsageSummary, String> {
 /// name: `<project>/*.jsonl`, subagents at `<project>/<session>/subagents/
 /// *.jsonl`, and workflow agents at `…/subagents/workflows/wf_*/*.jsonl`.
 fn collect_jsonl_paths(projects_dir: &Path) -> Vec<(PathBuf, String)> {
-    fn push_jsonl(dir: &Path, project_id: &str, paths: &mut Vec<(PathBuf, String)>) {
-        let Ok(files) = fs::read_dir(dir) else { return };
-        for file in files.flatten() {
-            let path = file.path();
-            if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
-                paths.push((path, project_id.to_string()));
-            }
-        }
-    }
-
     let mut paths = Vec::new();
     let Ok(project_entries) = fs::read_dir(projects_dir) else {
         return paths;
@@ -812,22 +1066,39 @@ fn collect_jsonl_paths(projects_dir: &Path) -> Vec<(PathBuf, String)> {
             continue;
         }
         let project_id = project.file_name().to_string_lossy().into_owned();
-        push_jsonl(&project_path, &project_id, &mut paths);
+        collect_project_jsonl_paths(&project_path, &project_id, &mut paths);
+    }
+    paths
+}
 
-        let Ok(children) = fs::read_dir(&project_path) else { continue };
-        for session_dir in children.flatten().map(|entry| entry.path()).filter(|p| p.is_dir()) {
-            let subagents = session_dir.join("subagents");
-            push_jsonl(&subagents, &project_id, &mut paths);
-            let Ok(workflows) = fs::read_dir(subagents.join("workflows")) else { continue };
-            for workflow in workflows.flatten() {
-                let is_workflow = workflow.file_name().to_string_lossy().starts_with("wf_");
-                if is_workflow && workflow.path().is_dir() {
-                    push_jsonl(&workflow.path(), &project_id, &mut paths);
-                }
+fn collect_project_jsonl_paths(
+    project_path: &Path,
+    project_id: &str,
+    paths: &mut Vec<(PathBuf, String)>,
+) {
+    fn push_jsonl(dir: &Path, project_id: &str, paths: &mut Vec<(PathBuf, String)>) {
+        let Ok(files) = fs::read_dir(dir) else { return };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                paths.push((path, project_id.to_string()));
             }
         }
     }
-    paths
+
+    push_jsonl(project_path, project_id, paths);
+    let Ok(children) = fs::read_dir(project_path) else { return };
+    for session_dir in children.flatten().map(|entry| entry.path()).filter(|p| p.is_dir()) {
+        let subagents = session_dir.join("subagents");
+        push_jsonl(&subagents, project_id, paths);
+        let Ok(workflows) = fs::read_dir(subagents.join("workflows")) else { continue };
+        for workflow in workflows.flatten() {
+            let is_workflow = workflow.file_name().to_string_lossy().starts_with("wf_");
+            if is_workflow && workflow.path().is_dir() {
+                push_jsonl(&workflow.path(), project_id, paths);
+            }
+        }
+    }
 }
 
 /// Shortest/longest plausible request turnaround; anything outside is a
@@ -991,19 +1262,30 @@ pub(crate) fn compute_duration_ms(start: Option<&str>, end: Option<&str>) -> Opt
 }
 
 /// Merge all per-file stats in the cache into a single TokenUsageSummary.
-fn merge_into_summary(cache: &AsvStatsCache, time_zone: Tz) -> TokenUsageSummary {
-    let records: Vec<RequestRecord> = unique_requests(cache)
+fn merge_into_summary(
+    cache: &AsvStatsCache,
+    deleted: &DeletedStats,
+    time_zone: Tz,
+) -> TokenUsageSummary {
+    let records: Vec<RequestRecord> = unique_requests(cache, deleted)
         .into_iter()
         .map(|(key, rec, fs)| compact_to_record(key, rec, fs, "claude"))
         .collect();
     let mut summary = summarise_records(&records, time_zone, |_| None);
     // A JSONL can hold several sessions (resume); count session ids.
-    let session_ids: HashSet<&str> = cache
+    let mut session_ids: HashSet<&str> = cache
         .files
         .values()
         .flat_map(|stat| stat.session_ids.iter().map(String::as_str))
         .collect();
+    let existing = session_ids.len();
+    session_ids.extend(
+        deleted
+            .values()
+            .flat_map(|stat| stat.session_ids.iter().map(String::as_str)),
+    );
     summary.session_count = session_ids.len() as u64;
+    summary.deleted_usage.session_count = (session_ids.len() - existing) as u64;
     summary
 }
 
@@ -1020,6 +1302,7 @@ struct DailyAccum {
     /// Per model: (cache-read prompt tokens, all prompt tokens).
     cache_ratio_by_model: HashMap<String, (u64, u64)>,
     unpriced_models: HashSet<String>,
+    deleted: DeletedUsage,
 }
 
 /// The overview of a set of requests, shared by every source: totals, per
@@ -1035,9 +1318,15 @@ pub(crate) fn summarise_records(
     let mut daily: HashMap<String, DailyAccum> = HashMap::new();
     let mut unpriced = HashSet::new();
     let mut sessions = HashSet::new();
+    let mut deleted_sessions = HashSet::new();
 
     for record in records {
-        sessions.insert(record.file_path.as_str());
+        if record.source_deleted {
+            deleted_sessions.insert(record.file_path.as_str());
+            add_deleted(&mut summary.deleted_usage, record);
+        } else {
+            sessions.insert(record.file_path.as_str());
+        }
         summary.total_input_tokens += record.input_tokens;
         summary.total_output_tokens += record.output_tokens;
         summary.total_cache_read_tokens += record.cache_read_tokens;
@@ -1077,6 +1366,9 @@ pub(crate) fn summarise_records(
         if !record.is_priced {
             day.unpriced_models.insert(record.model.clone());
         }
+        if record.source_deleted {
+            add_deleted(&mut day.deleted, record);
+        }
     }
 
     let mut daily_tokens: Vec<DailyTokenEntry> = daily
@@ -1102,6 +1394,9 @@ pub(crate) fn summarise_records(
                     .filter(|(_, (_, prompt))| *prompt > 0)
                     .map(|(model, (cached, prompt))| (model, cached as f64 / prompt as f64))
                     .collect(),
+                deleted_message_count: day.deleted.request_count,
+                deleted_total_tokens: day.deleted.total_tokens,
+                deleted_cost_usd: day.deleted.cost_usd,
             }
         })
         .collect();
@@ -1110,8 +1405,17 @@ pub(crate) fn summarise_records(
     summary.unpriced_models = unpriced.into_iter().collect();
     summary.unpriced_models.sort();
     summary.daily_tokens = daily_tokens;
-    summary.session_count = sessions.len() as u64;
+    // A session with a remaining file (e.g. only a subagent's is gone) exists.
+    let gone = deleted_sessions.difference(&sessions).count();
+    summary.session_count = (sessions.len() + gone) as u64;
+    summary.deleted_usage.session_count = gone as u64;
     summary
+}
+
+fn add_deleted(usage: &mut DeletedUsage, record: &RequestRecord) {
+    usage.request_count += 1;
+    usage.total_tokens += record.total_tokens;
+    usage.cost_usd += record.cost_usd;
 }
 
 /// Per-project request count, tokens and cost, most expensive first.
@@ -1133,8 +1437,10 @@ pub(crate) fn project_costs_from_records(
                 cache_read_tokens: 0,
                 cost_usd: 0.0,
                 has_unpriced_usage: false,
+                deleted_request_count: 0,
             });
         entry.request_count += 1;
+        entry.deleted_request_count += u64::from(record.source_deleted);
         entry.total_tokens += record.total_tokens;
         entry.cache_read_tokens += record.cache_read_tokens;
         entry.cost_usd += record.cost_usd;
@@ -1165,6 +1471,8 @@ pub(crate) fn empty_summary() -> TokenUsageSummary {
         session_count: 0,
         message_count: 0,
         is_first_build: false,
+        deleted_usage: DeletedUsage::default(),
+        ledger_warning: None,
     }
 }
 
@@ -1319,11 +1627,167 @@ mod tests {
                 ("a-original.jsonl".to_string(), original),
             ]),
         };
-        let unique = unique_requests(&cache);
+        let none = DeletedStats::new();
+        let unique = unique_requests(&cache, &none);
         assert_eq!(unique.len(), 2);
         let owner_of_a = unique.iter().find(|(_, rec, _)| rec.k.as_deref() == Some("a")).unwrap().0;
         assert_eq!(owner_of_a, "a-original.jsonl");
-        assert_eq!(merge_into_summary(&cache, Tz::UTC).message_count, 2);
+        assert_eq!(merge_into_summary(&cache, &none, Tz::UTC).message_count, 2);
+    }
+
+    /// Claude projects below a temporary directory, with their own ledger.
+    struct Projects {
+        dir: crate::usage_ledger::tests::LedgerDir,
+        projects: PathBuf,
+        deleted: DeletedView<DeletedStats>,
+    }
+
+    impl Projects {
+        fn new() -> Self {
+            let dir = crate::usage_ledger::tests::LedgerDir::new();
+            Self {
+                projects: dir.root.join("projects"),
+                dir,
+                deleted: DeletedView::default(),
+            }
+        }
+
+        /// A transcript with one request per message id.
+        fn write(&self, name: &str, session: &str, ids: &[&str]) -> PathBuf {
+            let rows: Vec<String> = ids
+                .iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    serde_json::json!({
+                        "type": "assistant", "uuid": format!("u-{id}"), "sessionId": session,
+                        "timestamp": format!("2026-11-0{}T00:00:00.000Z", index + 1),
+                        "message": {
+                            "id": id, "role": "assistant", "model": "claude-opus-4-7", "stop_reason": "end_turn",
+                            "usage": {
+                                "input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 30,
+                                "cache_creation_input_tokens": 40,
+                                "cache_creation": { "ephemeral_1h_input_tokens": 15 }
+                            }
+                        }
+                    })
+                    .to_string()
+                })
+                .collect();
+            let path = self.projects.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, rows.join("\n") + "\n").unwrap();
+            path
+        }
+
+        fn scan(&self) -> (Vec<(PathBuf, String)>, AsvStatsCache) {
+            let paths = collect_jsonl_paths(&self.projects);
+            let files = paths
+                .iter()
+                .map(|(path, id)| (path.to_string_lossy().into_owned(), scan_file(path, id).unwrap()))
+                .collect();
+            (paths, AsvStatsCache { version: CACHE_VERSION, files })
+        }
+
+        fn summary(&mut self) -> TokenUsageSummary {
+            let (paths, cache) = self.scan();
+            reconcile_claude(&self.dir.ledger, &self.projects, &paths, &cache, &mut self.deleted);
+            merge_into_summary(&cache, &self.deleted.files, Tz::UTC)
+        }
+
+        fn without_ledger(&self) -> TokenUsageSummary {
+            merge_into_summary(&self.scan().1, &DeletedStats::new(), Tz::UTC)
+        }
+    }
+
+    fn as_json(summary: &TokenUsageSummary) -> serde_json::Value {
+        serde_json::to_value(summary).unwrap()
+    }
+
+    #[test]
+    fn the_ledger_changes_nothing_while_every_file_exists() {
+        let mut projects = Projects::new();
+        projects.write("-p/a.jsonl", "a", &["m1", "m2"]);
+        projects.write("-p/b.jsonl", "b", &["m1", "m2", "m3"]);
+        projects.write("-p/a/subagents/agent-1.jsonl", "a", &["m4"]);
+        let expected = projects.without_ledger();
+        assert_eq!(expected.message_count, 4);
+        for _ in 0..2 {
+            assert_eq!(as_json(&projects.summary()), as_json(&expected));
+        }
+    }
+
+    #[test]
+    fn deleting_and_restoring_files_keeps_the_totals() {
+        let mut projects = Projects::new();
+        let original = projects.write("-p/a.jsonl", "a", &["m1", "m2"]);
+        // A resumed session starts with a copy of the original's requests.
+        projects.write("-p/b.jsonl", "b", &["m1", "m3"]);
+        let before = projects.summary();
+        let backup = projects.dir.root.join("bin");
+        fs::rename(&original, &backup).unwrap();
+
+        let gone = projects.summary();
+        assert_eq!(gone.message_count, before.message_count);
+        assert_eq!(gone.total_tokens, before.total_tokens);
+        assert_eq!(gone.total_cache_creation_tokens, before.total_cache_creation_tokens);
+        assert!((gone.total_cost_usd - before.total_cost_usd).abs() < 1e-12);
+        assert_eq!(gone.session_count, 2);
+        // Only m2 is no longer in any file.
+        assert_eq!(gone.deleted_usage.request_count, 1);
+        assert_eq!(gone.deleted_usage.session_count, 1);
+        assert_eq!(gone.daily_tokens.iter().map(|day| day.deleted_message_count).sum::<u64>(), 1);
+        assert!(projects.without_ledger().message_count < before.message_count);
+
+        fs::rename(&backup, &original).unwrap();
+        assert_eq!(as_json(&projects.summary()), as_json(&before));
+    }
+
+    #[test]
+    fn a_moved_project_with_old_subagent_files_is_not_counted_twice() {
+        let mut projects = Projects::new();
+        projects.write("-old/a.jsonl", "a", &["m1"]);
+        projects.write("-old/agent-12ab.jsonl", "a", &["m2"]);
+        projects.write("-old/a/subagents/agent-1.jsonl", "a", &["m3"]);
+        let before = projects.summary();
+        fs::rename(projects.projects.join("-old"), projects.projects.join("-new")).unwrap();
+        let after = projects.summary();
+        assert_eq!(after.message_count, before.message_count);
+        assert_eq!((after.deleted_usage.request_count, after.deleted_usage.session_count), (0, 0));
+        assert_eq!(after.session_count, before.session_count);
+    }
+
+    #[test]
+    fn files_are_recorded_right_before_they_are_deleted() {
+        let mut projects = Projects::new();
+        let session = projects.write("-p/a.jsonl", "a", &["m1"]);
+        projects.write("-p/a/subagents/agent-1.jsonl", "a", &["m2"]);
+        projects.write("-q/b.jsonl", "b", &["m3"]);
+        // Nothing has been counted so far. First one session, then a project.
+        record_claude_paths(&projects.dir.ledger, &projects.projects, std::slice::from_ref(&session)).unwrap();
+        fs::remove_file(&session).unwrap();
+        let project = projects.projects.join("-p");
+        record_claude_paths(&projects.dir.ledger, &projects.projects, std::slice::from_ref(&project)).unwrap();
+        fs::remove_dir_all(&project).unwrap();
+        fs::remove_dir_all(projects.projects.join("-q")).unwrap();
+
+        let summary = projects.summary();
+        assert_eq!(summary.message_count, 2, "the unrecorded -q is lost");
+        assert_eq!(summary.deleted_usage.session_count, 1);
+        let records: Vec<RequestRecord> = unique_requests(&AsvStatsCache::default(), &projects.deleted.files)
+            .into_iter()
+            .map(|(key, rec, stat)| compact_to_record(key, rec, stat, "claude"))
+            .collect();
+        assert!(records.iter().all(|record| record.source_deleted && record.session_id == "a"));
+        assert!(records.iter().any(|record| record.message_uuid.as_deref() == Some("u-m1")));
+
+        let page = |source_deleted| {
+            let filter = RequestLogFilter { source_deleted, ..RequestLogFilter::default() };
+            paginate_records(records.clone(), &filter, 0, 10, Tz::UTC).total
+        };
+        assert_eq!((page(None), page(Some(true)), page(Some(false))), (2, 2, 0));
+        // "Delete the usage as well" drops exactly the deleted project.
+        projects.dir.ledger.forget("claude", &[project]).unwrap();
+        assert_eq!(projects.summary().message_count, 0);
     }
 
     #[test]

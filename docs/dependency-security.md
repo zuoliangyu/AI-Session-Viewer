@@ -30,11 +30,13 @@ node scripts/check-dependency-audit.mjs
 node scripts/check-vendored-patches.mjs
 ```
 
-需要 Node.js 24/npm 和网络，不需要安装项目依赖或 Rust 工具链。第一条命令使用 `npm audit --package-lock-only --ignore-scripts` 和 OSV API，检查锁文件中的 npm 与 Rust 依赖，包含其他平台及可选依赖。后两条是内存/临时文件回归，不访问网络、不编译。
+需要 Node.js 24/npm 和网络，不需要安装项目依赖或 Rust 工具链。第一条命令使用 `npm audit --package-lock-only --ignore-scripts` 和 OSV API，检查根目录、`website/`、`scripts/demo/` 三个 npm 锁文件与 `Cargo.lock`，包含其他平台及可选依赖。后两条是内存/临时文件回归，不访问网络、不编译。
 
-漏洞、未知依赖来源、网络/响应错误、本地补丁校验失败均使审计失败；停止维护提示保持可见。`scripts/security-exceptions.json` 初始为空；确需例外时必须同时写明精确包版本、公告、理由和到期日期，过期及已无必要的例外会使审计失败。
+漏洞、未知依赖来源、网络/响应错误、本地补丁校验失败均使审计失败；停止维护提示保持可见。确需例外时写入 `scripts/security-exceptions.json`，必须同时写明精确包版本、公告、理由和到期日期；例外只对该版本的该条公告生效，过期及已无必要的例外会使审计失败。
 
-CI 在普通检查、发布前以及每日定时运行依赖审计。依赖版本由维护者手动锁定和升级，不启用 Dependabot 等自动升级 PR；审计报出公告时，审查版本兼容性后手动升级。不要直接运行 `npm audit fix --force`。Actions 固定完整提交 SHA，Docker 基础镜像固定版本和 digest。Actions 固定完整提交 SHA，Docker 基础镜像固定版本和 digest。
+当前没有例外。VitePress 1.6.4（最新稳定版）声明依赖 Vite 5，而 Vite 5 的安全公告没有对应修复，因此 `website/package.json` 用 `overrides` 固定到已修复的 Vite 6.4.6。VitePress 2 发布稳定版后升级并删除这条覆盖。
+
+CI 在普通检查、发布前以及每日定时运行依赖审计。依赖版本由维护者手动锁定和升级，不启用 Dependabot 等自动升级 PR；审计报出公告时，审查版本兼容性后手动升级。不要直接运行 `npm audit fix --force`。Actions 固定完整提交 SHA，Docker 基础镜像固定版本和 digest。
 
 ## 验证边界
 

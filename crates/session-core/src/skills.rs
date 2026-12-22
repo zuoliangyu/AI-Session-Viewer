@@ -19,7 +19,7 @@
 use noyalib::compat::serde_yaml as yaml;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::models::skill::{ImportResult, SkillEntry, SkillsResult};
@@ -224,7 +224,7 @@ pub fn scan_skills(source: &str, project_path: Option<String>) -> Result<SkillsR
         if let Some(pp) = project_path {
             let trimmed = pp.trim();
             if !trimmed.is_empty() {
-                let root = Path::new(trimmed).join(".claude").join("skills");
+                let root = known_project(trimmed)?.join(".claude").join("skills");
                 result.project = scan_skills_root(&root, "project");
                 result.project_path = Some(trimmed.to_string());
             }
@@ -253,19 +253,33 @@ fn is_under_skill_roots(p: &Path) -> bool {
         .any(|root| p.starts_with(root))
 }
 
-/// True if the path contains a consecutive `.claude/skills` segment pair
-/// (covers global and project skill files).
-fn has_claude_skills_segment(p: &Path) -> bool {
-    let names: Vec<&str> = p
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => s.to_str(),
-            _ => None,
-        })
-        .collect();
-    names
-        .windows(2)
-        .any(|w| w[0] == ".claude" && w[1] == "skills")
+/// The project path of `<project>/.claude/skills/<skill>/SKILL.md`.
+fn project_of_skill_file(p: &Path) -> Option<&Path> {
+    let skills = p.parent()?.parent()?;
+    let claude = skills.parent()?;
+    (skills.file_name()? == "skills" && claude.file_name()? == ".claude")
+        .then(|| claude.parent())
+        .flatten()
+}
+
+fn find_project<'a>(
+    mut known: impl Iterator<Item = &'a str>,
+    requested: &Path,
+) -> Option<PathBuf> {
+    known
+        .find(|path| !path.is_empty() && Path::new(path) == requested)
+        .map(PathBuf::from)
+}
+
+/// A client-supplied project path must be one of the Claude projects this app
+/// lists, so a request cannot reach into arbitrary directories.
+fn known_project(requested: &str) -> Result<PathBuf, String> {
+    let projects = crate::provider::claude::get_projects()?;
+    find_project(
+        projects.iter().map(|project| project.display_path.as_str()),
+        Path::new(requested),
+    )
+    .ok_or_else(|| "项目路径不在已知的 Claude 项目中".to_string())
 }
 
 /// Read the full text of a `SKILL.md` for the detail view.
@@ -274,7 +288,7 @@ fn has_claude_skills_segment(p: &Path) -> bool {
 ///   - no `..` traversal components
 ///   - the file name must be `SKILL.md`
 ///   - it must live under `~/.claude/`, a source's skills directory or the
-///     shared store, **or** contain a `.claude/skills` segment (project skills)
+///     shared store, **or** in the `.claude/skills` of a known project
 ///
 /// We deliberately validate the *requested* path rather than its canonical form
 /// so symlinked skills (whose targets live elsewhere, e.g. `~/.agents/skills/`)
@@ -289,7 +303,11 @@ pub fn read_skill_content(path: &str) -> Result<String, String> {
     if requested.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
         return Err("Not a SKILL.md file".to_string());
     }
-    if !is_under_skill_roots(&requested) && !has_claude_skills_segment(&requested) {
+    let allowed = is_under_skill_roots(&requested)
+        || project_of_skill_file(&requested)
+            .and_then(Path::to_str)
+            .is_some_and(|project| known_project(project).is_ok());
+    if !allowed {
         return Err("Skill file is outside allowed directories".to_string());
     }
     if !requested.is_file() {
@@ -314,7 +332,7 @@ fn skills_root_for_scope(source: &str, scope: &str, project_path: Option<&str>) 
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "项目作用域需要项目路径".to_string())?;
-            Ok(Path::new(pp).join(".claude").join("skills"))
+            Ok(known_project(pp)?.join(".claude").join("skills"))
         }
         other => Err(format!("不支持的作用域: {}", other)),
     }
@@ -376,9 +394,56 @@ fn archive_skill_dir(target: &Path) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("完成 skill 压缩包失败: {}", e))
 }
 
-fn archive_file_map(archive: &[u8]) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+/// Limits for skill archives, which may come from anywhere: a few kilobytes of
+/// zip can expand to fill the disk.
+const MAX_ARCHIVE_ENTRIES: usize = 5_000;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Open an archive after checking its entry count and declared total size.
+fn open_archive(archive: &[u8]) -> Result<zip::ZipArchive<std::io::Cursor<&[u8]>>, String> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
-        .map_err(|e| format!("无法校验 skill 压缩包: {}", e))?;
+        .map_err(|e| format!("无法打开压缩包: {}", e))?;
+    if zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!("压缩包条目过多（上限 {} 个）", MAX_ARCHIVE_ENTRIES));
+    }
+    let mut total = 0u64;
+    for index in 0..zip.len() {
+        let file = zip
+            .by_index(index)
+            .map_err(|e| format!("读取压缩包出错: {}", e))?;
+        total = total.saturating_add(file.size());
+    }
+    if total > MAX_ARCHIVE_BYTES {
+        return Err(too_large());
+    }
+    Ok(zip)
+}
+
+fn too_large() -> String {
+    format!("压缩包解压后过大（上限 {} MB）", MAX_ARCHIVE_BYTES / 1024 / 1024)
+}
+
+/// Read one entry, counting the bytes actually produced against `remaining`
+/// (the size declared in the archive may be a lie).
+fn read_entry(entry: &mut impl Read, remaining: &mut u64) -> Result<Vec<u8>, String> {
+    let limit = *remaining;
+    let mut bytes = Vec::new();
+    let read = entry
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes);
+    let length = bytes.len() as u64;
+    *remaining = limit.saturating_sub(length);
+    read.map_err(|e| format!("读取失败: {}", e))?;
+    if length > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+fn archive_file_map(archive: &[u8]) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    let mut zip = open_archive(archive)?;
+    let mut remaining = MAX_ARCHIVE_BYTES;
     let mut files = std::collections::BTreeMap::new();
     for index in 0..zip.len() {
         let mut file = zip
@@ -391,9 +456,7 @@ fn archive_file_map(archive: &[u8]) -> Result<std::collections::BTreeMap<String,
             return Err("skill 压缩包包含非法路径".to_string());
         };
         let name = path.to_string_lossy().replace('\\', "/");
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|e| format!("读取 skill 校验内容失败: {}", e))?;
+        let bytes = read_entry(&mut file, &mut remaining)?;
         if files.insert(name.clone(), bytes).is_some() {
             return Err(format!("skill 压缩包包含重复文件: {}", name));
         }
@@ -430,8 +493,7 @@ fn persist_skill_backup(slug: &str, bytes: &[u8]) -> Result<PathBuf, String> {
 }
 
 /// Apply a single global skill received from another node. Existing content
-/// is archived first; failed extraction removes partial output and restores
-/// the backup through the same validated importer.
+/// is archived first; a failed import leaves the existing skill in place.
 pub fn apply_synced_global_skill(
     archive: &[u8],
     slug: &str,
@@ -440,9 +502,9 @@ pub fn apply_synced_global_skill(
     if !slug_is_safe(slug) {
         return Err(format!("非法的 skill 名称: {}", slug));
     }
-    let expected_files = archive_file_map(archive)?;
-    if !expected_files.contains_key("SKILL.md")
-        || expected_files
+    let files = archive_file_map(archive)?;
+    if !files.contains_key("SKILL.md")
+        || files
             .keys()
             .any(|path| path != "SKILL.md" && path.ends_with("/SKILL.md"))
     {
@@ -450,56 +512,21 @@ pub fn apply_synced_global_skill(
     }
     let root = skills_root_for_scope(SYNC_SOURCE, "global", None)?;
     let target = root.join(slug);
-    let previous = if fs::symlink_metadata(&target).is_ok() {
+    if fs::symlink_metadata(&target).is_ok() {
         if !overwrite {
             return Err(format!("目标已存在: {}", slug));
         }
-        let bytes = archive_skill_dir(&target)?;
-        persist_skill_backup(slug, &bytes)?;
-        Some(bytes)
+        persist_skill_backup(slug, &archive_skill_dir(&target)?)?;
+    }
+
+    let result = import_into(&root, archive, overwrite, Some(&format!("{}.zip", slug)))?;
+    if result.errors.is_empty() && result.imported.iter().any(|item| item == slug) {
+        Ok(result)
+    } else if result.errors.is_empty() {
+        Err("同步 skill 失败: 同步结果未包含目标 Skill".to_string())
     } else {
-        None
-    };
-
-    let archive_name = format!("{}.zip", slug);
-    let detail =
-        match import_skills_from_bytes(archive, SYNC_SOURCE, "global", None, overwrite, Some(&archive_name)) {
-            Ok(result)
-                if result.errors.is_empty() && result.imported.iter().any(|item| item == slug) =>
-            {
-                match archive_skill_dir(&target).and_then(|bytes| archive_file_map(&bytes)) {
-                    Ok(actual_files) if actual_files == expected_files => return Ok(result),
-                    Ok(_) => "写入后校验不一致".to_string(),
-                    Err(error) => error,
-                }
-            }
-            Ok(result) if result.errors.is_empty() => "同步结果未包含目标 Skill".to_string(),
-            Ok(result) => result.errors.join("; "),
-            Err(error) => error,
-        };
-
-    if fs::symlink_metadata(&target).is_ok() {
-        let _ = remove_skill_entry(&target);
+        Err(format!("同步 skill 失败: {}", result.errors.join("; ")))
     }
-    if let Some(previous) = previous {
-        let restored =
-            import_skills_from_bytes(&previous, SYNC_SOURCE, "global", None, false, Some(&archive_name));
-        match restored {
-            Ok(restored)
-                if restored.errors.is_empty()
-                    && restored.imported.iter().any(|item| item == slug) => {}
-            Ok(restored) => {
-                return Err(format!(
-                    "同步失败且恢复备份不完整: {}",
-                    restored.errors.join("; ")
-                ));
-            }
-            Err(error) => {
-                return Err(format!("同步失败且恢复备份失败: {}", error));
-            }
-        }
-    }
-    Err(format!("同步 skill 失败: {}", detail))
 }
 
 /// Remove a symlink (the link itself, never its target).
@@ -574,6 +601,10 @@ fn sanitize_slug(name: &str) -> String {
 /// top-level `SKILL.md` makes the whole archive one skill, named after
 /// `archive_name`). Each entry is assigned to the deepest matching skill so
 /// nested layouts extract correctly. `enclosed_name()` guards against zip-slip.
+///
+/// Every skill is extracted completely into a temporary directory before it
+/// replaces an existing version, so a failure keeps the old one. `imported`
+/// lists only skills that are in place; the others are in `errors`.
 pub fn import_skills_from_bytes(
     archive: &[u8],
     source: &str,
@@ -583,9 +614,43 @@ pub fn import_skills_from_bytes(
     archive_name: Option<&str>,
 ) -> Result<ImportResult, String> {
     let root = skills_root_for_scope(source, scope, project_path)?;
+    import_into(&root, archive, overwrite, archive_name)
+}
 
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
-        .map_err(|e| format!("无法打开压缩包: {}", e))?;
+/// Removes its directory on drop.
+struct TemporaryDir(PathBuf);
+
+impl TemporaryDir {
+    /// A new hidden directory in `root`, so moving out of it is a rename.
+    fn create(root: &Path, label: &str) -> Result<Self, String> {
+        let path = root.join(format!(".asv-{label}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&path).map_err(|e| format!("创建临时目录失败: {}", e))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TemporaryDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ImportCandidate {
+    /// Directory of the skill in the archive; "" for the archive root.
+    prefix: String,
+    slug: String,
+    /// Where it is extracted; `None` when it is not being imported.
+    staged: Option<PathBuf>,
+    error: Option<String>,
+}
+
+fn import_into(
+    root: &Path,
+    archive: &[u8],
+    overwrite: bool,
+    archive_name: Option<&str>,
+) -> Result<ImportResult, String> {
+    let mut zip = open_archive(archive)?;
 
     // 1. Discover skill prefixes (parent dirs of each SKILL.md; "" = archive root).
     let mut prefixes: Vec<String> = Vec::new();
@@ -593,10 +658,10 @@ pub fn import_skills_from_bytes(
         let file = zip
             .by_index(i)
             .map_err(|e| format!("读取压缩包出错: {}", e))?;
-        let Some(path) = file.enclosed_name() else {
-            continue;
-        };
-        if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
+        let path = file
+            .enclosed_name()
+            .ok_or_else(|| "压缩包包含非法路径，未导入".to_string())?;
+        if !file.is_dir() && path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
             let prefix = path
                 .parent()
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -615,47 +680,43 @@ pub fn import_skills_from_bytes(
         .map(sanitize_slug)
         .unwrap_or_else(|| "imported-skill".to_string());
 
-    // (prefix, slug), longest prefix first so deepest skill wins on assignment.
-    let mut skills: Vec<(String, String)> = prefixes
-        .iter()
-        .map(|prefix| {
-            let slug = if prefix.is_empty() {
-                archive_stem.clone()
-            } else {
-                sanitize_slug(prefix.rsplit('/').next().unwrap_or(prefix))
-            };
-            (prefix.clone(), slug)
-        })
-        .collect();
-    skills.sort_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
-
+    fs::create_dir_all(root).map_err(|e| format!("无法创建 skills 目录: {}", e))?;
+    let staging = TemporaryDir::create(root, "import")?;
     let mut result = ImportResult::default();
 
-    // Resolve conflicts up front; `active` holds the skills we will extract.
-    let mut active: Vec<(String, String, PathBuf)> = Vec::new();
-    for (prefix, slug) in &skills {
-        let target_dir = root.join(slug);
-        if target_dir.exists() {
-            if overwrite {
-                if let Err(e) = remove_skill_entry(&target_dir) {
-                    result.errors.push(format!("{}: 无法覆盖: {}", slug, e));
-                    continue;
-                }
-            } else {
-                result.skipped.push(slug.clone());
-                continue;
-            }
-        }
-        active.push((prefix.clone(), slug.clone(), target_dir));
+    // 2. Resolve names and conflicts. Longest prefix first, so the deepest
+    // skill wins when files are assigned.
+    prefixes.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<ImportCandidate> = Vec::new();
+    for (index, prefix) in prefixes.into_iter().enumerate() {
+        let slug = if prefix.is_empty() {
+            archive_stem.clone()
+        } else {
+            sanitize_slug(prefix.rsplit('/').next().unwrap_or(&prefix))
+        };
+        let staged = if !taken.insert(slug.to_lowercase()) {
+            result
+                .errors
+                .push(format!("{}: 压缩包中有多个同名 skill，未导入 {}", slug, prefix));
+            None
+        } else if !overwrite && fs::symlink_metadata(root.join(&slug)).is_ok() {
+            result.skipped.push(slug.clone());
+            None
+        } else {
+            Some(staging.0.join(index.to_string()))
+        };
+        candidates.push(ImportCandidate {
+            prefix,
+            slug,
+            staged,
+            error: None,
+        });
     }
 
-    if active.is_empty() {
-        return Ok(result);
-    }
-
-    fs::create_dir_all(&root).map_err(|e| format!("无法创建 skills 目录: {}", e))?;
-
-    // 2. Extract every file under an active prefix.
+    // 3. Extract into the temporary directory. A skill with any failed file is
+    // dropped as a whole.
+    let mut remaining = MAX_ARCHIVE_BYTES;
     for i in 0..zip.len() {
         let mut file = zip
             .by_index(i)
@@ -663,60 +724,100 @@ pub fn import_skills_from_bytes(
         if file.is_dir() {
             continue;
         }
-        // Scope the (possibly borrowing) enclosed_name() so the immutable
-        // borrow of `file` ends before the later mutable read_to_end().
-        let norm = match file.enclosed_name() {
-            Some(p) => p.to_string_lossy().replace('\\', "/"),
-            None => continue,
-        };
-
-        let matched = active
-            .iter()
-            .find(|(prefix, _, _)| prefix.is_empty() || norm.starts_with(&format!("{}/", prefix)));
-        let Some((prefix, slug, target_dir)) = matched else {
+        let Some(path) = file.enclosed_name() else {
             continue;
         };
-
-        let rel = if prefix.is_empty() {
-            norm.clone()
+        let name = path.to_string_lossy().replace('\\', "/");
+        let Some((candidate, relative)) = candidates.iter_mut().find_map(|candidate| {
+            let relative = if candidate.prefix.is_empty() {
+                name.as_str()
+            } else {
+                name.strip_prefix(&candidate.prefix)?.strip_prefix('/')?
+            };
+            Some((candidate, relative))
+        }) else {
+            continue;
+        };
+        let Some(staged) = candidate.staged.as_ref() else {
+            continue;
+        };
+        if candidate.error.is_some() {
+            continue;
+        }
+        let extracted = if file.is_symlink() {
+            Err("不支持符号链接".to_string())
         } else {
-            norm[prefix.len() + 1..].to_string()
+            read_entry(&mut file, &mut remaining)
+                .and_then(|bytes| write_staged_file(&staged.join(relative), &bytes))
         };
-        if rel.is_empty() {
-            continue;
+        if let Err(error) = extracted {
+            candidate.error = Some(format!("{}: {}", relative, error));
         }
+    }
+    drop(zip);
 
-        let dest = target_dir.join(&rel);
-        if !dest.starts_with(target_dir) {
-            result
+    // 4. Move complete skills into place.
+    for candidate in candidates {
+        let Some(staged) = candidate.staged else {
+            continue;
+        };
+        let installed = match candidate.error {
+            Some(error) => Err(error),
+            None => install_staged_skill(root, &staged, &candidate.slug),
+        };
+        match installed {
+            Ok(()) => result.imported.push(candidate.slug),
+            Err(error) => result
                 .errors
-                .push(format!("{}: 跳过非法路径 {}", slug, rel));
-            continue;
-        }
-        if let Some(parent) = dest.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                result.errors.push(format!("{}: {}", slug, e));
-                continue;
-            }
-        }
-        let mut buf = Vec::new();
-        if let Err(e) = file.read_to_end(&mut buf) {
-            result.errors.push(format!("{}: 读取失败: {}", slug, e));
-            continue;
-        }
-        if let Err(e) = fs::write(&dest, &buf) {
-            result.errors.push(format!("{}: 写入失败: {}", slug, e));
-            continue;
+                .push(format!("{}: {}（未导入，原有版本保持不变）", candidate.slug, error)),
         }
     }
-
-    for (_, slug, _) in &active {
-        if !result.imported.contains(slug) {
-            result.imported.push(slug.clone());
-        }
-    }
-
     Ok(result)
+}
+
+fn write_staged_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+    }
+    // `create_new`: names differing only in case collide on some systems.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("写入失败: {}", e))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("写入失败: {}", e))
+}
+
+/// Move a completely extracted skill to `<root>/<slug>`. An existing version
+/// is set aside first and put back when the move fails.
+fn install_staged_skill(root: &Path, staged: &Path, slug: &str) -> Result<(), String> {
+    if !staged.join("SKILL.md").is_file() {
+        return Err("缺少 SKILL.md".to_string());
+    }
+    let target = root.join(slug);
+    if fs::symlink_metadata(&target).is_err() {
+        return fs::rename(staged, &target).map_err(|e| format!("写入失败: {}", e));
+    }
+    let aside = TemporaryDir::create(root, "replaced")?;
+    let previous = aside.0.join(slug);
+    fs::rename(&target, &previous)
+        .map_err(|e| format!("无法覆盖，原有版本可能正在使用: {}", e))?;
+    if let Err(error) = fs::rename(staged, &target) {
+        if let Err(rollback) = fs::rename(&previous, &target) {
+            // Do not let the guard delete the only copy.
+            let kept = aside.0.clone();
+            std::mem::forget(aside);
+            return Err(format!(
+                "替换失败: {}；还原原有版本也失败: {}，原有版本保存在 {}",
+                error,
+                rollback,
+                kept.display()
+            ));
+        }
+        return Err(format!("替换失败: {}", error));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -767,13 +868,121 @@ mod tests {
     }
 
     #[test]
-    fn has_claude_skills_segment_detects_pair() {
-        assert!(has_claude_skills_segment(Path::new(
-            "/home/u/proj/.claude/skills/foo/SKILL.md"
-        )));
-        assert!(!has_claude_skills_segment(Path::new(
-            "/home/u/proj/.claude/agents/foo/SKILL.md"
-        )));
+    fn project_paths_must_be_known() {
+        assert_eq!(
+            project_of_skill_file(Path::new("/home/u/proj/.claude/skills/foo/SKILL.md")),
+            Some(Path::new("/home/u/proj"))
+        );
+        assert!(
+            project_of_skill_file(Path::new("/home/u/proj/.claude/agents/foo/SKILL.md")).is_none()
+        );
+        let known = ["/home/u/proj", ""];
+        assert_eq!(
+            find_project(known.into_iter(), Path::new("/home/u/proj/")),
+            Some(PathBuf::from("/home/u/proj"))
+        );
+        for unknown in ["/home/u", "/home/u/proj/sub", "/home/u/proj/../other", ""] {
+            assert!(find_project(known.into_iter(), Path::new(unknown)).is_none(), "{unknown}");
+        }
+    }
+
+    struct SkillsRoot(PathBuf);
+
+    impl SkillsRoot {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("asv-skills-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn read(&self, relative: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(relative)).ok()
+        }
+
+        fn entries(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(&self.0)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for SkillsRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn archive_of(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn failed_skill_keeps_the_old_version_and_is_not_reported_as_imported() {
+        let root = SkillsRoot::new();
+        for slug in ["good", "bad"] {
+            fs::create_dir(root.0.join(slug)).unwrap();
+            fs::write(root.0.join(slug).join("SKILL.md"), "old").unwrap();
+            fs::write(root.0.join(slug).join("extra.txt"), "old").unwrap();
+        }
+        // `bad/note` is both a file and a directory, so it cannot be extracted.
+        let archive = archive_of(&[
+            ("good/SKILL.md", "new"),
+            ("bad/SKILL.md", "new"),
+            ("bad/note", "file"),
+            ("bad/note/inner.txt", "nested"),
+        ]);
+
+        let result = import_into(&root.0, &archive, true, None).unwrap();
+        assert_eq!(result.imported, ["good"]);
+        assert_eq!(result.errors.len(), 1);
+        assert!(result.errors[0].starts_with("bad: "));
+        assert_eq!(root.read("good/SKILL.md").as_deref(), Some("new"));
+        // A replaced skill does not keep files of the previous version.
+        assert_eq!(root.read("good/extra.txt"), None);
+        assert_eq!(root.read("bad/SKILL.md").as_deref(), Some("old"));
+        assert_eq!(root.read("bad/extra.txt").as_deref(), Some("old"));
+        assert_eq!(root.entries(), ["bad", "good"]);
+    }
+
+    #[test]
+    fn existing_skills_are_skipped_without_overwrite_and_same_names_collide() {
+        let root = SkillsRoot::new();
+        fs::create_dir(root.0.join("kept")).unwrap();
+        fs::write(root.0.join("kept").join("SKILL.md"), "old").unwrap();
+        let archive = archive_of(&[
+            ("kept/SKILL.md", "new"),
+            ("a/twin/SKILL.md", "first"),
+            ("bb/twin/SKILL.md", "second"),
+        ]);
+        let result = import_into(&root.0, &archive, false, None).unwrap();
+        assert_eq!(result.skipped, ["kept"]);
+        assert_eq!(result.imported, ["twin"]);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(root.read("kept/SKILL.md").as_deref(), Some("old"));
+        assert_eq!(root.entries(), ["kept", "twin"]);
+    }
+
+    #[test]
+    fn archives_are_limited_in_size_and_entries() {
+        let names: Vec<String> = (0..=MAX_ARCHIVE_ENTRIES).map(|i| format!("s/{i}")).collect();
+        let files: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "")).collect();
+        assert!(open_archive(&archive_of(&files)).is_err());
+
+        let mut remaining = 6;
+        assert_eq!(read_entry(&mut &b"1234"[..], &mut remaining).unwrap(), b"1234");
+        assert_eq!(remaining, 2);
+        assert!(read_entry(&mut &b"123"[..], &mut remaining).is_err());
+        assert_eq!(remaining, 0);
     }
 
     #[test]

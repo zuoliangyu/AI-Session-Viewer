@@ -1,0 +1,71 @@
+name: 功能建议 / Feature request
+description: 新功能或对现有功能的改进 / Suggest a feature or an improvement
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ⚠️ **Issue 是公开的。** 举例时请使用虚构内容，不要粘贴密钥或真实会话。
+        Issues are public. Use made-up examples; do not paste secrets or real session content.
+  - type: textarea
+    id: problem
+    attributes:
+      label: 遇到的问题 / Problem
+      description: 你想完成什么，现在为什么不方便。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的做法 / Proposal
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: 相关数据源 / Source
+      multiple: true
+      options:
+        - 全部 / All
+        - Claude Code
+        - Codex CLI
+        - Grok CLI
+        - Oh My Pi
+        - Gemini CLI
+        - Antigravity
+        - 与数据源无关 / Not source-specific
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 使用平台 / Platform
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - Web 服务器 / Web server
+    validations:
+      required: true
+  - type: input
+    id: install
+    attributes:
+      label: 安装方式 / Installation
+      placeholder: 安装版、便携版、Docker……
+  - type: input
+    id: version
+    attributes:
+      label: 当前版本 / App version
+      placeholder: 3.8.1
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 现在的替代做法 / Alternatives
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前确认 / Before submitting
+      options:
+        - label: 内容中没有密钥、令牌或会话隐私 / No secrets or private session content is included
+          required: true

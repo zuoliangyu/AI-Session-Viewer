@@ -1,9 +1,15 @@
 use std::path::PathBuf;
 
 use session_core::transfer::{
-    self, ExportRequest, ImportOptions, ImportPreview, RelocatePreview, RelocateRequest,
-    TransferJob,
+    self, ExportPreview, ExportRequest, ImportOptions, ImportPreview, RelocatePreview,
+    RelocateRequest, TransferJob,
 };
+
+/// What an export would contain and what it would leave out.
+#[tauri::command(async)]
+pub fn transfer_export_preview(request: ExportRequest) -> Result<ExportPreview, String> {
+    transfer::export_preview(&request)
+}
 
 /// Start exporting to the path the user picked in the save dialog. Returns the job id.
 #[tauri::command(async)]

@@ -1,11 +1,43 @@
 use std::path::{Path, PathBuf};
 
-/// Get the Claude home directory (~/.claude)
-pub fn get_claude_home() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".claude"))
+/// `CLAUDE_CONFIG_DIR`, which relocates everything Claude Code keeps under
+/// `~/.claude`. An empty value counts as unset.
+fn claude_config_dir_override() -> Option<PathBuf> {
+    config_dir_from(std::env::var_os("CLAUDE_CONFIG_DIR"))
 }
 
-/// Get the Claude projects directory (~/.claude/projects)
+fn config_dir_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+fn claude_home_from(config_dir: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    config_dir.or_else(|| home.map(|home| home.join(".claude")))
+}
+
+/// Claude Code keeps `.claude.json` next to `~/.claude`, but *inside* the
+/// directory named by `CLAUDE_CONFIG_DIR` when that is set. A non-empty
+/// `.config.json` in the config directory (older installations) takes
+/// precedence over both.
+fn claude_config_json_from(config_dir: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let legacy = claude_home_from(config_dir.clone(), home.clone())?.join(".config.json");
+    if std::fs::metadata(&legacy).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+        return Some(legacy);
+    }
+    config_dir.or(home).map(|dir| dir.join(".claude.json"))
+}
+
+/// Get the Claude home directory (`$CLAUDE_CONFIG_DIR` or `~/.claude`)
+pub fn get_claude_home() -> Option<PathBuf> {
+    claude_home_from(claude_config_dir_override(), dirs::home_dir())
+}
+
+/// The global configuration file (per-project settings, trust, MCP servers):
+/// `~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`.
+pub fn get_claude_config_json_path() -> Option<PathBuf> {
+    claude_config_json_from(claude_config_dir_override(), dirs::home_dir())
+}
+
+/// Get the Claude projects directory (`<claude home>/projects`)
 pub fn get_projects_dir() -> Option<PathBuf> {
     get_claude_home().map(|h| h.join("projects"))
 }
@@ -444,6 +476,56 @@ pub fn short_name_from_encoded(encoded: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_dir_override_moves_claude_home_and_its_config_file() {
+        let root = std::env::temp_dir().join(format!("asv-claude-home-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        let config = root.join("config");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+
+        assert_eq!(
+            claude_home_from(None, Some(home.clone())),
+            Some(home.join(".claude"))
+        );
+        assert_eq!(
+            claude_config_json_from(None, Some(home.clone())),
+            Some(home.join(".claude.json"))
+        );
+        assert_eq!(
+            claude_home_from(Some(config.clone()), Some(home.clone())),
+            Some(config.clone())
+        );
+        assert_eq!(
+            claude_config_json_from(Some(config.clone()), Some(home.clone())),
+            Some(config.join(".claude.json"))
+        );
+        assert_eq!(claude_home_from(None, None), None);
+
+        // Older installations: an empty file does not count.
+        std::fs::write(config.join(".config.json"), "").unwrap();
+        assert_eq!(
+            claude_config_json_from(Some(config.clone()), Some(home.clone())),
+            Some(config.join(".claude.json"))
+        );
+        std::fs::write(config.join(".config.json"), "{}").unwrap();
+        assert_eq!(
+            claude_config_json_from(Some(config.clone()), Some(home)),
+            Some(config.join(".config.json"))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_config_dir_counts_as_unset() {
+        assert_eq!(config_dir_from(None), None);
+        assert_eq!(config_dir_from(Some("".into())), None);
+        assert_eq!(
+            config_dir_from(Some("/data/claude".into())),
+            Some(PathBuf::from("/data/claude"))
+        );
+    }
 
     #[test]
     fn test_encode_path_segment() {

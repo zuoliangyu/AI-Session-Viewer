@@ -5,6 +5,7 @@ import type { DisplayMessage } from "../../types";
 import { Copy, Check, ChevronDown, ChevronUp } from "lucide-react";
 import { formatTime, cleanMessageText } from "./utils";
 import { MarkdownContent } from "./MarkdownContent";
+import { ImageBlock } from "./ImageBlock";
 import { useFindRow } from "./FindHighlight";
 import { useReadingBlocks } from "./ReadingGroups";
 import { useExpandAllControl } from "../common/ExpandAllContext";
@@ -15,17 +16,10 @@ import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 interface Props {
   message: DisplayMessage;
   showTimestamp: boolean;
-  threadHint?: string | null;
-  layout?: "default" | "thread";
   /** 0-based ordinal of this user question in the session. Drives the per-question
    *  color (bubble tint + ribbon) so adjacent questions stay visually distinct in
    *  long conversations. -1 / undefined falls back to the default primary tint. */
   questionIndex?: number;
-  /** Replies attached to this user message (assistant + tool messages). When provided
-   *  with a toggle callback, the bubble's fold button will collapse them too. */
-  replyCount?: number;
-  repliesExpanded?: boolean;
-  onToggleReplies?: (next: boolean) => void;
 }
 
 const MARKDOWN_CLASS_NAME = "prose prose-sm max-w-none p-0 text-sm leading-relaxed [&>*:first-child]:mt-0 [&>*:last-child]:mb-0";
@@ -33,12 +27,7 @@ const MARKDOWN_CLASS_NAME = "prose prose-sm max-w-none p-0 text-sm leading-relax
 export const UserMessage = memo(function UserMessage({
   message,
   showTimestamp,
-  threadHint,
-  layout = "default",
   questionIndex,
-  replyCount = 0,
-  repliesExpanded,
-  onToggleReplies,
 }: Props) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
@@ -75,8 +64,9 @@ export const UserMessage = memo(function UserMessage({
   const hasCopyContent = copyText.length > 0;
   const previewText = useMemo(() => {
     const raw = (textContent.join("\n\n") || copyText).replace(/\s+/g, " ").trim();
-    return raw.length > 120 ? `${raw.slice(0, 120)}…` : raw || t("（用户消息）");
-  }, [textContent, copyText, t]);
+    if (raw) return raw.length > 120 ? `${raw.slice(0, 120)}…` : raw;
+    return message.content.some((block) => block.type === "image") ? t("（图片）") : t("（用户消息）");
+  }, [textContent, copyText, message.content, t]);
   const isShortPreview = previewText.length <= 12;
 
   const handleCopy = async (e: React.MouseEvent) => {
@@ -86,47 +76,14 @@ export const UserMessage = memo(function UserMessage({
     await copy(copyText);
   };
 
-  const hasReplyControl = replyCount > 0 && typeof onToggleReplies === "function";
-  const repliesEffectivelyExpanded = hasReplyControl ? repliesExpanded !== false : true;
-  const allCollapsed = !expanded && (!hasReplyControl || !repliesEffectivelyExpanded);
-
-  const handleToggleAll = (e: React.MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const next = allCollapsed; // when fully collapsed, expand; otherwise collapse all
-    setExpanded(next);
-    if (hasReplyControl && onToggleReplies) {
-      onToggleReplies(next);
-    }
-  };
-
-  const handleExpandFromPreview = () => {
-    setExpanded(true);
-    if (hasReplyControl && onToggleReplies && !repliesEffectivelyExpanded) {
-      onToggleReplies(true);
-    }
-  };
-
-  const isThreadLayout = layout === "thread";
-  const foldTitle = hasReplyControl
-    ? allCollapsed
-      ? t("展开提问与 {{v0}} 条回复", { v0: replyCount })
-      : t("折叠提问与 {{v0}} 条回复", { v0: replyCount })
-    : expanded
-      ? t("折叠此消息")
-      : t("展开此消息");
+  const foldTitle = expanded ? t("折叠此消息") : t("展开此消息");
 
   return (
     <div className="flex justify-start">
       <div className="w-full">
-        {threadHint && (
-          <div className={`mb-1 text-[11px] text-muted-foreground ${isThreadLayout ? "text-left" : "text-right"}`}>
-            {threadHint}
-          </div>
-        )}
         {!expanded && !highlight ? (
           <button
-            onClick={handleExpandFromPreview}
+            onClick={() => setExpanded(true)}
             className={`group items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-left text-sm text-foreground/85 transition-colors hover:bg-accent ${
               isShortPreview ? "inline-flex" : "flex w-full max-w-full"
             } ${hue ? "border-border/40 bg-muted/40" : "border-primary/30 bg-primary/5"}`}
@@ -143,10 +100,6 @@ export const UserMessage = memo(function UserMessage({
             <span className={isShortPreview ? "whitespace-nowrap text-left" : "min-w-0 flex-1 truncate text-left"}>
               {previewText}
             </span>
-            {hasReplyControl && (
-              <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] ${hue ? `${hue.bubbleBg} ${hue.text}` : "bg-primary/15 text-primary"}`}>
-                {replyCount} {t("条回复")}</span>
-            )}
           </button>
         ) : (
           <div
@@ -169,10 +122,6 @@ export const UserMessage = memo(function UserMessage({
                   {formatTime(message.timestamp, timeZone)}
                 </span>
               )}
-              {hasReplyControl && (
-                <span className={`rounded-full px-1.5 py-0.5 text-[10px] ${hue ? `${hue.previewBg} ${hue.text}` : "bg-primary/15 text-primary"}`}>
-                  {replyCount} {t("条回复")}</span>
-              )}
               <div className="ml-auto flex items-center gap-1">
                 {hasCopyContent && (
                   <button
@@ -192,7 +141,7 @@ export const UserMessage = memo(function UserMessage({
                   </button>
                 )}
                 <button
-                  onClick={handleToggleAll}
+                  onClick={() => setExpanded(!expanded)}
                   className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-border/60 bg-background/70 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
                   title={foldTitle}
                 >
@@ -230,6 +179,9 @@ export const UserMessage = memo(function UserMessage({
                   </div>
                 );
               }
+              if (block.type === "image") {
+                return <ImageBlock key={`${i}-${block.image_ref}`} block={block} />;
+              }
               return null;
             })}
           </div>
@@ -240,10 +192,5 @@ export const UserMessage = memo(function UserMessage({
 }, (prevProps, nextProps) => (
   prevProps.message === nextProps.message &&
   prevProps.showTimestamp === nextProps.showTimestamp &&
-  prevProps.threadHint === nextProps.threadHint &&
-  prevProps.layout === nextProps.layout &&
-  prevProps.questionIndex === nextProps.questionIndex &&
-  prevProps.replyCount === nextProps.replyCount &&
-  prevProps.repliesExpanded === nextProps.repliesExpanded &&
-  prevProps.onToggleReplies === nextProps.onToggleReplies
+  prevProps.questionIndex === nextProps.questionIndex
 ));

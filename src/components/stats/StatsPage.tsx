@@ -8,6 +8,13 @@ import { api } from "../../services/api";
 import type { RequestRecord } from "../../types";
 import { formatDateOnly, formatDateTime, getSystemTimeZone } from "../../utils/dateTime";
 import { formatCost, formatTokens } from "../../utils/format";
+import { errorText } from "../../utils/errors";
+import { saveExport } from "../../services/exportHelpers";
+import { dailyCsv, modelsCsv, projectsCsv, summaryJson } from "../../services/usageExport";
+import { deletedUsageOf } from "../../services/deletedUsage";
+import { ActionMenu } from "../common/ActionMenu";
+import { ErrorState, RefreshErrorNotice } from "../common/StateViews";
+import { ActivityHeatmap } from "./ActivityHeatmap";
 import {
   BarChart,
   Bar,
@@ -28,6 +35,7 @@ import {
   Activity,
   Loader2,
   Calendar,
+  Download,
   DollarSign,
   Database,
   FolderOpen,
@@ -38,6 +46,9 @@ import {
 import { useShallow } from "zustand/react/shallow";
 
 type TimePreset = "today" | "week" | "month" | "30d" | "all" | "custom";
+
+/** Dismissed until the app restarts, or until the warning is a different one. */
+let dismissedLedgerWarningText: string | null = null;
 
 function getDateRange(
   preset: TimePreset,
@@ -217,26 +228,29 @@ export function StatsPage() {
     tokenSummary,
     statsLoading,
     statsIsFirstBuild,
+    statsError,
     loadStats,
     projectCosts,
     projectCostsLoading,
+    projectCostsError,
     loadProjectCosts,
     timeZone,
   } = useAppStore(
-    useShallow((state) => ({ source: state.source, tokenSummary: state.tokenSummary, statsLoading: state.statsLoading, statsIsFirstBuild: state.statsIsFirstBuild, loadStats: state.loadStats, projectCosts: state.projectCosts, projectCostsLoading: state.projectCostsLoading, loadProjectCosts: state.loadProjectCosts, timeZone: state.timeZone })),
+    useShallow((state) => ({ source: state.source, tokenSummary: state.tokenSummary, statsLoading: state.statsLoading, statsIsFirstBuild: state.statsIsFirstBuild, statsError: state.statsError, loadStats: state.loadStats, projectCosts: state.projectCosts, projectCostsLoading: state.projectCostsLoading, projectCostsError: state.projectCostsError, loadProjectCosts: state.loadProjectCosts, timeZone: state.timeZone })),
   );
   const [preset, setPreset] = useState<TimePreset>("all");
   const [customStart, setCustomStart] = useState("");
   const [customEnd, setCustomEnd] = useState("");
   const [hiddenModels, setHiddenModels] = useState<Set<string>>(new Set());
 
+  // Both loaders share a request already running for the same source and zone.
   useEffect(() => {
-    loadStats();
-  }, [source, timeZone]);
+    void loadStats();
+  }, [source, timeZone, loadStats]);
 
   useEffect(() => {
-    loadProjectCosts();
-  }, [source]);
+    void loadProjectCosts();
+  }, [source, loadProjectCosts]);
 
   const effectiveTimeZone = timeZone || getSystemTimeZone();
 
@@ -252,14 +266,16 @@ export function StatsPage() {
   // datapoint for the day, which is useless for "今天" view.
   const [hourlyRecords, setHourlyRecords] = useState<RequestRecord[]>([]);
   const [hourlyLoading, setHourlyLoading] = useState(false);
+  const [hourlyError, setHourlyError] = useState<string | null>(null);
+  const [hourlyRetry, setHourlyRetry] = useState(0);
 
   useEffect(() => {
-    if (!isSingleDay) {
-      setHourlyRecords([]);
-      return;
-    }
+    // Hours of another day must not show under this one while it loads.
+    setHourlyRecords([]);
+    setHourlyError(null);
+    setHourlyLoading(isSingleDay);
+    if (!isSingleDay) return;
     let cancelled = false;
-    setHourlyLoading(true);
     (async () => {
       try {
         // Pull everything for the day in one shot; even an extremely heavy
@@ -279,7 +295,7 @@ export function StatsPage() {
       } catch (e) {
         console.error("Failed to load hourly request log:", e);
         if (!cancelled) {
-          setHourlyRecords([]);
+          setHourlyError(errorText(e));
           setHourlyLoading(false);
         }
       }
@@ -287,7 +303,7 @@ export function StatsPage() {
     return () => {
       cancelled = true;
     };
-  }, [isSingleDay, source, start, end, effectiveTimeZone]);
+  }, [isSingleDay, source, start, end, effectiveTimeZone, hourlyRetry]);
 
   // Build the chart rows. Two paths:
   //  - single-day  → bucket by hour from the freshly fetched records
@@ -377,8 +393,35 @@ export function StatsPage() {
   }, [filteredTotals]);
 
   const isAllRange = !start && !end;
+  const rangeDays = useMemo(
+    () => (tokenSummary?.dailyTokens ?? []).filter((d) => (!start || d.date >= start) && (!end || d.date <= end)),
+    [tokenSummary, start, end],
+  );
+  const deletedUsage = useMemo(() => deletedUsageOf(rangeDays), [rangeDays]);
+  const [dismissedLedgerWarning, setDismissedLedgerWarning] = useState(dismissedLedgerWarningText);
 
-  if (statsLoading) {
+  const [exportError, setExportError] = useState<string | null>(null);
+  const exportSummary = async (kind: "daily" | "models" | "projects" | "json") => {
+    setExportError(null);
+    const range = isAllRange ? "all" : `${start || "start"}_${end || "today"}`;
+    const base = `usage-${source}`;
+    try {
+      if (kind === "daily") await saveExport(dailyCsv(rangeDays, effectiveTimeZone), `${base}-daily-${range}`, "csv");
+      else if (kind === "models") await saveExport(modelsCsv(rangeDays), `${base}-models-${range}`, "csv");
+      else if (kind === "projects") await saveExport(projectsCsv(projectCosts), `${base}-projects-all`, "csv");
+      else {
+        const json = summaryJson({
+          source, timeZone: effectiveTimeZone, startDate: start, endDate: end, days: rangeDays,
+          projects: projectCostsError && projectCosts.length === 0 ? null : projectCosts,
+        });
+        await saveExport(json, `${base}-${range}`, "json");
+      }
+    } catch (e) {
+      setExportError(errorText(e));
+    }
+  };
+
+  if (statsLoading && !tokenSummary) {
     const mayBeFirstBuild = statsIsFirstBuild !== false;
     return (
       <div className="flex flex-col items-center justify-center h-64 gap-3 text-muted-foreground">
@@ -394,6 +437,10 @@ export function StatsPage() {
         )}
       </div>
     );
+  }
+
+  if (!tokenSummary && statsError) {
+    return <ErrorState title={t("统计数据加载失败")} message={statsError} onRetry={() => void loadStats()} />;
   }
 
   if (!tokenSummary) {
@@ -457,13 +504,55 @@ export function StatsPage() {
             ({getSourceLabel(source)})
           </span>
         </h1>
-        <button
-          onClick={() => navigate("/stats/requests")}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-xs rounded-md border border-border bg-card hover:bg-accent transition-colors"
-        >
-          <Receipt className="w-3.5 h-3.5" />
-          {t("查看逐请求账单")}</button>
+        <div className="flex flex-wrap items-center gap-2">
+          {statsLoading && <Loader2 role="status" aria-label={t("加载统计数据...")} className="h-4 w-4 animate-spin text-muted-foreground" />}
+          <button
+            onClick={() => navigate("/stats/requests")}
+            className="toolbar-button"
+          >
+            <Receipt className="w-3.5 h-3.5" />
+            {t("查看逐请求账单")}</button>
+          <ActionMenu label={<><Download className="h-3.5 w-3.5" />{t("导出")}</>}>
+            <p>{t("按上方所选时间范围")}</p>
+            <button type="button" onClick={() => void exportSummary("daily")}>{t("每日汇总 (CSV)")}</button>
+            <button type="button" onClick={() => void exportSummary("models")}>{t("模型汇总 (CSV)")}</button>
+            <button type="button" disabled={projectCostsLoading} onClick={() => void exportSummary("json")}>{t("全部汇总 (JSON)")}</button>
+            <p>{t("始终为全部时间")}</p>
+            <button type="button" disabled={projectCosts.length === 0} onClick={() => void exportSummary("projects")}>{t("项目汇总 (CSV)")}</button>
+          </ActionMenu>
+        </div>
       </div>
+
+      {exportError && (
+        <p role="alert" className="mb-4 break-words text-xs text-destructive">{t("导出失败：{{message}}", { message: exportError })}</p>
+      )}
+      {statsError && (
+        <RefreshErrorNotice className="mb-4" message={statsError} retrying={statsLoading} onRetry={() => void loadStats()} />
+      )}
+      {tokenSummary.ledgerWarning && tokenSummary.ledgerWarning !== dismissedLedgerWarning && (
+        <div role="status" className="mb-4 flex items-center gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-foreground">
+          <span className="min-w-0 flex-1 break-words">
+            {t("源文件已删除的会话可能未计入统计：{{message}}", { message: tokenSummary.ledgerWarning })}
+          </span>
+          <button type="button" className="shrink-0 underline" onClick={() => navigate("/settings?section=usage")}>{t("查看设置")}</button>
+          <button
+            type="button"
+            className="shrink-0 underline"
+            onClick={() => {
+              dismissedLedgerWarningText = tokenSummary.ledgerWarning ?? null;
+              setDismissedLedgerWarning(dismissedLedgerWarningText);
+            }}
+          >
+            {t("关闭提示")}
+          </button>
+        </div>
+      )}
+      {hourlyError && (
+        <div role="alert" className="mb-4 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <span className="min-w-0 flex-1 break-words">{t("当日明细加载失败：{{message}}", { message: hourlyError })}</span>
+          <button type="button" className="shrink-0 underline" onClick={() => setHourlyRetry((value) => value + 1)}>{t("重试")}</button>
+        </div>
+      )}
 
       {/* Time range filter */}
       <div className="flex flex-wrap items-center gap-2 mb-6">
@@ -518,7 +607,7 @@ export function StatsPage() {
         {!isSingleDay && dataMinDate && dataMaxDate && (
           <span
             className="ml-auto inline-flex items-center gap-1 text-[11px] text-muted-foreground bg-muted/50 px-2 py-1 rounded"
-            title={t("仅统计当前来源下现存的会话文件，已清理或不在当前机器上的会话不会纳入统计。")}
+            title={t("包含现存的会话文件，以及用量记录中源文件已删除的会话。启用用量记录之前就已删除、或不在当前机器上的会话不会纳入统计。")}
           >
             <Calendar className="w-3 h-3" />
             {t("数据覆盖")}{dataMinDate} ~ {dataMaxDate}{t("（共{{v0}} 天）", { v0: dataDayCount })}</span>
@@ -563,6 +652,28 @@ export function StatsPage() {
         />
       </div>
 
+      {deletedUsage && (
+        <p className="mb-3 text-xs text-muted-foreground">
+          {t("其中 {{requests}} 次请求、{{tokens}} Token、{{cost}} 来自源文件已删除的会话，由用量记录保留。", {
+            requests: deletedUsage.requestCount.toLocaleString(),
+            tokens: formatTokens(deletedUsage.totalTokens),
+            cost: filteredTotals.unpricedModels.size > 0 ? t("未定价") : formatCost(deletedUsage.costUsd),
+          })}{" "}
+          <button
+            type="button"
+            className="underline hover:text-foreground"
+            onClick={() => {
+              const params = new URLSearchParams({ sourceFile: "deleted" });
+              if (start) params.set("startDate", start);
+              if (end) params.set("endDate", end);
+              navigate(`/stats/requests?${params}`);
+            }}
+          >
+            {t("查看这些请求")}
+          </button>
+        </p>
+      )}
+
       {/* Additional token metrics */}
       <details className="workspace-filter mb-5"><summary>{t("Token 与缓存明细")}</summary>
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 mb-5">
@@ -594,6 +705,8 @@ export function StatsPage() {
       </div>
 
       </details>
+
+      <ActivityHeatmap days={tokenSummary.dailyTokens} timeZone={effectiveTimeZone} />
 
       {/* Daily token chart (stacked input + output + cache) */}
       {chartData.length > 0 && (
@@ -776,7 +889,13 @@ export function StatsPage() {
       )}
 
       {/* Project cost ranking */}
-      {!projectCostsLoading && topProjects.length > 0 && (
+      {projectCostsError && (
+        <div role="alert" className="mb-4 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <span className="min-w-0 flex-1 break-words">{t("项目花费加载失败：{{message}}", { message: projectCostsError })}</span>
+          <button type="button" disabled={projectCostsLoading} className="shrink-0 underline disabled:opacity-60" onClick={() => void loadProjectCosts()}>{t("重试")}</button>
+        </div>
+      )}
+      {topProjects.length > 0 && (
         <div className="bg-card border border-border rounded-lg p-4 mb-4">
           <h2 className="text-sm font-medium mb-1 flex items-center gap-1.5">
             <FolderOpen className="w-4 h-4" />

@@ -1,11 +1,115 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use rusqlite::backup::{Backup, StepResult};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 
+/// Codex's thread database, directly under the Codex home.
+pub const DB_FILE: &str = "state_5.sqlite";
+/// Its write-ahead log, present in backups made by older versions.
+pub const WAL_FILE: &str = "state_5.sqlite-wal";
+/// The WAL's shared-memory index; SQLite rebuilds it, so it is never restored.
+pub const SHM_FILE: &str = "state_5.sqlite-shm";
+
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn db_path(codex_home: &Path) -> PathBuf {
-    codex_home.join("state_5.sqlite")
+    codex_home.join(DB_FILE)
+}
+
+fn describe_error(action: &str, error: rusqlite::Error) -> String {
+    use rusqlite::ErrorCode;
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => format!(
+            "{action}失败：{DB_FILE} 正被其他程序使用。请完全退出 Codex（桌面端、终端会话、编辑器扩展，以及本应用中正在进行的 Codex 对话）后重试"
+        ),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
+            format!("{action}失败：{DB_FILE} 已损坏（{error}），操作已中止")
+        }
+        _ => format!("{action}失败：{error}"),
+    }
+}
+
+fn check_integrity(conn: &Connection, action: &str) -> Result<(), String> {
+    let report: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(|e| describe_error(action, e))?;
+    if report == "ok" {
+        Ok(())
+    } else {
+        Err(format!("{action}失败：{DB_FILE} 已损坏（{report}），操作已中止"))
+    }
+}
+
+/// Write a consistent single-file copy of the database behind `conn`,
+/// including everything still in its WAL. `destination` must not exist yet;
+/// a damaged database is refused rather than copied.
+pub fn snapshot(conn: &Connection, destination: &Path) -> Result<(), String> {
+    const ACTION: &str = "备份数据库";
+    check_integrity(conn, ACTION)?;
+    let target = destination
+        .to_str()
+        .ok_or_else(|| format!("{ACTION}失败：备份路径不是有效的 UTF-8"))?;
+    conn.execute("VACUUM INTO ?1", params![target])
+        .map_err(|e| describe_error(ACTION, e))?;
+    Ok(())
+}
+
+/// [`snapshot`] of a database file, through a read-only connection.
+pub fn snapshot_file(path: &Path, destination: &Path) -> Result<(), String> {
+    snapshot(&open_read(path)?, destination)
+}
+
+/// Open the database with an exclusive lock held until the connection is
+/// closed. In WAL mode (what Codex uses) this fails while *any* other
+/// connection is open, even an idle one, so it doubles as a "Codex is still
+/// running" check. Creates the file when it does not exist.
+pub fn open_exclusive(path: &Path) -> Result<Connection, String> {
+    const ACTION: &str = "锁定数据库";
+    let conn = Connection::open(path).map_err(|e| describe_error(ACTION, e))?;
+    conn.busy_timeout(BUSY_TIMEOUT)
+        .map_err(|e| describe_error(ACTION, e))?;
+    conn.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        .map_err(|e| describe_error(ACTION, e))?;
+    Ok(conn)
+}
+
+/// Replace the content of `live` with the single-file database `source`.
+/// SQLite's backup API writes it as one transaction *through* the live
+/// database, so a leftover WAL can never be paired with the new content and a
+/// failure leaves the previous content in place.
+pub fn restore_from(live: &mut Connection, source: &Path) -> Result<(), String> {
+    const ACTION: &str = "恢复数据库";
+    let from = open_read(source)?;
+    let step = {
+        let backup = Backup::new(&from, live).map_err(|e| describe_error(ACTION, e))?;
+        backup.step(-1).map_err(|e| describe_error(ACTION, e))?
+    };
+    if step != StepResult::Done {
+        return Err(format!(
+            "{ACTION}失败：{DB_FILE} 正被其他程序使用，请完全退出 Codex 后重试"
+        ));
+    }
+    check_integrity(live, "检查恢复后的数据库")
+}
+
+/// Fold a copied `-wal` into the main file next to it and verify the result,
+/// leaving one self-contained database. Only for private copies.
+pub fn merge_wal(path: &Path) -> Result<(), String> {
+    const ACTION: &str = "读取备份数据库";
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| describe_error(ACTION, e))?;
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .map_err(|e| describe_error(ACTION, e))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(format!("{ACTION}失败：无法合并 WAL"));
+    }
+    check_integrity(&conn, ACTION)
 }
 
 pub fn read_provider_counts(path: &Path) -> Vec<(String, bool, u32)> {
@@ -444,13 +548,13 @@ fn open_read(path: &Path) -> Result<Connection, String> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| e.to_string())?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = conn.busy_timeout(BUSY_TIMEOUT);
     Ok(conn)
 }
 
 fn open_write(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = conn.busy_timeout(BUSY_TIMEOUT);
     Ok(conn)
 }
 

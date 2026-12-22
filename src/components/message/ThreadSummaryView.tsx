@@ -21,6 +21,8 @@ interface ThreadSummaryViewProps {
   onSelect: (messageId: string) => void;
   filePath?: string;
   projectPath?: string;
+  /** Why this session can't be forked; the buttons are disabled with it. */
+  forkBlocked?: string | null;
 }
 
 interface UserThreadItem {
@@ -87,6 +89,7 @@ export const ThreadSummaryView = memo(function ThreadSummaryView({
   source,
   onSelect,
   filePath,
+  forkBlocked = null,
 }: ThreadSummaryViewProps) {
   const { t } = useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
@@ -203,9 +206,9 @@ export const ThreadSummaryView = memo(function ThreadSummaryView({
                   <button
                     type="button"
                     onClick={() => void handleFork(item.messageId)}
-                    disabled={forkingMsgId !== null || /^user-\d+$/.test(item.messageId)}
+                    disabled={forkBlocked !== null || forkingMsgId !== null || /^user-\d+$/.test(item.messageId)}
                     className={`inline-flex items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px] transition-colors hover:border-primary hover:text-primary disabled:opacity-60`}
-                    title={t("保留此轮完整回复，分叉为新会话")}
+                    title={forkBlocked ?? t("保留此轮完整回复，分叉为新会话")}
                   >
                     {isForking ? (
                       <Loader2 className="h-3 w-3 animate-spin" />

@@ -1,5 +1,9 @@
 name: Release
 
+# Everything is uploaded to a draft release first. Only the last jobs make it
+# public: `publish` checks the packages, adds latest.json and publishes, then
+# `docker-latest` moves the floating image tags. If a build fails, the draft
+# stays private; "Re-run failed jobs" continues from there.
 on:
   push:
     tags:
@@ -8,17 +12,25 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+
 jobs:
   validate-release:
     runs-on: ubuntu-22.04
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Validate release tag before building or publishing
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
         run: node .github/scripts/validate-release-tag.mjs
+      - name: Require a changelog entry
+        run: node .github/scripts/release-notes.mjs "$RUNNER_TEMP/notes.md"
 
   checks:
     needs: validate-release
@@ -26,12 +38,54 @@ jobs:
     permissions:
       contents: read
 
-  release:
+  # One job creates the draft: GitHub allows several drafts with the same tag,
+  # so parallel platform jobs could each create their own.
+  draft:
     needs: checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
     permissions:
       contents: write
-    env:
-      RELEASE_TAG: ${{ github.ref_name }}
+    outputs:
+      release-id: ${{ steps.draft.outputs.release-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Write release notes
+        run: node .github/scripts/release-notes.mjs "$RUNNER_TEMP/notes.md"
+      - name: Create or reuse the draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Drafts are only visible in the release list, not by tag.
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.tag_name == env.RELEASE_TAG) | "\(.id) \(.draft)"')
+          if [ "$(grep -c . <<< "$existing")" -gt 1 ]; then
+            echo "::error::Several releases use $RELEASE_TAG; delete the extra drafts first"
+            exit 1
+          fi
+          read -r id draft <<< "$existing"
+          if [ "$draft" = "false" ]; then
+            echo "::error::$RELEASE_TAG is already published; release a new version instead"
+            exit 1
+          fi
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+              -F "body=@$RUNNER_TEMP/notes.md" --silent
+          else
+            id=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+              -f "tag_name=$RELEASE_TAG" -f "target_commitish=$GITHUB_SHA" \
+              -f "name=AI Session Viewer $RELEASE_TAG" \
+              -F "body=@$RUNNER_TEMP/notes.md" -F draft=true -F prerelease=false --jq .id)
+          fi
+          echo "release-id=$id" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: draft
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +100,7 @@ jobs:
             args: ''
 
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,87 +124,67 @@ jobs:
         with:
           targets: ${{ startsWith(matrix.platform, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
+      # Restore only: a cache saved for a tag cannot be read by any other tag
+      # or branch, and would push useful ones out of the repository's quota.
       - name: Rust cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: '. -> target'
+          save-if: 'false'
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Extract changelog
-        id: changelog
-        shell: bash
-        run: |
-          VERSION="${RELEASE_TAG#v}"
-          {
-            echo "body<<CHANGELOG_EOF"
-            awk -v ver="$VERSION" '
-              /^## \[/ { if (found) exit; if (index($0, "[" ver "]")) { found=1; next } }
-              /^---$/ { if (found) exit }
-              found { print }
-            ' CHANGELOG.md
-            echo "CHANGELOG_EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build Tauri app
+      - name: Build Tauri app and upload it to the draft
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'AI Session Viewer ${{ github.ref_name }}'
-          releaseBody: |
-            ${{ steps.changelog.outputs.body }}
-
-            ## Downloads
-
-            | Platform | Installer | Portable |
-            |----------|-----------|----------|
-            | Windows | `.msi` / `.exe` (NSIS) | `*-portable.zip` |
-            | macOS (Universal) | `.dmg` | — |
-            | Linux | `.deb` / `.AppImage` | — |
-
-            > Windows 便携版解压即用，无需安装。需要系统已安装 WebView2（Win10/11 默认内置）。
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.draft.outputs.release-id }}
+          # Written once by the publish job, see prepare-release.mjs.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
 
-      # Windows portable: zip the raw exe and upload to the same release
+      # Windows portable: zip the raw exe and upload to the same release.
+      # The bundler stamps this exe while packing the MSI and the NSIS
+      # installer and restores it afterwards. A stamped exe would take itself
+      # for an installed version and run an installer to update.
       - name: Create Windows portable zip
         if: matrix.platform == 'windows-latest'
         shell: pwsh
         run: |
           $exePath = "target/release/ai-session-viewer.exe"
-          if (Test-Path $exePath) {
-            $zipName = "ai-session-viewer-{0}-windows-portable.zip" -f $env:RELEASE_TAG
-            Compress-Archive -Path $exePath -DestinationPath $zipName
-            Write-Output "PORTABLE_ZIP=$zipName" >> $env:GITHUB_OUTPUT
-            Write-Output "Created portable zip: $zipName"
-          } else {
+          if (-not (Test-Path $exePath)) {
             Write-Error "Executable not found at $exePath"
             exit 1
           }
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path $exePath)))
+          if (-not $text.Contains("__TAURI_BUNDLE_TYPE_VAR_UNK")) {
+            Write-Error "$exePath still carries an installer's bundle type"
+            exit 1
+          }
+          $zipName = "ai-session-viewer-{0}-windows-portable.zip" -f $env:RELEASE_TAG
+          Compress-Archive -Path $exePath -DestinationPath $zipName
+          Write-Output "PORTABLE_ZIP=$zipName" >> $env:GITHUB_OUTPUT
+          Write-Output "Created portable zip: $zipName"
         id: portable
 
-      - name: Upload portable zip to release
+      - name: Upload portable zip to the draft
         if: matrix.platform == 'windows-latest'
         shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PORTABLE_ZIP: ${{ steps.portable.outputs.PORTABLE_ZIP }}
-        run: |
-          gh release upload "$RELEASE_TAG" "$PORTABLE_ZIP" --clobber
+        run: gh release upload "$RELEASE_TAG" "$PORTABLE_ZIP" --clobber
 
   web-server:
-    needs: release
+    needs: draft
     permissions:
       contents: write
-    env:
-      RELEASE_TAG: ${{ github.ref_name }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -173,6 +208,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: '. -> target'
+          save-if: 'false'
 
       - name: Install frontend dependencies
         run: npm ci
@@ -188,19 +224,22 @@ jobs:
           tar -czf "session-web-${RELEASE_TAG}-linux-x86_64.tar.gz" \
             -C target/x86_64-unknown-linux-musl/release session-web
 
-      - name: Upload to release
+      - name: Upload to the draft
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload "$RELEASE_TAG" "session-web-${RELEASE_TAG}-linux-x86_64.tar.gz" --clobber
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$RELEASE_TAG" "session-web-${RELEASE_TAG}-linux-x86_64.tar.gz" --clobber
 
-
+  # Pushes only the exact version tag; nobody is moved to it until
+  # docker-latest runs.
   docker:
+    needs: draft
     runs-on: ubuntu-22.04
-    needs: web-server
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -218,12 +257,12 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}-web
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+          # The default (auto) adds "latest" to every semver tag.
+          flavor: latest=false
+          tags: type=semver,pattern={{version}}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -231,3 +270,67 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  publish:
+    needs: [draft, release, web-server, docker]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_ID: ${{ needs.draft.outputs.release-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check packages and write latest.json
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RUNNER_TEMP/release.json"
+          mkdir "$RUNNER_TEMP/signatures"
+          jq -r '.assets[] | select(.name | endswith(".sig")) | "\(.id) \(.name)"' "$RUNNER_TEMP/release.json" |
+            while read -r id name; do
+              gh api -H 'Accept: application/octet-stream' \
+                "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/signatures/$name"
+            done
+          node .github/scripts/prepare-release.mjs \
+            "$RUNNER_TEMP/release.json" "$RUNNER_TEMP/signatures" latest.json
+
+      - name: Upload latest.json
+        run: gh release upload "$RELEASE_TAG" latest.json --clobber
+
+      - name: Publish the release
+        run: |
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false -f make_latest=true --jq .html_url
+
+  docker-latest:
+    needs: [docker, publish]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    env:
+      DIGEST: ${{ needs.docker.outputs.digest }}
+    steps:
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point the floating tags at the released image
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-web"
+          version="${RELEASE_TAG#v}"
+          # Copy the manifest as is, so every tag keeps the same digest.
+          docker buildx imagetools create --prefer-index=false \
+            -t "$image:latest" -t "$image:${version%.*}" "$image@$DIGEST"
+          {
+            echo "Update the default image in docker-compose.yml:"
+            echo '```'
+            echo "$image:$version@$DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

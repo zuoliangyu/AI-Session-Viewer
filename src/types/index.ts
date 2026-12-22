@@ -11,6 +11,10 @@ export interface ProjectEntry {
   /** Codex only: synthetic "unrooted" project that buckets sessions with no
    *  cwd by date. Real cwd projects keep this falsy. */
   isVirtual?: boolean;
+  /** Path of the repository this project is a Git worktree of; equals the
+   *  repository's `displayPath` when that is listed as well. */
+  worktreeOf?: string;
+  worktreeName?: string;
 }
 
 /** Where a source keeps its sessions on the selected machine. */
@@ -95,6 +99,13 @@ export interface SessionIndexEntry {
    *  missing value as `"valid"` for main-list rows and `"empty"` for
    *  rows returned by `getInvalidSessions`. */
   status?: SessionStatus;
+  /** Codex only: the rollout lives under archived_sessions/. */
+  archived?: boolean;
+  /** Codex only: the rollout is stored as .jsonl.zst. */
+  compressed?: boolean;
+  /** The transcript is still being counted in the background: messageCount is
+   *  a lower bound, and the session must not be treated as empty. */
+  messageCountPending?: boolean;
 }
 
 export type DisplayContentBlock =
@@ -104,8 +115,16 @@ export type DisplayContentBlock =
   // Serialized as-is by the backend (the variant fields are not camelCased).
   | { type: "tool_result"; tool_use_id: string; content: string; is_error: boolean }
   | { type: "reasoning"; text: string }
-  | { type: "function_call"; name: string; arguments: string; callId: string }
-  | { type: "function_call_output"; callId: string; output: string };
+  | { type: "function_call"; name: string; arguments: string; call_id: string }
+  | { type: "function_call_output"; call_id: string; output: string }
+  // A placeholder: the bytes are fetched on demand with `image_ref` (null = not loadable).
+  | { type: "image"; media_type: string | null; byte_size: number | null; image_ref: string | null };
+
+/** One image fetched through `getMessageImage`. */
+export interface MessageImage {
+  mediaType: string;
+  dataBase64: string;
+}
 
 export interface DisplayMessage {
   uuid: string | null;
@@ -267,6 +286,17 @@ export interface TokenUsageSummary {
   sessionCount: number;
   messageCount: number;
   isFirstBuild: boolean;
+  /** Part of the totals whose session files are gone. Older nodes omit it. */
+  deletedUsage?: DeletedUsage;
+  /** Why the usage ledger is unavailable, or that a damaged one was replaced. */
+  ledgerWarning?: string | null;
+}
+
+export interface DeletedUsage {
+  sessionCount: number;
+  requestCount: number;
+  totalTokens: number;
+  costUsd: number;
 }
 
 export interface DailyTokenEntry {
@@ -283,6 +313,10 @@ export interface DailyTokenEntry {
   messageCount: number;
   /** Per-model cache hit ratio for this day. */
   cacheHitRatioByModel: Record<string, number>;
+  /** Part of this day whose session files are gone. Older nodes omit it. */
+  deletedMessageCount?: number;
+  deletedTotalTokens?: number;
+  deletedCostUsd?: number;
 }
 
 /** Where model prices come from and how the optional online update is doing. */
@@ -298,6 +332,38 @@ export interface PricingStatus {
   onlineSourceUrl: string | null;
   lastAttemptAt: string | null;
   lastError: string | null;
+}
+
+/** The optional full-text index behind the global search. */
+export interface SearchIndexStatus {
+  enabled: boolean;
+  /** The index was cleared and is not built again until a rebuild. */
+  paused: boolean;
+  building: boolean;
+  indexedSessions: number;
+  totalSessions: number;
+  /** Indexed only in part; searches still read these files. */
+  partialSessions: number;
+  sizeBytes: number;
+  lastError: string | null;
+}
+
+/** The record that keeps the usage of sessions whose files are gone. */
+export interface UsageLedgerStatus {
+  available: boolean;
+  error: string | null;
+  /** Deleting a session in the app also deletes its usage. */
+  deleteWithSession: boolean;
+  sizeBytes: number;
+  /** Sessions deleted before this moment are not covered. */
+  createdAt: string | null;
+  sessionCount: number;
+  requestCount: number;
+  deletedSessionCount: number;
+  deletedRequestCount: number;
+  path: string | null;
+  /** Damaged ledgers that were kept. */
+  preservedFiles: string[];
 }
 
 /** Single assistant request as recorded in a JSONL file. */
@@ -318,6 +384,8 @@ export interface RequestRecord {
   /** Milliseconds between the preceding user message and this assistant message. */
   durationMs: number | null;
   messageUuid: string | null;
+  /** The session file is gone, so there is nothing to open. */
+  sourceDeleted?: boolean;
 }
 
 export interface RequestLogPage {
@@ -343,6 +411,8 @@ export interface ProjectCostEntry {
   cacheReadTokens: number;
   costUsd: number;
   hasUnpricedUsage: boolean;
+  /** Requests whose session file is gone. Older nodes omit it. */
+  deletedRequestCount?: number;
 }
 
 export interface SessionCostSummary {
@@ -366,6 +436,8 @@ export interface RequestLogFilter {
   startDate?: string | null;
   endDate?: string | null;
   model?: string | null;
+  /** true: only requests whose session file is gone; false: only the others. */
+  sourceDeleted?: boolean | null;
   page?: number;
   pageSize?: number;
   timeZone?: string;
@@ -389,6 +461,21 @@ export interface SearchResult {
   matchedMessageId: string | null;
 }
 
+export interface SearchResponse {
+  /** Newest sessions first. */
+  results: SearchResult[];
+  /** More matches exist than were returned. */
+  truncated: boolean;
+}
+
+export interface SearchOptions {
+  /** Only sessions carrying all of these tags. */
+  tags?: string[];
+  /** With `sequence`: a newer search of the same client stops the older one. */
+  clientId?: string;
+  sequence?: number;
+}
+
 export interface Bookmark {
   id: string;
   source: string;
@@ -407,6 +494,9 @@ export type DeleteLevel = "sessionOnly" | "withCcConfig";
 /** 会话导出格式。 */
 export type ExportFormat = "json" | "markdown" | "html";
 
+/** 会话导出内容：完整 / 对话与工具摘要 / 仅对话。 */
+export type ExportContent = "full" | "summary" | "conversation";
+
 /** 冷启动扫描进度快照。 */
 export interface ScanProgress {
   active: boolean;
@@ -419,6 +509,9 @@ export interface DeleteResult {
   sessionsDeleted: number;
   configCleaned: boolean;
   bookmarksRemoved: number;
+  /** Extra clean-up steps that failed although the project was deleted.
+   *  Missing on older remote nodes. */
+  cleanupWarnings?: string[];
 }
 
 export interface RecycledItem {

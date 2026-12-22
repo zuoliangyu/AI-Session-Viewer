@@ -112,7 +112,9 @@ export function CloneToProviderDialog({ session, onClose, onCloned }: Props) {
             </div>
             {result.skipped.length > 0 && (
               <div className="text-warning text-xs">
-                {t("跳过{{v0}} 个（文件缺失/被占用/无 thread 记录）", { v0: result.skipped.length })}</div>
+                {t("跳过 {{v0}} 个：", { v0: result.skipped.length })}
+                {result.skipped.map((item) => typeof item === "string" ? item : item.reason).join("；")}
+              </div>
             )}
             {result.encryptedSessionIds.length > 0 && (
               <div className="flex items-start gap-1.5 text-warning text-xs">
@@ -151,6 +153,10 @@ export function CloneToProviderDialog({ session, onClose, onCloned }: Props) {
             )}
             <p className="text-xs text-muted-foreground mt-2">
               {t("复制一份对话（新 UUID）挂到目标 Provider，原会话不动。")}</p>
+            <p className="flex items-start gap-1.5 text-xs text-warning mt-2">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>{t("请先完全退出 Codex（桌面端、终端会话和编辑器扩展），再继续。")}</span>
+            </p>
           </div>
         )}
 

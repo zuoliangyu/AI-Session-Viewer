@@ -7,6 +7,7 @@ import { ArrowLeft, FolderClock, Clock, Hash } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
 import { isDirectBucket, directBucketDate } from "../../utils/directChat";
+import { ErrorState } from "../common/StateViews";
 import { useShallow } from "zustand/react/shallow";
 
 /**
@@ -17,8 +18,8 @@ import { useShallow } from "zustand/react/shallow";
 export function DirectChatDatesPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { source, projects, loadProjects, projectsLoading } = useAppStore(
-    useShallow((state) => ({ source: state.source, projects: state.projects, loadProjects: state.loadProjects, projectsLoading: state.projectsLoading })),
+  const { source, projects, loadProjects, projectsLoading, projectsError } = useAppStore(
+    useShallow((state) => ({ source: state.source, projects: state.projects, loadProjects: state.loadProjects, projectsLoading: state.projectsLoading, projectsError: state.projectsError })),
   );
 
   useEffect(() => {
@@ -61,6 +62,8 @@ export function DirectChatDatesPage() {
       <div className="workspace-list-body">
         {projectsLoading && buckets.length === 0 ? (
           <div className="text-sm text-muted-foreground">{t("加载中...")}</div>
+        ) : projectsError && buckets.length === 0 ? (
+          <ErrorState title={t("项目列表加载失败")} message={projectsError} onRetry={() => void loadProjects()} />
         ) : buckets.length === 0 ? (
           <div className="text-sm text-muted-foreground">
             {t("没有 Codex 直连对话。Codex Desktop 的「直接对话」会归到这里。")}</div>
@@ -69,23 +72,17 @@ export function DirectChatDatesPage() {
             {buckets.map((bucket) => {
               const date = directBucketDate(bucket);
               return (
-                <div
+                <button
+                  type="button"
                   key={bucket.id}
-                  role="button"
-                  tabIndex={0}
                   onClick={() => navigate(`/projects/${encodeURIComponent(bucket.id)}`)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      navigate(`/projects/${encodeURIComponent(bucket.id)}`);
-                    }
-                  }}
                   className="relative bg-card border border-border rounded-lg p-4 text-left hover:border-primary/50 hover:bg-accent/30 transition-all cursor-pointer"
                 >
-                  <div className="flex items-start gap-3">
+                  <span className="flex items-start gap-3">
                     <FolderClock className="w-5 h-5 text-muted-foreground mt-0.5 shrink-0" />
-                    <div className="min-w-0 flex-1">
-                      <h3 className="font-medium text-foreground truncate">{date}</h3>
-                      <div className="flex items-center gap-4 mt-3 text-xs text-muted-foreground">
+                    <span className="min-w-0 flex-1">
+                      <span className="block font-medium text-foreground truncate">{date}</span>
+                      <span className="flex items-center gap-4 mt-3 text-xs text-muted-foreground">
                         <span className="flex items-center gap-1">
                           <Hash className="w-3 h-3" />
                           {bucket.sessionCount} {t("个会话")}</span>
@@ -95,10 +92,10 @@ export function DirectChatDatesPage() {
                             {lastModifiedMap.get(bucket.id)}
                           </span>
                         )}
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                      </span>
+                    </span>
+                  </span>
+                </button>
               );
             })}
           </div>

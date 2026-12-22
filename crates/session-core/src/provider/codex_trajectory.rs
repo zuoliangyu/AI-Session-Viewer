@@ -34,7 +34,6 @@ const MAX_PAGE_RECORDS: usize = 1_000;
 const FAST_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 
 type RolloutIndex = HashMap<String, PathBuf>;
-type RolloutIndexCache = Option<(PathBuf, RolloutIndex)>;
 
 #[derive(Clone)]
 struct Segment {
@@ -103,6 +102,12 @@ fn cached_project(path: &Path) -> Result<Arc<Trajectory>, String> {
     }
 
     let trajectory = Arc::new(project(path)?);
+    // Not cached when the rollout was written to while it was projected.
+    let unchanged = fs::metadata(path).is_ok_and(|now| now.len() == file_size)
+        && crate::state::file_modified_key(path) == Ok(modified_key);
+    if !unchanged {
+        return Ok(trajectory);
+    }
     projection_cache().lock().put(
         key,
         CachedProjection {
@@ -112,12 +117,6 @@ fn cached_project(path: &Path) -> Result<Arc<Trajectory>, String> {
         },
     );
     Ok(trajectory)
-}
-
-fn codex_home() -> Option<PathBuf> {
-    std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))
 }
 
 fn add_warning(warnings: &mut Vec<TrajectoryWarning>, code: &str, line: usize, message: String) {
@@ -286,22 +285,17 @@ fn output_is_error(value: Option<&Value>) -> bool {
 }
 
 fn rollout_id(path: &Path) -> Option<String> {
-    let stem = path.file_stem()?.to_string_lossy();
-    if stem.len() < 36 {
-        return None;
-    }
-    for start in 0..=stem.len() - 36 {
-        let candidate = &stem[start..start + 36];
-        if start + 36 == stem.len() && Uuid::parse_str(candidate).is_ok() {
-            return Some(candidate.to_ascii_lowercase());
-        }
-    }
-    None
+    let plain = super::codex::plain_rollout_path(path);
+    let stem = plain.file_stem()?.to_str()?;
+    let candidate = stem.get(stem.len().checked_sub(36)?..)?;
+    Uuid::parse_str(candidate)
+        .is_ok()
+        .then(|| candidate.to_ascii_lowercase())
 }
 
 fn first_metadata(path: &Path) -> Option<Value> {
-    let file = fs::File::open(path).ok()?;
-    for line in BufReader::new(file).lines().take(80).flatten() {
+    let reader = super::codex::open_rollout(path).ok()?;
+    for line in reader.lines().take(80).map_while(Result::ok) {
         let Ok(row) = serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}').trim())
         else {
             continue;
@@ -314,56 +308,43 @@ fn first_metadata(path: &Path) -> Option<Value> {
 }
 
 fn find_rollout_in_directory(directory: Option<&Path>, id: &str) -> Option<PathBuf> {
-    fs::read_dir(directory?)
+    let mut matches: Vec<PathBuf> = fs::read_dir(directory?)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
-        .find(|candidate| {
+        .filter(|candidate| {
             candidate.is_file()
-                && candidate.extension().and_then(|ext| ext.to_str()) == Some("jsonl")
+                && candidate
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(super::codex::is_rollout_name)
                 && rollout_id(candidate).as_deref() == Some(id)
         })
+        .collect();
+    // The plain file wins over its compressed form.
+    matches.sort_by_key(|path| super::codex::is_compressed_rollout(path));
+    matches.into_iter().next()
 }
 
 fn rollout_index() -> RolloutIndex {
-    let Some(home) = codex_home() else {
-        return HashMap::new();
-    };
-    let mut index = HashMap::new();
-    let mut roots = vec![home.join("sessions"), home.join("archived_sessions")];
-    while let Some(path) = roots.pop() {
-        let Ok(entries) = fs::read_dir(&path) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let candidate = entry.path();
-            if candidate.is_dir() {
-                roots.push(candidate);
-            } else if candidate.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
-                if let Some(id) = rollout_id(&candidate) {
-                    index.entry(id).or_insert(candidate);
-                }
-            }
-        }
-    }
-    index
+    super::codex::scan_all_session_files()
+        .into_iter()
+        .filter_map(|path| Some((rollout_id(&path)?, path)))
+        .collect()
 }
 
-fn cached_rollout_index() -> RolloutIndex {
-    static INDEX: OnceLock<Mutex<RolloutIndexCache>> = OnceLock::new();
-    let Some(home) = codex_home() else {
-        return HashMap::new();
-    };
-    let cache = INDEX.get_or_init(|| Mutex::new(None));
-    let mut cache = cache.lock();
-    if let Some((cached_home, index)) = cache.as_ref() {
-        if cached_home == &home {
-            return index.clone();
-        }
+/// The thread's rollout anywhere below `$CODEX_HOME`. The index is built
+/// again when the thread is unknown or its file was moved or compressed.
+fn indexed_rollout(id: &str) -> Option<PathBuf> {
+    static INDEX: OnceLock<Mutex<RolloutIndex>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(path) = index.lock().get(id).filter(|path| path.is_file()) {
+        return Some(path.clone());
     }
-    let index = rollout_index();
-    *cache = Some((home, index.clone()));
-    index
+    let fresh = rollout_index();
+    let found = fresh.get(id).cloned();
+    *index.lock() = fresh;
+    found
 }
 
 fn history_base(value: Option<&Value>) -> Option<(String, u64, u64)> {
@@ -407,7 +388,6 @@ fn resolve_segments(path: &Path, warnings: &mut Vec<TrajectoryWarning>) -> Vec<S
     let mut end_ordinal = None;
     let mut end_byte = None;
     let mut seen = HashMap::<String, ()>::new();
-    let mut indexed_rollouts: Option<HashMap<String, PathBuf>> = None;
 
     for _ in 0..MAX_LINEAGE_SEGMENTS {
         let Some(id) = rollout_id(&current) else {
@@ -455,12 +435,8 @@ fn resolve_segments(path: &Path, warnings: &mut Vec<TrajectoryWarning>) -> Vec<S
         let Some((source_id, source_end_ordinal, source_end_byte)) = base else {
             break;
         };
-        let source = find_rollout_in_directory(current.parent(), &source_id).or_else(|| {
-            indexed_rollouts
-                .get_or_insert_with(cached_rollout_index)
-                .get(&source_id)
-                .cloned()
-        });
+        let source = find_rollout_in_directory(current.parent(), &source_id)
+            .or_else(|| indexed_rollout(&source_id));
         let Some(source) = source else {
             add_warning(
                 warnings,
@@ -486,22 +462,28 @@ fn resolve_segments(path: &Path, warnings: &mut Vec<TrajectoryWarning>) -> Vec<S
     segments
 }
 
+/// Open a segment at the first line at or after `start_byte`. Offsets refer
+/// to the uncompressed text; only plain files can start in the middle.
+fn open_segment(segment: &Segment) -> Option<(Box<dyn BufRead>, u64)> {
+    let start = match segment.start_byte {
+        Some(candidate) if !super::codex::is_compressed_rollout(&segment.path) => candidate,
+        _ => return Some((super::codex::open_rollout(&segment.path).ok()?, 0)),
+    };
+    let mut file = fs::File::open(&segment.path).ok()?;
+    let start = next_line_start(&mut file, start).unwrap_or(0);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let reader: Box<dyn BufRead> = Box::new(BufReader::new(file));
+    Some((reader, start))
+}
+
 fn read_entries<F>(segments: &[Segment], mut handle: F)
 where
     F: FnMut(usize, Result<Value, ()>),
 {
     for segment in segments {
-        let Ok(mut file) = fs::File::open(&segment.path) else {
+        let Some((mut reader, start_byte)) = open_segment(segment) else {
             continue;
         };
-        let start_byte = segment
-            .start_byte
-            .and_then(|candidate| next_line_start(&mut file, candidate).ok())
-            .unwrap_or(0);
-        if file.seek(SeekFrom::Start(start_byte)).is_err() {
-            continue;
-        }
-        let mut reader = BufReader::new(file);
         let mut line = String::new();
         let mut line_number = 0usize;
         let mut bytes_read = start_byte;
@@ -669,7 +651,9 @@ pub fn parse_fast_page(path: &Path, max_records: Option<usize>) -> Result<Trajec
     let file_size = fs::metadata(path)
         .map_err(|error| format!("Failed to read session metadata: {error}"))?
         .len();
-    if file_size <= FAST_TAIL_BYTES {
+    // A compressed rollout has no seekable tail: it must be decoded from the
+    // start anyway, so the complete (and cached) projection costs the same.
+    if file_size <= FAST_TAIL_BYTES || super::codex::is_compressed_rollout(path) {
         return parse_page(path, max_records, None);
     }
 
@@ -796,7 +780,7 @@ fn project_segments(
             .map(ToString::to_string),
         started_at: None,
         updated_at: None,
-        archived: path.to_string_lossy().contains("archived_sessions"),
+        archived: super::codex::is_archived_rollout(path),
         parent_thread_id: metadata
             .get("parent_thread_id")
             .and_then(Value::as_str)
@@ -1991,6 +1975,26 @@ mod tests {
         let latest = parse_page(&path, Some(50), None).expect("latest page");
         let earlier = parse_page(&path, Some(50), latest.pagination.next_before_record)
             .expect("earlier page");
+
+        // The compressed form of the same rollout projects identically.
+        let compressed = dir.join("rollout-page-zst.jsonl.zst");
+        let bytes = fs::read(&path).expect("read rollout");
+        fs::write(
+            &compressed,
+            ruzstd::encoding::compress_to_vec(
+                bytes.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            ),
+        )
+        .expect("write compressed rollout");
+        for page in [
+            parse_page(&compressed, Some(50), None).expect("compressed page"),
+            parse_fast_page(&compressed, Some(50)).expect("compressed fast page"),
+        ] {
+            assert_eq!(page.stats.records, latest.stats.records);
+            assert_eq!(page.pagination.first_record, latest.pagination.first_record);
+            assert_eq!(page.records.last().map(|r| &r.summary), latest.records.last().map(|r| &r.summary));
+        }
 
         assert_eq!(latest.stats.records, 120);
         assert_eq!(earlier.stats.records, 120);

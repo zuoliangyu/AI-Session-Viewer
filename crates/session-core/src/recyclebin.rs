@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app_dir::{get_recyclebin_items_dir, get_recyclebin_manifest_path};
 use crate::metadata::{metadata_path, MetadataFile, SessionMeta};
 use crate::persistence::{read_json, StateLock};
+use crate::usage_ledger;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,21 +66,32 @@ fn generate_id() -> String {
     format!("{:x}", ts)
 }
 
-fn load_manifest() -> Result<RecyclebinManifest, String> {
-    let path = get_recyclebin_manifest_path().ok_or("Cannot determine recyclebin path")?;
-    crate::persistence::read_json(&path)
+fn manifest_path() -> Result<PathBuf, String> {
+    get_recyclebin_manifest_path().ok_or_else(|| "Cannot determine recyclebin path".to_string())
 }
 
-fn save_manifest(lock: &crate::persistence::StateLock, manifest: &RecyclebinManifest) -> Result<(), String> {
-    let path = get_recyclebin_manifest_path()
-        .ok_or_else(|| "Cannot determine recyclebin path".to_string())?;
-    lock.write_json(&path, manifest)
+fn load_manifest() -> Result<RecyclebinManifest, String> {
+    read_json(&manifest_path()?)
+}
+
+fn save_manifest(lock: &StateLock, manifest: &RecyclebinManifest) -> Result<(), String> {
+    lock.write_json(&manifest_path()?, manifest)
+}
+
+fn record_item(
+    lock: &StateLock,
+    manifest: RecyclebinManifest,
+    item: RecycledItem,
+    ids: &[String],
+) -> Result<(), String> {
+    record_item_at(lock, &manifest_path()?, manifest, item, ids)
 }
 
 // Save the snapshot before removing active metadata. If cleanup fails, the
 // live copy is redundant but the recorded item remains recoverable.
-fn record_item(
+fn record_item_at(
     lock: &StateLock,
+    manifest_path: &Path,
     mut manifest: RecyclebinManifest,
     mut item: RecycledItem,
     ids: &[String],
@@ -95,7 +107,7 @@ fn record_item(
         }
     }
     manifest.items.push(item);
-    save_manifest(lock, &manifest)?;
+    lock.write_json(manifest_path, &manifest)?;
     if let Some((path, meta)) = cleanup {
         if let Err(error) = lock.write_json(&path, &meta) {
             eprintln!("[recyclebin] Failed to clean active metadata: {error}");
@@ -114,6 +126,8 @@ pub fn move_to_recyclebin(
     session_id: Option<&str>,
     project_name: Option<String>,
 ) -> Result<String, String> {
+    let affected = [original_path.to_path_buf()];
+    usage_ledger::before_delete(source, &affected);
     let lock = crate::persistence::StateLock::acquire()?;
     let manifest = load_manifest()?;
     let items_dir = get_recyclebin_items_dir()
@@ -161,16 +175,107 @@ pub fn move_to_recyclebin(
     };
 
     let id_for_meta = session_id.map(str::to_owned);
-    if let Err(error) = record_item(&lock, manifest, item, id_for_meta.as_slice()) {
-        let rollback = move_path_no_replace(&target, original_path);
-        return match rollback {
-            Ok(()) => Err(format!("Failed to record recyclebin item: {error}")),
-            Err(rollback_error) => Err(format!(
-                "Failed to record recyclebin item: {error}; failed to restore original path: {rollback_error}; file remains at {target:?}"
-            )),
-        };
+    record_item(&lock, manifest, item, id_for_meta.as_slice())
+        .map_err(|error| undo_unrecorded_move(&target, original_path, error))?;
+
+    drop(lock);
+    usage_ledger::after_delete(source, &affected);
+    Ok(id)
+}
+
+/// Put a path back after its manifest entry could not be written.
+fn undo_unrecorded_move(target: &Path, original_path: &Path, error: String) -> String {
+    match move_path_no_replace(target, original_path) {
+        Ok(()) => format!("Failed to record recyclebin item: {error}"),
+        Err(rollback_error) => format!(
+            "Failed to record recyclebin item: {error}; failed to restore original path: {rollback_error}; file remains at {target:?}"
+        ),
+    }
+}
+
+/// Session tags of a Claude project, kept inside the project directory.
+const CLAUDE_SESSION_META: &str = ".session-viewer-meta.json";
+
+/// Files of a Claude project that give way to an existing copy when a
+/// recycled project is merged back: the index and the project alias are
+/// superseded by the newer ones, and the session metadata is merged from the
+/// record's snapshot.
+const SUPERSEDED_ON_MERGE: [&str; 3] =
+    ["sessions-index.json", ".project-meta.json", CLAUDE_SESSION_META];
+
+/// Move a whole Claude project directory (sessions, subagents, tool results,
+/// `memory/`, index) into one recycle-bin entry. Either everything moves and
+/// is recorded, or the directory stays where it was.
+pub(crate) fn move_claude_project_to_recyclebin(
+    project_dir: &Path,
+    project_id: &str,
+    project_name: Option<String>,
+) -> Result<String, String> {
+    let affected = [project_dir.to_path_buf()];
+    usage_ledger::before_delete("claude", &affected);
+    let lock = StateLock::acquire()?;
+    let items_dir = get_recyclebin_items_dir()
+        .ok_or_else(|| "Cannot determine recyclebin items path".to_string())?;
+    let id = recycle_project_dir(
+        &lock,
+        &manifest_path()?,
+        &items_dir,
+        project_dir,
+        project_id,
+        project_name,
+    )?;
+    drop(lock);
+    usage_ledger::after_delete("claude", &affected);
+    Ok(id)
+}
+
+fn recycle_project_dir(
+    lock: &StateLock,
+    manifest_path: &Path,
+    items_dir: &Path,
+    project_dir: &Path,
+    project_id: &str,
+    project_name: Option<String>,
+) -> Result<String, String> {
+    let manifest: RecyclebinManifest = read_json(manifest_path)?;
+    fs::create_dir_all(items_dir)
+        .map_err(|e| format!("Failed to create recyclebin items dir: {e}"))?;
+    let id = generate_id();
+    let target = items_dir.join(&id);
+    if target.exists() {
+        return Err(format!("Target already exists: {target:?}"));
     }
 
+    // The file travels with the directory; the snapshot is only needed when
+    // the project is later merged into a new directory of the same name.
+    let session_metadata = read_json::<MetadataFile>(&project_dir.join(CLAUDE_SESSION_META))
+        .map(|meta| meta.sessions)
+        .unwrap_or_else(|error| {
+            eprintln!("[recyclebin] Session metadata not recorded: {error}");
+            HashMap::new()
+        });
+
+    move_path(project_dir, &target)
+        .map_err(|e| format!("Failed to move to recyclebin: {e}"))?;
+
+    let item = RecycledItem {
+        id: id.clone(),
+        item_type: "project".to_string(),
+        reason: "ManualDelete".to_string(),
+        source: "claude".to_string(),
+        project_id: project_id.to_string(),
+        session_title: None,
+        project_name,
+        original_path: project_dir.to_string_lossy().to_string(),
+        stored_name: id.clone(),
+        companion_original_path: None,
+        companion_stored_name: None,
+        members: Vec::new(),
+        session_metadata,
+        moved_at: chrono::Utc::now().to_rfc3339(),
+    };
+    record_item_at(lock, manifest_path, manifest, item, &[])
+        .map_err(|error| undo_unrecorded_move(&target, project_dir, error))?;
     Ok(id)
 }
 
@@ -188,7 +293,11 @@ pub fn recycle_session(
         "antigravity" => {
             // Permanent: `agy` owns the binary store, so it deletes the
             // conversation itself and nothing goes to the recycle bin.
+            let affected = [session_path.to_path_buf()];
+            usage_ledger::before_delete(source, &affected);
             crate::provider::antigravity::delete_cli_conversation(session_path)?;
+            usage_ledger::after_delete(source, &affected);
+            crate::search_index::purge_soon();
         }
         "omp" => {
             move_omp_session_to_recyclebin(session_path, project_id, session_id, None)?;
@@ -208,6 +317,15 @@ pub fn recycle_session(
             )?;
         }
         _ => {
+            // Another form of the same session (compressed, archived, …) is
+            // hidden while this one exists and would show up after it is gone.
+            let copies = session_copies(source, session_path);
+            if copies.len() > 1 {
+                let ids: Vec<String> = session_id.map(str::to_owned).into_iter().collect();
+                let label = session_path.to_string_lossy().into_owned();
+                move_group(&copies, "session", label, source, project_id, &ids, None)?;
+                return Ok(());
+            }
             move_to_recyclebin(
                 session_path,
                 "session",
@@ -220,6 +338,15 @@ pub fn recycle_session(
         }
     }
     Ok(())
+}
+
+/// Every file that holds the session at `path`, `path` included.
+pub(crate) fn session_copies(source: &str, path: &Path) -> Vec<PathBuf> {
+    match source {
+        "codex" => crate::provider::codex::existing_forms(path),
+        "gemini" => crate::provider::gemini::session_copies(path),
+        _ => vec![path.to_path_buf()],
+    }
 }
 
 /// Drop the in-memory session caches of one source after its files changed.
@@ -238,6 +365,21 @@ pub fn move_group_to_recyclebin(
     session_ids: &[String],
     project_name: Option<String>,
 ) -> Result<String, String> {
+    // The group stands for a project, which has no path of its own here.
+    let label = project_id.to_string();
+    move_group(paths, "project", label, source, project_id, session_ids, project_name)
+}
+
+fn move_group(
+    paths: &[PathBuf],
+    item_type: &str,
+    original_path: String,
+    source: &str,
+    project_id: &str,
+    session_ids: &[String],
+    project_name: Option<String>,
+) -> Result<String, String> {
+    usage_ledger::before_delete(source, paths);
     let lock = crate::persistence::StateLock::acquire()?;
     let manifest = load_manifest()?;
     if paths.is_empty() {
@@ -275,14 +417,14 @@ pub fn move_group_to_recyclebin(
 
     let item = RecycledItem {
         id: id.clone(),
-        item_type: "project".to_string(),
+        item_type: item_type.to_string(),
         reason: "ManualDelete".to_string(),
         source: source.to_string(),
         project_id: project_id.to_string(),
         session_title: None,
         session_metadata: HashMap::new(),
         project_name,
-        original_path: project_id.to_string(),
+        original_path,
         stored_name: id.clone(),
         companion_original_path: None,
         companion_stored_name: None,
@@ -297,6 +439,8 @@ pub fn move_group_to_recyclebin(
             operation_error,
         ));
     }
+    drop(lock);
+    usage_ledger::after_delete(source, paths);
     Ok(id)
 }
 
@@ -338,45 +482,129 @@ fn rollback_group(group_dir: &std::path::Path, members: &[RecycledMember]) -> Re
     }
 }
 
+/// What merging a stored directory into an existing one takes.
+#[derive(Default)]
+struct MergePlan {
+    /// `(stored, original)` of everything missing at the destination.
+    moves: Vec<(PathBuf, PathBuf)>,
+    /// Destination files that exist with different content.
+    conflicts: Vec<PathBuf>,
+}
+
+fn plan_merge(
+    stored: &Path,
+    original: &Path,
+    top_level: bool,
+    plan: &mut MergePlan,
+) -> std::io::Result<()> {
+    for entry in fs::read_dir(stored)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let from = entry.path();
+        let to = original.join(&name);
+        let existing = match fs::symlink_metadata(&to) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                plan.moves.push((from, to));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let kind = entry.file_type()?;
+        if kind.is_dir() && existing.is_dir() {
+            plan_merge(&from, &to, false, plan)?;
+            continue;
+        }
+        let both_files = kind.is_file() && existing.is_file();
+        let superseded = top_level && SUPERSEDED_ON_MERGE.iter().any(|file| name == *file);
+        if !(both_files && (superseded || same_content(&from, &to)?)) {
+            plan.conflicts.push(to);
+        }
+    }
+    Ok(())
+}
+
+fn same_content(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(fs::metadata(a)?.len() == fs::metadata(b)?.len() && fs::read(a)? == fs::read(b)?)
+}
+
+/// Move every member back, all-or-nothing. Existing files are never replaced:
+/// an occupied destination is an error, except that with `merge` a stored
+/// directory is merged into an existing one when no file conflicts.
 fn restore_members(
     members: &[RecycledMember],
-    dir: &std::path::Path,
+    dir: &Path,
+    merge: bool,
     finish: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
+    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut merged_dirs: Vec<PathBuf> = Vec::new();
     for member in members {
         let stored = dir.join(&member.stored_name);
         if !stored.exists() {
             return Err(format!("Stored file not found: {stored:?}"));
         }
-        let original = std::path::Path::new(&member.original_path);
-        if original.exists() {
+        let original = PathBuf::from(&member.original_path);
+        if !original.exists() {
+            moves.push((stored, original));
+            continue;
+        }
+        if !(merge && stored.is_dir() && original.is_dir()) {
             return Err(format!("Destination already exists: {original:?}"));
         }
+        let mut plan = MergePlan::default();
+        plan_merge(&stored, &original, true, &mut plan)
+            .map_err(|error| format!("Failed to compare {original:?} with the stored copy: {error}"))?;
+        if !plan.conflicts.is_empty() {
+            let shown: Vec<String> = plan
+                .conflicts
+                .iter()
+                .take(3)
+                .map(|path| path.strip_prefix(&original).unwrap_or(path).display().to_string())
+                .collect();
+            return Err(format!(
+                "原位置已有内容不同的同名文件，未还原任何文件。请先移走或改名后重试：{} 中的 {}（共 {} 个）",
+                original.display(),
+                shown.join("、"),
+                plan.conflicts.len()
+            ));
+        }
+        moves.append(&mut plan.moves);
+        merged_dirs.push(stored);
     }
 
     let mut restored = 0;
-    let result = members.iter().try_for_each(|member| {
-        let original = std::path::Path::new(&member.original_path);
-        if let Some(parent) = original.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("Failed to create parent dir: {error}"))?;
-        }
-        restore_path(&dir.join(&member.stored_name), original)?;
-        restored += 1;
-        Ok::<(), String>(())
-    }).and_then(|()| finish());
+    let result = moves
+        .iter()
+        .try_for_each(|(stored, original)| {
+            if let Some(parent) = original.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|error| format!("Failed to create parent dir: {error}"))?;
+            }
+            move_path_no_replace(stored, original)
+                .map_err(|error| format!("Failed to restore item: {error}"))?;
+            restored += 1;
+            Ok::<(), String>(())
+        })
+        .and_then(|()| finish());
 
     if let Err(error) = result {
         let mut errors = vec![error];
-        for done in members[..restored].iter().rev() {
-            if let Err(rollback) = move_path_no_replace(
-                std::path::Path::new(&done.original_path),
-                &dir.join(&done.stored_name),
-            ) {
-                errors.push(format!("Failed to return {} to recyclebin: {rollback}", done.original_path));
+        for (stored, original) in moves[..restored].iter().rev() {
+            if let Err(rollback) = move_path_no_replace(original, stored) {
+                errors.push(format!(
+                    "Failed to return {} to recyclebin: {rollback}",
+                    original.display()
+                ));
             }
         }
         return Err(errors.join("; "));
+    }
+    // Only duplicates of files that exist at the destination are left.
+    for merged in merged_dirs {
+        if let Err(error) = fs::remove_dir_all(&merged) {
+            eprintln!("[recyclebin] Failed to remove merged copy {merged:?}: {error}");
+        }
     }
     Ok(())
 }
@@ -407,6 +635,9 @@ pub fn move_omp_session_to_recyclebin(
     session_id: Option<&str>,
     project_name: Option<String>,
 ) -> Result<String, String> {
+    // The artifact directory holds the sub-agents' transcripts.
+    let affected = [session_path.to_path_buf(), session_path.with_extension("")];
+    usage_ledger::before_delete("omp", &affected);
     let lock = crate::persistence::StateLock::acquire()?;
     let manifest = load_manifest()?;
     if !session_path.is_file() {
@@ -489,6 +720,8 @@ pub fn move_omp_session_to_recyclebin(
         ));
     }
 
+    drop(lock);
+    usage_ledger::after_delete("omp", &affected);
     Ok(id)
 }
 
@@ -505,16 +738,36 @@ pub fn list_items() -> Result<Vec<RecycledItem>, String> {
 /// 将条目还原到 original_path，自动创建父目录。
 /// 还原成功后失效对应数据源的 sessions 缓存，避免 UI 不刷新。
 pub fn restore_item(id: &str) -> Result<(), String> {
-    let lock = crate::persistence::StateLock::acquire()?;
-    let mut manifest = load_manifest()?;
+    let lock = StateLock::acquire()?;
+    let items_dir = get_recyclebin_items_dir().ok_or("Cannot determine recyclebin items path")?;
+    let source = restore_item_at(&lock, &manifest_path()?, items_dir, id)?;
+    drop(lock);
+    invalidate_source_cache(&source);
+    Ok(())
+}
+
+/// Restore one entry and return its source.
+fn restore_item_at(
+    lock: &StateLock,
+    manifest_path: &Path,
+    mut dir: PathBuf,
+    id: &str,
+) -> Result<String, String> {
+    let mut manifest: RecyclebinManifest = read_json(manifest_path)?;
     let pos = manifest
         .items
         .iter()
         .position(|item| item.id == id)
         .ok_or_else(|| format!("Item not found: {id}"))?;
     let mut item = manifest.items.remove(pos);
-    let mut dir = get_recyclebin_items_dir().ok_or("Cannot determine recyclebin items path")?;
     let grouped = !item.members.is_empty();
+    // A whole Claude project. Older versions recorded a project's transcripts
+    // one by one under the same type; those are files and restored strictly.
+    let project_dir = (item.source == "claude"
+        && item.item_type == "project"
+        && !grouped
+        && dir.join(&item.stored_name).is_dir())
+    .then(|| PathBuf::from(&item.original_path));
     if grouped {
         dir.push(&item.stored_name);
     } else {
@@ -531,44 +784,33 @@ pub fn restore_item(id: &str) -> Result<(), String> {
         }
     }
 
-    restore_members(&item.members, &dir, || {
+    restore_members(&item.members, &dir, project_dir.is_some(), || {
         if !item.session_metadata.is_empty() {
-            let path = metadata_path(&item.source, &item.project_id)
-                .ok_or("Cannot resolve metadata path")?;
+            let path = match &project_dir {
+                Some(project_dir) => project_dir.join(CLAUDE_SESSION_META),
+                None => metadata_path(&item.source, &item.project_id)
+                    .ok_or("Cannot resolve metadata path")?,
+            };
             let mut active: MetadataFile = read_json(&path)?;
             if active.restore_missing(&item.session_metadata) {
                 lock.write_json(&path, &active)?;
             }
         }
-        save_manifest(&lock, &manifest)
+        lock.write_json(manifest_path, &manifest)
     })?;
     if grouped {
         let _ = fs::remove_dir(dir);
     }
-    drop(lock);
-    invalidate_source_cache(&item.source);
-    Ok(())
+    Ok(item.source)
 }
 
 fn cross_device_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::CrossesDevices
 }
 
-fn restore_path(source: &std::path::Path, destination: &std::path::Path) -> Result<(), String> {
-    if let Err(rename_error) = fs::rename(source, destination) {
-        if !cross_device_error(&rename_error) {
-            return Err(format!("Failed to restore item: {rename_error}"));
-        }
-        copy_path(source, destination)
-            .map_err(|error| format!("Failed to restore item across volumes: {error}"))?;
-        remove_path(source)
-            .map_err(|error| format!("Restored, but failed to clean recyclebin entry: {error}"))?;
-    }
-    Ok(())
-}
-
 /// Rename, falling back to copy + remove when the recycle bin lives on another
 /// volume (e.g. session dirs bind-mounted into the web server's container).
+/// On failure `source` is complete again, or the error names the full copy.
 fn move_path(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
     match fs::rename(source, destination) {
         Err(error) if cross_device_error(&error) => {
@@ -576,14 +818,44 @@ fn move_path(source: &std::path::Path, destination: &std::path::Path) -> std::io
                 let _ = remove_path(destination);
                 return Err(copy_error);
             }
-            remove_path(source).map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!("Failed to clean up {source:?}: {error}; complete copy retained at {destination:?}"),
-                )
-            })
+            remove_path(source).map_err(|error| undo_partial_removal(source, destination, error))
         }
         result => result,
+    }
+}
+
+/// The copy succeeded but `source` could only be removed in part (a file is
+/// in use, say): copy back what is gone and drop the copy.
+pub(crate) fn undo_partial_removal(source: &Path, copy: &Path, error: std::io::Error) -> std::io::Error {
+    let outcome = match copy_missing(copy, source) {
+        Ok(()) => {
+            let _ = remove_path(copy);
+            "nothing was moved".to_string()
+        }
+        Err(restore_error) => {
+            format!("{restore_error}; complete copy retained at {copy:?}")
+        }
+    };
+    std::io::Error::new(
+        error.kind(),
+        format!("Failed to clean up {source:?}: {error}; {outcome}"),
+    )
+}
+
+/// Copy the parts of `from` that do not exist at `to`; replaces nothing.
+fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_missing(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    match fs::symlink_metadata(to) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => copy_path(from, to),
+        Err(error) => Err(error),
     }
 }
 
@@ -616,11 +888,17 @@ fn copy_path(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(src, dst).map(|_| ())
+        fs::copy(src, dst)?;
+        // Session lists show the file time, so a cross-volume move keeps it.
+        if let Ok(metadata) = fs::metadata(src) {
+            let modified = filetime::FileTime::from_last_modification_time(&metadata);
+            let _ = filetime::set_file_mtime(dst, modified);
+        }
+        Ok(())
     }
 }
 
-fn remove_path(p: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn remove_path(p: &std::path::Path) -> std::io::Result<()> {
     if p.is_dir() {
         fs::remove_dir_all(p)
     } else {
@@ -655,7 +933,26 @@ pub fn permanently_delete_item(id: &str) -> Result<(), String> {
 
     manifest.items.remove(pos);
     save_manifest(&lock, &manifest)?;
+    drop(lock);
+    usage_ledger::after_delete(&item.source, &original_paths(&item));
+    crate::search_index::purge_soon();
     Ok(())
+}
+
+/// Every place the files of an entry came from.
+fn original_paths(item: &RecycledItem) -> Vec<PathBuf> {
+    if !item.members.is_empty() {
+        // `original_path` of a group is the project id.
+        return item
+            .members
+            .iter()
+            .map(|member| PathBuf::from(&member.original_path))
+            .collect();
+    }
+    std::iter::once(&item.original_path)
+        .chain(&item.companion_original_path)
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// 清空回收站所有条目，返回删除数量。
@@ -686,6 +983,18 @@ pub fn empty_recyclebin() -> Result<usize, String> {
     }
 
     save_manifest(&lock, &RecyclebinManifest::default())?;
+    drop(lock);
+    let mut by_source: HashMap<&str, Vec<PathBuf>> = HashMap::new();
+    for item in &manifest.items {
+        by_source
+            .entry(item.source.as_str())
+            .or_default()
+            .extend(original_paths(item));
+    }
+    for (source, paths) in by_source {
+        usage_ledger::after_delete(source, &paths);
+    }
+    crate::search_index::purge_soon();
     Ok(count)
 }
 
@@ -702,6 +1011,11 @@ mod tests {
             "storedName": "1.jsonl", "movedAt": "2026-01-01"
         })).unwrap();
         assert!(item.session_metadata.is_empty());
+        assert_eq!(original_paths(&item), [PathBuf::from("old")]);
+        item.companion_original_path = Some("side".into());
+        assert_eq!(original_paths(&item), [PathBuf::from("old"), PathBuf::from("side")]);
+        item.members.push(RecycledMember { original_path: "a".into(), stored_name: "0".into() });
+        assert_eq!(original_paths(&item), [PathBuf::from("a")], "a group's own path is its project");
         let mut active = MetadataFile::default();
         let ids = ["a", "b"].map(String::from);
         for id in &ids {
@@ -735,13 +1049,229 @@ mod tests {
                 stored_name: name.into(),
             }
         });
-        let result = restore_members(&members, &dir, || Err("metadata write failed".into()));
+        let result =
+            restore_members(&members, &dir, false, || Err("metadata write failed".into()));
         assert_eq!(result.unwrap_err(), "metadata write failed");
         for member in members {
             assert!(!std::path::Path::new(&member.original_path).exists());
             assert_eq!(fs::read_to_string(dir.join(&member.stored_name)).unwrap(), member.stored_name);
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    struct TempRoot(PathBuf);
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A recycle bin and a Claude project directory under one temporary root.
+    /// `root` comes last: the lock database must be closed before removal.
+    struct ProjectFixture {
+        lock: StateLock,
+        manifest: PathBuf,
+        items: PathBuf,
+        project: PathBuf,
+        root: TempRoot,
+    }
+
+    impl ProjectFixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("asv-project-bin-{}", uuid::Uuid::new_v4()));
+            let project = root.join("projects").join("-work-app");
+            let fixture = Self {
+                lock: StateLock::acquire_at(
+                    &root.join("lock.sqlite"),
+                    std::time::Duration::from_secs(1),
+                )
+                .unwrap(),
+                manifest: root.join("bin").join("manifest.json"),
+                items: root.join("bin").join("items"),
+                project,
+                root: TempRoot(root),
+            };
+            fixture.write("a.jsonl", "session a");
+            fixture.write("a/subagents/agent-1.jsonl", "subagent");
+            fixture.write("a/tool-results/1.txt", "result");
+            fixture.write("memory/MEMORY.md", "remember");
+            fixture.write("sessions-index.json", "{\"old\":true}");
+            fixture.write(
+                CLAUDE_SESSION_META,
+                r#"{"version":1,"sessions":{"a":{"tags":["old"]}}}"#,
+            );
+            fixture
+        }
+
+        fn write(&self, relative: &str, content: &str) {
+            let path = self.project.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn read(&self, relative: &str) -> String {
+            fs::read_to_string(self.project.join(relative)).unwrap()
+        }
+
+        fn recycle(&self) -> Result<String, String> {
+            recycle_project_dir(
+                &self.lock,
+                &self.manifest,
+                &self.items,
+                &self.project,
+                "-work-app",
+                Some("app".to_string()),
+            )
+        }
+
+        fn restore(&self, id: &str) -> Result<String, String> {
+            restore_item_at(&self.lock, &self.manifest, self.items.clone(), id)
+        }
+
+        fn items(&self) -> Vec<RecycledItem> {
+            read_json::<RecyclebinManifest>(&self.manifest).unwrap().items
+        }
+    }
+
+    #[test]
+    fn claude_project_moves_and_returns_as_one_entry() {
+        let fixture = ProjectFixture::new();
+        let id = fixture.recycle().unwrap();
+
+        assert!(!fixture.project.exists());
+        assert_eq!(fixture.items().len(), 1);
+        let stored = fixture.items.join(&id);
+        assert_eq!(fs::read_to_string(stored.join("memory/MEMORY.md")).unwrap(), "remember");
+        assert!(stored.join("a/subagents/agent-1.jsonl").is_file());
+
+        assert_eq!(fixture.restore(&id).unwrap(), "claude");
+        assert!(fixture.items().is_empty());
+        assert!(!stored.exists());
+        assert_eq!(fixture.read("a.jsonl"), "session a");
+        assert_eq!(fixture.read("a/subagents/agent-1.jsonl"), "subagent");
+        assert_eq!(fixture.read("a/tool-results/1.txt"), "result");
+        assert_eq!(fixture.read("memory/MEMORY.md"), "remember");
+        assert!(fixture.read(CLAUDE_SESSION_META).contains("old"));
+    }
+
+    #[test]
+    fn claude_project_merges_into_a_recreated_directory() {
+        let fixture = ProjectFixture::new();
+        let id = fixture.recycle().unwrap();
+        fixture.write("b.jsonl", "session b");
+        fixture.write("memory/notes.md", "new note");
+        fixture.write("sessions-index.json", "{\"new\":true}");
+        fixture.write(
+            CLAUDE_SESSION_META,
+            r#"{"version":1,"sessions":{"b":{"tags":["new"]}}}"#,
+        );
+
+        fixture.restore(&id).unwrap();
+        assert_eq!(fixture.read("a.jsonl"), "session a");
+        assert_eq!(fixture.read("b.jsonl"), "session b");
+        assert_eq!(fixture.read("memory/MEMORY.md"), "remember");
+        assert_eq!(fixture.read("memory/notes.md"), "new note");
+        assert_eq!(fixture.read("sessions-index.json"), "{\"new\":true}");
+        let meta: MetadataFile = read_json(&fixture.project.join(CLAUDE_SESSION_META)).unwrap();
+        assert_eq!(meta.sessions["a"].tags, ["old"]);
+        assert_eq!(meta.sessions["b"].tags, ["new"]);
+        assert!(!fixture.items.join(&id).exists());
+        assert!(fixture.items().is_empty());
+    }
+
+    #[test]
+    fn conflicting_claude_project_restore_changes_nothing() {
+        let fixture = ProjectFixture::new();
+        let id = fixture.recycle().unwrap();
+        fixture.write("memory/MEMORY.md", "rewritten");
+
+        let error = fixture.restore(&id).unwrap_err();
+        assert!(error.contains("MEMORY.md"), "{error}");
+        assert_eq!(fixture.read("memory/MEMORY.md"), "rewritten");
+        assert!(!fixture.project.join("a.jsonl").exists());
+        assert_eq!(fixture.items().len(), 1);
+        assert_eq!(
+            fs::read_to_string(fixture.items.join(&id).join("memory/MEMORY.md")).unwrap(),
+            "remember"
+        );
+    }
+
+    #[test]
+    fn unrecorded_claude_project_goes_back() {
+        let fixture = ProjectFixture::new();
+        // A directory in place of the manifest makes saving it fail.
+        let blocked = fixture.root.0.join("blocked");
+        fs::create_dir_all(blocked.join("keep")).unwrap();
+        let item = RecycledItem {
+            id: "1".into(),
+            item_type: "project".into(),
+            reason: "ManualDelete".into(),
+            source: "claude".into(),
+            project_id: "-work-app".into(),
+            session_title: None,
+            project_name: None,
+            original_path: fixture.project.to_string_lossy().into_owned(),
+            stored_name: "1".into(),
+            companion_original_path: None,
+            companion_stored_name: None,
+            members: Vec::new(),
+            session_metadata: HashMap::new(),
+            moved_at: "2026-01-01".into(),
+        };
+        let target = fixture.items.join("1");
+        fs::create_dir_all(&fixture.items).unwrap();
+        move_path(&fixture.project, &target).unwrap();
+        let error = record_item_at(
+            &fixture.lock,
+            &blocked,
+            RecyclebinManifest::default(),
+            item,
+            &[],
+        )
+        .map_err(|error| undo_unrecorded_move(&target, &fixture.project, error))
+        .unwrap_err();
+
+        assert!(error.contains("Failed to record"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(fixture.read("memory/MEMORY.md"), "remember");
+        assert_eq!(fixture.read("a/subagents/agent-1.jsonl"), "subagent");
+    }
+
+    #[test]
+    fn legacy_single_transcript_project_record_still_restores() {
+        let fixture = ProjectFixture::new();
+        fs::create_dir_all(&fixture.items).unwrap();
+        fs::write(fixture.items.join("1.jsonl"), "legacy").unwrap();
+        let original = fixture.project.join("legacy.jsonl");
+        let manifest = serde_json::json!({ "version": 1, "items": [{
+            "id": "1", "itemType": "project", "reason": "ManualDelete",
+            "source": "claude", "projectId": "-work-app",
+            "originalPath": original.to_string_lossy(),
+            "storedName": "1.jsonl", "movedAt": "2026-01-01"
+        }]});
+        fs::write(&fixture.manifest, manifest.to_string()).unwrap();
+
+        fixture.restore("1").unwrap();
+        assert_eq!(fs::read_to_string(original).unwrap(), "legacy");
+        assert!(fixture.items().is_empty());
+    }
+
+    #[test]
+    fn partial_removal_is_undone_from_the_copy() {
+        let fixture = ProjectFixture::new();
+        let copy = fixture.root.0.join("copy");
+        copy_path(&fixture.project, &copy).unwrap();
+        fs::remove_dir_all(fixture.project.join("memory")).unwrap();
+        fixture.write("a.jsonl", "session a, still written to");
+
+        let error =
+            undo_partial_removal(&fixture.project, &copy, std::io::Error::other("file in use"));
+        assert!(error.to_string().contains("nothing was moved"), "{error}");
+        assert_eq!(fixture.read("memory/MEMORY.md"), "remember");
+        assert_eq!(fixture.read("a.jsonl"), "session a, still written to");
+        assert!(!copy.exists());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { parseCargoLock, validateExceptions, classifyFinding, queryRustPackages } from "./audit-dependencies.mjs";
+import { parseCargoLock, validateExceptions, classifyFinding, queryRustPackages, reviewNpmReport } from "./audit-dependencies.mjs";
 
 const pkg = { name: "example", version: "1.2.3" };
 const lock = 'version = 4\n\n[[package]]\nname = "example"\nversion = "1.2.3"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n';
@@ -40,4 +40,34 @@ for (const result of ["upstream error", [], { error: "upstream error" }, { next_
   await assert.rejects(queryRustPackages([pkg], async () => ({ results: [result] })), /Invalid|Missing/);
 }
 await assert.rejects(queryRustPackages([pkg], async () => { throw new Error("offline"); }), /offline/);
+
+// npm: exceptions match one advisory of one installed version, never a package.
+const ghsa = (id) => `https://github.com/advisories/${id}`;
+const npmReport = (vulnerabilities) => ({ vulnerabilities, metadata: { vulnerabilities: { total: Object.keys(vulnerabilities).length } } });
+const via = (id) => ({ source: 1, name: "vite", url: ghsa(id), severity: "critical", title: "Dev server issue" });
+const known = "GHSA-aaaa-aaaa-aaaa";
+const vulnerable = npmReport({
+  vite: { via: [via(known), "esbuild"], nodes: ["node_modules/vite"] },
+  esbuild: { via: [{ ...via("GHSA-bbbb-bbbb-bbbb"), name: "esbuild" }], nodes: ["node_modules/esbuild"] },
+  vitepress: { via: ["vite"], nodes: ["node_modules/vitepress"] },
+});
+const npmLock = (vite) => ({ packages: { "node_modules/vite": { version: vite }, "node_modules/esbuild": { version: "0.21.5" } } });
+const npmException = { name: "vite", version: "5.4.21", advisory: known };
+const review = (report, lock, exceptions, used = new Set()) => {
+  const { log, error } = console;
+  console.log = console.error = () => {};
+  try {
+    return [reviewNpmReport("website", report, lock, exceptions, used), used.size];
+  } finally {
+    Object.assign(console, { log, error });
+  }
+};
+assert.deepEqual(review(npmReport({}), { packages: {} }, []), [0, 0]);
+assert.deepEqual(review(vulnerable, npmLock("5.4.21"), []), [2, 0]);
+assert.deepEqual(review(vulnerable, npmLock("5.4.21"), [npmException]), [1, 1]);
+assert.deepEqual(review(vulnerable, npmLock("5.4.22"), [npmException]), [2, 0]);
+assert.deepEqual(review(vulnerable, npmLock("5.4.21"), [{ ...npmException, advisory: "GHSA-cccc-cccc-cccc" }]), [2, 0]);
+assert.throws(() => review({ ...vulnerable, metadata: { vulnerabilities: { total: 1 } } }, npmLock("5.4.21"), []), /inconsistent/);
+assert.throws(() => review(npmReport({ a: { via: ["missing"], nodes: [] } }), { packages: {} }, []), /Unresolved/);
+assert.throws(() => review(npmReport({ a: { via: ["a"], nodes: [] } }), { packages: {} }, []), /without advisories/);
 console.log("Dependency audit failure, pagination and exception checks passed");

@@ -13,6 +13,7 @@ import { mkdir } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { openContext, sessionPath as findSession } from './demo-client.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const args = Object.fromEntries(
@@ -25,52 +26,14 @@ const BASE = args.base || 'http://localhost:3917';
 const TOKEN = args.token || 'demo';
 const OUT = resolve(here, args.out || '../../img');
 const ONLY = args.only ? new Set(args.only.split(',')) : null;
-const VIEWPORT = { width: 1440, height: 900 };
-
-async function api(path) {
-  const res = await fetch(BASE + path, { headers: { Authorization: `Bearer ${TOKEN}` } });
-  if (!res.ok) throw new Error(`${path} -> ${res.status} ${await res.text()}`);
-  return res.json();
-}
-
-/** 按项目名片段和会话标题片段找到会话，返回页面路径 */
-async function sessionPath(source, projectHint, titleHint) {
-  const projects = await api(`/api/projects?source=${source}`);
-  const project = projects.find((p) => JSON.stringify(p).includes(projectHint));
-  if (!project) throw new Error(`找不到项目 ${source}/${projectHint}`);
-  const sessions = await api(
-    `/api/sessions?source=${source}&projectId=${encodeURIComponent(project.id)}`,
-  );
-  const session = sessions.find((s) => JSON.stringify(s).includes(titleHint));
-  if (!session) throw new Error(`找不到会话 ${source}/${projectHint}/${titleHint}`);
-  return {
-    project: `/projects/${encodeURIComponent(project.id)}`,
-    session: `/projects/${encodeURIComponent(project.id)}/session/${encodeURIComponent(session.filePath)}`,
-  };
-}
+const sessionPath = (...target) => findSession({ base: BASE, token: TOKEN }, ...target);
 
 const browser = await chromium
   .launch({ channel: 'msedge' })
   .catch(() => chromium.launch({ channel: 'chrome' }));
 
-async function openPage({ theme = 'light', source = 'claude', storage = {} } = {}) {
-  const context = await browser.newContext({
-    viewport: VIEWPORT,
-    deviceScaleFactor: 1,
-    colorScheme: theme,
-    locale: 'zh-CN',
-    timezoneId: 'Asia/Shanghai',
-  });
-  const initial = {
-    asv_token: TOKEN,
-    'asv.source': source,
-    theme,
-    timeZone: 'Asia/Shanghai',
-    ...storage,
-  };
-  await context.addInitScript((entries) => {
-    for (const [key, value] of Object.entries(entries)) localStorage.setItem(key, value);
-  }, initial);
+async function openPage(options) {
+  const context = await openContext(browser, TOKEN, options);
   const page = await context.newPage();
   return { page, close: () => context.close() };
 }

@@ -23,19 +23,19 @@ The app reads the session files each CLI writes on your machine. You need to hav
 | Source | Session folder |
 |---|---|
 | Claude Code | `~/.claude/projects/` |
-| Codex CLI | `~/.codex/sessions/` |
+| Codex CLI | `~/.codex/sessions/`, `~/.codex/archived_sessions/` |
 | Grok CLI | `$GROK_HOME/sessions/`, default `~/.grok/sessions/` |
 | Oh My Pi | `~/.omp/agent/sessions/` |
 | Gemini CLI | `~/.gemini/tmp/` |
 | Antigravity | `~/.gemini/antigravity*/brain/` |
 
-On Windows, `~` is `C:\Users\<your name>`.
+On Windows, `~` is `C:\Users\<your name>`. If `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is set, that directory is read instead.
 
 ## 3. First launch
 
 The app scans the folders above when it starts:
 
-- **Switch sources** with the row of icons at the top of the sidebar. The current source is remembered.
+- **Switch sources** with the icons in the narrow rail on the left of the sidebar. The current source is remembered.
 - **Check what was detected** under Tools → Apps, which lists each source's session folder on this machine and whether it was found. You can also choose which sources appear in the sidebar there.
 - **Switch to English** under Settings (bottom left) → Display → 界面语言 / Language. The interface starts in Simplified Chinese.
 
@@ -52,7 +52,7 @@ See [Features](/en/guide/features) for the full details.
 
 ## 5. Updates
 
-- **Installers** (`.exe` / `.msi` / `.dmg` / `.deb`) check for updates on startup and can download, install and restart from inside the app.
+- **Installers** (`.exe` / `.msi` / `.dmg` / `.deb` / `.rpm` / `.AppImage`) check for updates on startup and can download, install and restart from inside the app. If you installed 3.8.1 or earlier from the `.msi`, install a newer version by hand once first.
 - **Portable build** (Windows `.zip`) opens the matching GitHub Release page when a new version is out, so you can download it manually.
 
 ## Running on a server

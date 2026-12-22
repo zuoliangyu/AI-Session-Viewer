@@ -11,6 +11,7 @@ import type {
   SearchResult,
   Bookmark,
   DeleteLevel,
+  DeleteResult,
   RecycledItem,
   PaginatedMessages,
   RangeMessages,
@@ -46,6 +47,11 @@ const NO_PAGE_FAILURES = { olderPageFailed: false, newerPageFailed: false };
  * Concurrent callers share the same promise.
  */
 const projectsInFlight = new Map<string, Promise<void>>();
+/** Same guard for the usage summary (source + time zone) and project costs. */
+const statsInFlight = new Map<string, Promise<void>>();
+const projectCostsInFlight = new Map<string, Promise<void>>();
+/** Raised when loaded usage became invalid; older responses are dropped. */
+let usageVersion = 0;
 const initialMessagesInFlight = new Map<
   string,
   Promise<TracedMessageResult<PaginatedMessages>>
@@ -58,6 +64,9 @@ let crossProjectTagsVersion = 0;
 let crossProjectTagsInFlight: Promise<void> | null = null;
 let messagesRequestVersion = 0;
 let searchRequestVersion = 0;
+/** Names this page to the backend, which stops a page's older searches when a
+ *  newer one arrives. Only has to differ between open pages. */
+const searchClientId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 let requestLogVersion = 0;
 
 function emptyRequestLog() {
@@ -77,7 +86,8 @@ function emptyRequestLog() {
 function requestLogQueryChanged(previous: RequestLogFilter, next: RequestLogFilter) {
   return previous.projectId !== next.projectId || previous.sessionId !== next.sessionId ||
     previous.startDate !== next.startDate || previous.endDate !== next.endDate ||
-    previous.model !== next.model || previous.pageSize !== next.pageSize;
+    previous.model !== next.model || previous.pageSize !== next.pageSize ||
+    (previous.sourceDeleted ?? null) !== (next.sourceDeleted ?? null);
 }
 
 function mergeRequestLogFilter(previous: RequestLogFilter, override: RequestLogFilter = {}) {
@@ -108,6 +118,13 @@ function resetCrossProjectTags() {
     crossProjectTagsStatus: "idle" as const,
     crossProjectTagsError: null,
   };
+}
+
+export interface ProjectDeleteNotice {
+  /** One entry per deleted project. */
+  results: DeleteResult[];
+  /** Removing the Claude Code config entry and bookmarks was requested. */
+  withCleanup: boolean;
 }
 
 export interface BackgroundRefreshContext {
@@ -178,7 +195,9 @@ function sameProjects(left: ProjectEntry[], right: ProjectEntry[]): boolean {
       value.modelProvider === other.modelProvider &&
       value.alias === other.alias &&
       value.pathExists === other.pathExists &&
-      value.isVirtual === other.isVirtual
+      value.isVirtual === other.isVirtual &&
+      value.worktreeOf === other.worktreeOf &&
+      value.worktreeName === other.worktreeName
     );
   });
 }
@@ -208,9 +227,24 @@ function sameSessions(
       value.cliVersion === other.cliVersion &&
       value.alias === other.alias &&
       sameNullableStrings(value.tags, other.tags) &&
-      value.status === other.status
+      value.status === other.status &&
+      !!value.archived === !!other.archived &&
+      !!value.compressed === !!other.compressed &&
+      !!value.messageCountPending === !!other.messageCountPending
     );
   });
+}
+
+/** Split a project's sessions into the normal list and the empty / corrupt
+ *  ones offered for cleanup. While the backend is still counting a session's
+ *  messages, a count of 0 doesn't mean it is empty. */
+function splitSessions(all: SessionIndexEntry[]) {
+  const isInvalid = (session: SessionIndexEntry) =>
+    session.status === "corrupt" || (session.status === "empty" && !session.messageCountPending);
+  return {
+    validSessions: all.filter((session) => !isInvalid(session)),
+    invalidSessions: all.filter(isInvalid),
+  };
 }
 
 function sameMessageContent(
@@ -244,13 +278,20 @@ function sameMessageContent(
         right.type === "function_call" &&
         left.name === right.name &&
         left.arguments === right.arguments &&
-        left.callId === right.callId
+        left.call_id === right.call_id
       );
     case "function_call_output":
       return (
         right.type === "function_call_output" &&
-        left.callId === right.callId &&
+        left.call_id === right.call_id &&
         left.output === right.output
+      );
+    case "image":
+      return (
+        right.type === "image" &&
+        left.media_type === right.media_type &&
+        left.byte_size === right.byte_size &&
+        left.image_ref === right.image_ref
       );
   }
 }
@@ -272,6 +313,44 @@ function sameMessages(left: DisplayMessage[], right: DisplayMessage[]): boolean 
       )
     );
   });
+}
+
+/** Largest run of appended messages a background refresh fetches to stay at the tail. */
+const MAX_TAIL_GAP = 300;
+
+type TailRefresh =
+  | { kind: "unchanged" }
+  | { kind: "gap" }
+  | { kind: "merge" | "replace"; messages: DisplayMessage[]; loadedStart: number };
+
+/**
+ * Fit a freshly read tail page to a window that ended at the previous tail.
+ * Appended messages extend the window, so history the user already loaded
+ * stays. So does a session whose last messages were rewritten in place: the
+ * first overlapping message still matches, hence nothing before it changed.
+ * A shorter session or a different first overlapping message means the file
+ * was rewritten further back, and the window starts over.
+ * "gap": more was appended than the page holds, so the part between is missing.
+ */
+function planTailRefresh(
+  window: Pick<AppState, "messages" | "loadedStart" | "loadedEnd">,
+  tail: PaginatedMessages,
+): TailRefresh {
+  const tailStart = Math.max(0, tail.total - tail.messages.length);
+  const replace = { kind: "replace" as const, messages: tail.messages, loadedStart: tailStart };
+  if (tail.total < window.loadedEnd || tailStart < window.loadedStart) return replace;
+  if (tailStart > window.loadedEnd) return { kind: "gap" };
+  const kept = tailStart - window.loadedStart;
+  const overlap = window.loadedEnd - tailStart;
+  let same = 0;
+  while (same < overlap && sameMessages([window.messages[kept + same]], [tail.messages[same]])) same += 1;
+  if (overlap > 0 && same === 0) return replace;
+  if (same === overlap && tail.total === window.loadedEnd) return { kind: "unchanged" };
+  return {
+    kind: "merge",
+    messages: [...window.messages.slice(0, kept + same), ...tail.messages.slice(same)],
+    loadedStart: window.loadedStart,
+  };
 }
 
 async function traceMessagesRequest<T extends PaginatedMessages | RangeMessages>(
@@ -365,6 +444,9 @@ interface AppState {
   // Projects
   projects: ProjectEntry[];
   projectsLoading: boolean;
+  /** Last project-list load or refresh failure; `projects` keeps the older data. */
+  projectsError: string | null;
+  projectDeleteNotice: ProjectDeleteNotice | null;
   selectedProject: string | null;
 
   // Sessions（仅 Valid，给主列表用 —— 老代码语义不变）
@@ -401,12 +483,18 @@ interface AppState {
   searchQuery: string;
   searchScope: "all" | "content" | "session" | "tags";
   searchResults: SearchResult[];
+  /** More matches exist than `searchResults` holds. */
+  searchTruncated: boolean;
+  /** The tag filter `searchResults` was requested with. */
+  searchTags: string[];
   searchLoading: boolean;
   searchError: string | null;
 
   // Stats
   tokenSummary: TokenUsageSummary | null;
   statsLoading: boolean;
+  /** Last summary load failure; `tokenSummary` keeps the older data. */
+  statsError: string | null;
   /** null = unknown (loading), true = first-time full scan, false = cache hit */
   statsIsFirstBuild: boolean | null;
 
@@ -425,6 +513,7 @@ interface AppState {
   // Per-project cost ranking (档位 3)
   projectCosts: ProjectCostEntry[];
   projectCostsLoading: boolean;
+  projectCostsError: string | null;
 
   // Per-session cost (档位 4, keyed by file path)
   sessionCosts: Record<string, SessionCostSummary>;
@@ -442,6 +531,10 @@ interface AppState {
   // Bookmarks
   bookmarks: Bookmark[];
   bookmarksLoading: boolean;
+  /** Last bookmark-list load failure; `bookmarks` keeps the older data. */
+  bookmarksError: string | null;
+  /** Last failed add / remove, shown by the layout until dismissed. */
+  bookmarkActionError: { action: "add" | "remove"; message: string } | null;
 
   // Recyclebin
   recycledItems: RecycledItem[];
@@ -451,13 +544,16 @@ interface AppState {
   loadProjects: () => Promise<void>;
   selectProject: (projectId: string) => Promise<void>;
   selectSession: (filePath: string) => Promise<void>;
-  deleteSession: (filePath: string, sessionId?: string) => Promise<void>;
-  deleteProject: (projectId: string, level?: DeleteLevel) => Promise<void>;
+  /** `onlyIfEmpty`: cleanup only; the backend refuses sessions that have messages. */
+  deleteSession: (filePath: string, sessionId?: string, onlyIfEmpty?: boolean) => Promise<void>;
+  deleteProject: (projectId: string, level?: DeleteLevel) => Promise<DeleteResult>;
+  /** Show (or with null, hide) the outcome of deleted projects in the layout. */
+  setProjectDeleteNotice: (notice: ProjectDeleteNotice | null) => void;
   setProjectAlias: (projectId: string, alias: string | null) => Promise<void>;
-  /** Extend the loaded window backwards by one page. */
-  loadMoreMessages: () => Promise<void>;
+  /** Extend the loaded window backwards by one page of `pageSize` messages. */
+  loadMoreMessages: (pageSize?: number) => Promise<void>;
   /** Extend the loaded window forwards by one page (only meaningful when loadedEnd < total). */
-  loadNewerMessages: () => Promise<void>;
+  loadNewerMessages: (pageSize?: number) => Promise<void>;
   /**
    * Replace the loaded window with one centered on `targetIndex`. Used when
    * the user clicks a TOC entry whose message isn't currently in the
@@ -471,6 +567,8 @@ interface AppState {
   loadRequestLog: (filter?: RequestLogFilter) => Promise<void>;
   setRequestLogFilter: (filter: RequestLogFilter) => void;
   loadProjectCosts: () => Promise<void>;
+  /** Forget loaded usage after records were removed; pages load it again. */
+  invalidateUsage: () => void;
   /** Fetch the cost summary for a session, cached per file path. */
   loadSessionCost: (filePath: string, force?: boolean) => Promise<SessionCostSummary | null>;
   clearSelection: () => void;
@@ -481,8 +579,6 @@ interface AppState {
     rebuildProjects?: boolean,
     context?: BackgroundRefreshContext,
   ) => Promise<void>;
-  /** Force-reload page 0 of the currently selected session's messages. Preserves user's scroll position in the viewport but rewinds state to the latest page. */
-  reloadLatestMessages: () => Promise<void>;
   updateSessionMeta: (
     sessionId: string,
     alias: string | null,
@@ -495,6 +591,7 @@ interface AppState {
   loadBookmarks: () => Promise<void>;
   addBookmark: (bookmark: Omit<Bookmark, "id" | "createdAt">) => Promise<void>;
   removeBookmark: (id: string) => Promise<void>;
+  dismissBookmarkActionError: () => void;
   isBookmarked: (sessionId: string, messageId?: string | null) => boolean;
 
   loadRecycledItems: () => Promise<void>;
@@ -518,6 +615,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       source: s,
       projects: [],
       projectsLoading: true,
+      projectsError: null,
       sessions: [],
       invalidSessions: [],
       sessionsLoading: false,
@@ -535,17 +633,21 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedProject: null,
       selectedFilePath: null,
       searchResults: [],
+      searchTruncated: false,
+      searchTags: [],
       searchQuery: "",
       searchScope: "all",
       searchLoading: false,
       searchError: null,
       tokenSummary: null,
       statsLoading: false,
+      statsError: null,
       statsIsFirstBuild: null,
       ...emptyRequestLog(),
       requestLogFilter: { ...get().requestLogFilter, page: 0 },
       projectCosts: [],
       projectCostsLoading: false,
+      projectCostsError: null,
       sessionCosts: {},
       allTags: [],
       tagFilter: [],
@@ -576,6 +678,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       requestLogVersion += 1;
       set({
         timeZone: next,
+        // Days are bucketed in the old zone, so they can't stand in for new data.
+        tokenSummary: null,
+        statsLoading: false,
+        statsError: null,
         ...emptyRequestLog(),
         requestLogFilter: { ...get().requestLogFilter, page: 0 },
       });
@@ -590,6 +696,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   projects: [],
   projectsLoading: true,
+  projectsError: null,
+  projectDeleteNotice: null,
   selectedProject: null,
 
   sessions: [],
@@ -612,11 +720,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   searchQuery: "",
   searchScope: "all",
   searchResults: [],
+  searchTruncated: false,
+  searchTags: [],
   searchLoading: false,
   searchError: null,
 
   tokenSummary: null,
   statsLoading: false,
+  statsError: null,
   statsIsFirstBuild: null,
 
   ...emptyRequestLog(),
@@ -624,6 +735,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   projectCosts: [],
   projectCostsLoading: false,
+  projectCostsError: null,
 
   sessionCosts: {},
 
@@ -637,6 +749,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   bookmarks: [],
   bookmarksLoading: false,
+  bookmarksError: null,
+  bookmarkActionError: null,
 
   recycledItems: [],
   recyclebinLoading: false,
@@ -658,11 +772,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         const projects = await api.getProjects(requestSource);
         if (get().source !== requestSource) return;
-        set({ projects, projectsLoading: false });
+        set({ projects, projectsLoading: false, projectsError: null });
       } catch (e) {
         console.error("Failed to load projects:", e);
         if (get().source === requestSource) {
-          set({ projectsLoading: false });
+          set({ projectsLoading: false, projectsError: errorMessage(e) });
         }
       } finally {
         projectsInFlight.delete(requestSource);
@@ -707,12 +821,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ) {
         return;
       }
-      const validSessions = all.filter(
-        (s) => (s.status ?? "valid") === "valid",
-      );
-      const invalidSessions = all.filter(
-        (s) => (s.status ?? "valid") !== "valid",
-      );
+      const { validSessions, invalidSessions } = splitSessions(all);
       set((state) => ({
         sessions: validSessions,
         invalidSessions,
@@ -819,9 +928,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  deleteSession: async (filePath: string, sessionId?: string) => {
+  deleteSession: async (filePath: string, sessionId?: string, onlyIfEmpty?: boolean) => {
     const { source, selectedProject } = get();
-    await api.deleteSession(filePath, source, selectedProject || undefined, sessionId);
+    await api.deleteSession(filePath, source, selectedProject || undefined, sessionId, onlyIfEmpty);
     if (get().source === source) set(resetCrossProjectTags());
     set((state) => ({
       sessions: state.sessions.filter((s) => s.filePath !== filePath),
@@ -834,8 +943,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   deleteProject: async (projectId: string, level?: DeleteLevel) => {
     const { source } = get();
-    await api.deleteProject(source, projectId, level || "sessionOnly");
+    const result = await api.deleteProject(source, projectId, level || "sessionOnly");
     if (get().source === source) set(resetCrossProjectTags());
+    // The backend removed the project's bookmarks as well.
+    if (result.bookmarksRemoved > 0) void get().loadBookmarks();
     // 在 await 完成后重新读取 selectedProject，避免竞态
     set((state) => {
       const filtered = state.projects.filter((p) => p.id !== projectId);
@@ -859,7 +970,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       return { projects: filtered };
     });
+    return result;
   },
+
+  setProjectDeleteNotice: (notice) => set({ projectDeleteNotice: notice }),
 
   setProjectAlias: async (projectId: string, alias: string | null) => {
     const { source, projects } = get();
@@ -876,7 +990,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  loadMoreMessages: async () => {
+  loadMoreMessages: async (pageSize = MAIN_MESSAGES_PAGE_SIZE) => {
     // Extend the loaded window backwards (towards older messages).
     const state = get();
     if (
@@ -889,7 +1003,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const requestEnd = state.loadedStart;
-    const requestStart = Math.max(0, requestEnd - MAIN_MESSAGES_PAGE_SIZE);
+    const requestStart = Math.max(0, requestEnd - pageSize);
     const request = beginMessagesRequest(state);
     set({ messagesLoading: true, olderPageFailed: false });
     try {
@@ -967,7 +1081,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  loadNewerMessages: async () => {
+  loadNewerMessages: async (pageSize = MAIN_MESSAGES_PAGE_SIZE) => {
     // Extend the loaded window forwards (towards newer messages). Only
     // meaningful after a `jumpToMessageIndex` since selectSession starts
     // at the tail.
@@ -984,7 +1098,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const requestStart = state.loadedEnd;
     const requestEnd = Math.min(
       state.messagesTotal,
-      state.loadedEnd + MAIN_MESSAGES_PAGE_SIZE,
+      state.loadedEnd + pageSize,
     );
     const request = beginMessagesRequest(state);
     set({ messagesLoading: true, newerPageFailed: false });
@@ -1137,17 +1251,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   search: async (query: string) => {
-    const { source, searchScope: scope } = get();
+    const { source, searchScope: scope, globalTagFilter: tags } = get();
     const version = ++searchRequestVersion;
     const isCurrent = () => version === searchRequestVersion && get().source === source &&
       get().searchQuery === query && get().searchScope === scope;
     const hasQuery = query.trim().length > 0;
-    set({ searchQuery: query, searchLoading: hasQuery, searchResults: [], searchError: null });
+    set({
+      searchQuery: query, searchTags: tags, searchLoading: hasQuery,
+      searchResults: [], searchTruncated: false, searchError: null,
+    });
     if (!hasQuery) return;
     try {
-      const results = await api.globalSearch(source, query, 50, scope);
+      const { results, truncated } = await api.globalSearch(source, query, 50, scope, {
+        tags,
+        clientId: searchClientId,
+        sequence: version,
+      });
       if (!isCurrent()) return;
-      set({ searchResults: results, searchLoading: false });
+      set({ searchResults: results, searchTruncated: truncated, searchLoading: false });
     } catch (e) {
       if (!isCurrent()) return;
       console.error("Failed to search:", e);
@@ -1163,21 +1284,28 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadStats: async () => {
     const requestSource = get().source;
     const requestTimeZone = get().timeZone || getSystemTimeZone();
+    const version = usageVersion;
+    const isCurrent = () => version === usageVersion && get().source === requestSource &&
+      (get().timeZone || getSystemTimeZone()) === requestTimeZone;
     set({ statsLoading: true, statsIsFirstBuild: null });
-    try {
-      const tokenSummary = await api.getStats(requestSource, requestTimeZone);
-      if (
-        get().source !== requestSource ||
-        (get().timeZone || getSystemTimeZone()) !== requestTimeZone
-      ) return;
-      set({ tokenSummary, statsLoading: false, statsIsFirstBuild: tokenSummary.isFirstBuild });
-    } catch (e) {
-      console.error("Failed to load stats:", e);
-      if (
-        get().source === requestSource &&
-        (get().timeZone || getSystemTimeZone()) === requestTimeZone
-      ) set({ statsLoading: false });
-    }
+    const key = `${requestSource}\u0000${requestTimeZone}`;
+    const existing = statsInFlight.get(key);
+    if (existing) return existing;
+
+    const run = (async () => {
+      try {
+        const tokenSummary = await api.getStats(requestSource, requestTimeZone);
+        if (!isCurrent()) return;
+        set({ tokenSummary, statsLoading: false, statsError: null, statsIsFirstBuild: tokenSummary.isFirstBuild });
+      } catch (e) {
+        console.error("Failed to load stats:", e);
+        if (isCurrent()) set({ statsLoading: false, statsError: errorMessage(e) });
+      } finally {
+        if (version === usageVersion) statsInFlight.delete(key);
+      }
+    })();
+    statsInFlight.set(key, run);
+    return run;
   },
 
   setRequestLogFilter: (filter: RequestLogFilter) => {
@@ -1232,17 +1360,40 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   loadProjectCosts: async () => {
     const requestSource = get().source;
+    const version = usageVersion;
+    const isCurrent = () => version === usageVersion && get().source === requestSource;
     set({ projectCostsLoading: true });
-    try {
-      const projectCosts = await api.getProjectCosts(requestSource);
-      if (get().source !== requestSource) return;
-      set({ projectCosts, projectCostsLoading: false });
-    } catch (e) {
-      console.error("Failed to load project costs:", e);
-      if (get().source === requestSource) {
-        set({ projectCostsLoading: false });
+    const existing = projectCostsInFlight.get(requestSource);
+    if (existing) return existing;
+
+    const run = (async () => {
+      try {
+        const projectCosts = await api.getProjectCosts(requestSource);
+        if (!isCurrent()) return;
+        set({ projectCosts, projectCostsLoading: false, projectCostsError: null });
+      } catch (e) {
+        console.error("Failed to load project costs:", e);
+        if (isCurrent()) {
+          set({ projectCostsLoading: false, projectCostsError: errorMessage(e) });
+        }
+      } finally {
+        if (version === usageVersion) projectCostsInFlight.delete(requestSource);
       }
-    }
+    })();
+    projectCostsInFlight.set(requestSource, run);
+    return run;
+  },
+
+  invalidateUsage: () => {
+    usageVersion += 1;
+    requestLogVersion += 1;
+    statsInFlight.clear();
+    projectCostsInFlight.clear();
+    set({
+      tokenSummary: null, statsLoading: false, statsError: null,
+      projectCosts: [], projectCostsLoading: false, projectCostsError: null,
+      ...emptyRequestLog(), requestLogLoading: false, requestLogError: null,
+    });
   },
 
   loadSessionCost: async (filePath: string, force = false) => {
@@ -1292,76 +1443,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
   },
 
-  reloadLatestMessages: async () => {
-    const { source: currentSource, selectedFilePath } = get();
-    if (!selectedFilePath) return;
-    set({ messagesGeneration: get().messagesGeneration + 1, messagesLoading: true, ...NO_PAGE_FAILURES });
-    const request = beginMessagesRequest(get());
-    try {
-      const response = await traceMessagesRequest(
-        "reload",
-        {
-          source: currentSource,
-          page: 0,
-          pageSize: MAIN_MESSAGES_PAGE_SIZE,
-          fromEnd: true,
-        },
-        () =>
-          api.getMessages(
-            currentSource,
-            selectedFilePath,
-            0,
-            MAIN_MESSAGES_PAGE_SIZE,
-            true,
-          ),
-      );
-      const result = response.result;
-      if (!isCurrentMessagesRequest(get(), request)) return;
-      const loadedStart = Math.max(0, result.total - result.messages.length);
-      const current = get();
-      const unchanged =
-        sameMessages(current.messages, result.messages) &&
-        current.messagesTotal === result.total &&
-        current.loadedStart === loadedStart &&
-        current.loadedEnd === result.total &&
-        current.messagesHasMore === (loadedStart > 0) &&
-        !current.messagesHasNewer;
-      if (unchanged) {
-        recordPerfDiagnostic("messages.store_skipped", undefined, {
-          requestId: response.requestId,
-          stage: "reload",
-          reason: "same-snapshot",
-        });
-        return;
-      }
-
-      markPendingMessageCommit({
-        requestId: response.requestId,
-        stage: "reload",
-        responseAt: response.responseAt,
-      });
-      set({
-        messages: result.messages,
-        messagesTotal: result.total,
-        loadedStart,
-        loadedEnd: result.total,
-        messagesHasMore: loadedStart > 0,
-        messagesHasNewer: false,
-      });
-      recordPerfDiagnostic("messages.store_applied", undefined, {
-        requestId: response.requestId,
-        stage: "reload",
-        loadedStart,
-        loadedEnd: result.total,
-        total: result.total,
-      });
-    } catch {
-      // silent
-    } finally {
-      if (isCurrentMessagesRequest(get(), request)) set({ messagesLoading: false });
-    }
-  },
-
   refreshInBackground: async (
     forceReload = false,
     rebuildProjects = false,
@@ -1371,6 +1452,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const reason = context.reason ?? "action";
     const refreshStartedAt = performance.now();
     let listsChanged = false;
+    let projectsLoaded = false;
     try {
       const loadProjects = rebuildProjects
         ? api.rebuildProjectsCache
@@ -1382,6 +1464,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         : api.getSessions;
       const projects = await loadProjects(source);
       if (get().source !== source) return;
+      projectsLoaded = true;
+      if (get().projectsError) set({ projectsError: null });
 
       if (selectedProject) {
         // Fetch sessions first, then update projects + sessions atomically
@@ -1394,12 +1478,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           return;
         }
         // 后端 v3 起返回全分类（含 Empty + Corrupt），拆成 sessions / invalidSessions。
-        const validSessions = all.filter(
-          (s) => (s.status ?? "valid") === "valid",
-        );
-        const invalidSessions = all.filter(
-          (s) => (s.status ?? "valid") !== "valid",
-        );
+        const { validSessions, invalidSessions } = splitSessions(all);
         const nextProjects = projects.map((project) =>
           project.id === selectedProject &&
           project.sessionCount !== validSessions.length
@@ -1430,6 +1509,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } catch (e) {
       console.error("Background refresh failed:", e);
+      // The lists stay as they are; the project page says they may be outdated.
+      if (!projectsLoaded && get().source === source) set({ projectsError: errorMessage(e) });
     }
 
     recordPerfDiagnostic(
@@ -1488,38 +1569,69 @@ export const useAppStore = create<AppState>((set, get) => ({
       ) {
         return;
       }
-      // 用户已上翻历史超出默认尾部页：只更新总数 + 标记有新消息，不替换 messages
-      // ——替换会把已加载历史擦掉，又把 handleLoadAll 的循环踢回起点（进度循环波动）。
-      const userExpanded = after.loadedStart < Math.max(0, after.messagesTotal - MAIN_MESSAGES_PAGE_SIZE);
-      if (userExpanded) {
-        if (result.total === after.messagesTotal) {
-          recordPerfDiagnostic("messages.store_skipped", undefined, {
-            requestId: response.requestId,
-            stage: "background",
-            reason: "expanded-window-unchanged",
-          });
-          return;
-        }
-        set({
-          messagesTotal: result.total,
-          messagesHasNewer: after.loadedEnd < result.total,
-        });
-        return;
-      }
-      // 普通的尾部追加场景（窗口本来就只有最后一页）：照旧整段替换。
-      const newStart = Math.max(0, result.total - result.messages.length);
-      const unchanged =
-        sameMessages(after.messages, result.messages) &&
-        after.messagesTotal === result.total &&
-        after.loadedStart === newStart &&
-        after.loadedEnd === result.total &&
-        after.messagesHasMore === (newStart > 0) &&
-        !after.messagesHasNewer;
-      if (unchanged) {
+      const plan = planTailRefresh(after, result);
+      if (plan.kind === "unchanged") {
         recordPerfDiagnostic("messages.store_skipped", undefined, {
           requestId: response.requestId,
           stage: "background",
           reason: "same-snapshot",
+        });
+        return;
+      }
+
+      if (plan.kind === "gap") {
+        const gapStart = after.loadedEnd;
+        let fill: TracedMessageResult<RangeMessages> | null = null;
+        if (result.total - gapStart <= MAX_TAIL_GAP) {
+          try {
+            fill = await traceMessagesRequest(
+              "background",
+              {
+                source: currentSource,
+                requestedStart: gapStart,
+                requestedEnd: result.total,
+                refreshReason: reason,
+              },
+              () => api.getMessagesRange(currentSource, selectedFilePath, gapStart, result.total),
+            );
+          } catch {
+            // Handled below: the window keeps its end and reports newer messages.
+          }
+        }
+        const latest = get();
+        if (
+          !isCurrentMessagesRequest(latest, request) ||
+          latest.loadedEnd !== gapStart ||
+          latest.messagesLoading
+        ) {
+          return;
+        }
+        const filled = fill?.result;
+        if (
+          !fill || !filled || filled.start !== gapStart || filled.end !== result.total ||
+          filled.messages.length !== result.total - gapStart
+        ) {
+          set({ messagesTotal: result.total, messagesHasNewer: true });
+          return;
+        }
+        markPendingMessageCommit({
+          requestId: fill.requestId,
+          stage: "background",
+          responseAt: fill.responseAt,
+        });
+        set({
+          messages: [...latest.messages, ...filled.messages],
+          messagesTotal: result.total,
+          loadedEnd: result.total,
+          newerPageFailed: false,
+          messagesHasNewer: false,
+        });
+        recordPerfDiagnostic("messages.store_applied", undefined, {
+          requestId: fill.requestId,
+          stage: "background",
+          loadedStart: latest.loadedStart,
+          loadedEnd: result.total,
+          total: result.total,
         });
         return;
       }
@@ -1530,18 +1642,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         responseAt: response.responseAt,
       });
       set({
-        messages: result.messages,
+        messages: plan.messages,
         messagesTotal: result.total,
-        loadedStart: newStart,
+        loadedStart: plan.loadedStart,
         loadedEnd: result.total,
-        ...NO_PAGE_FAILURES,
-        messagesHasMore: newStart > 0,
+        // Appending says nothing about a failed older page: it stays paused.
+        ...(plan.kind === "replace" ? NO_PAGE_FAILURES : { newerPageFailed: false }),
+        messagesHasMore: plan.loadedStart > 0,
         messagesHasNewer: false,
       });
       recordPerfDiagnostic("messages.store_applied", undefined, {
         requestId: response.requestId,
         stage: "background",
-        loadedStart: newStart,
+        loadedStart: plan.loadedStart,
         loadedEnd: result.total,
         total: result.total,
       });
@@ -1627,19 +1740,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ bookmarksLoading: true });
     try {
       const bookmarks = await api.listBookmarks();
-      set({ bookmarks, bookmarksLoading: false });
+      set({ bookmarks, bookmarksLoading: false, bookmarksError: null });
     } catch (e) {
       console.error("Failed to load bookmarks:", e);
-      set({ bookmarksLoading: false });
+      set({ bookmarksLoading: false, bookmarksError: errorMessage(e) });
     }
   },
 
   addBookmark: async (bookmark) => {
     try {
       const created = await api.addBookmark(bookmark);
-      set((state) => ({ bookmarks: [...state.bookmarks, created] }));
+      set((state) => ({ bookmarks: [...state.bookmarks, created], bookmarkActionError: null }));
     } catch (e) {
       console.error("Failed to add bookmark:", e);
+      set({ bookmarkActionError: { action: "add", message: errorMessage(e) } });
     }
   },
 
@@ -1648,11 +1762,15 @@ export const useAppStore = create<AppState>((set, get) => ({
       await api.removeBookmark(id);
       set((state) => ({
         bookmarks: state.bookmarks.filter((b) => b.id !== id),
+        bookmarkActionError: null,
       }));
     } catch (e) {
       console.error("Failed to remove bookmark:", e);
+      set({ bookmarkActionError: { action: "remove", message: errorMessage(e) } });
     }
   },
+
+  dismissBookmarkActionError: () => set({ bookmarkActionError: null }),
 
   isBookmarked: (sessionId, messageId) => {
     return get().bookmarks.some(

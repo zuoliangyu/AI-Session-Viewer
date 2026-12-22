@@ -1,7 +1,40 @@
 use std::fs;
 use std::path::Path;
 
+use crate::persistence::replace_file_preserving;
+
 const DEFAULT_PROVIDER: &str = "openai";
+
+/// The text of config.toml; a missing file reads as empty, any other failure
+/// is an error (never mistake an unreadable file for an empty one).
+fn read_config_text(config_path: &Path) -> Result<String, String> {
+    match fs::read_to_string(config_path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("读取 config.toml 失败：{e}")),
+    }
+}
+
+/// Replace config.toml, which must still contain exactly `original`.
+fn write_config_text(config_path: &Path, original: &str, next: &str) -> Result<(), String> {
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    replace_file_preserving(config_path, original.as_bytes(), next.as_bytes())
+}
+
+/// Serialize an edited document. toml_edit always writes LF, so a CRLF file
+/// gets its line endings back.
+fn render_document(doc: &toml_edit::DocumentMut, original: &str) -> Result<String, String> {
+    let text = doc.to_string();
+    let text = if original.contains("\r\n") {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    };
+    parse_config(&text).map_err(|e| format!("生成的配置无效，未写入：{e}"))?;
+    Ok(text)
+}
 
 pub fn read_current_provider(config_path: &Path) -> (String, bool) {
     let text = match fs::read_to_string(config_path) {
@@ -15,6 +48,14 @@ pub fn read_current_provider(config_path: &Path) -> (String, bool) {
 }
 
 fn parse_root_provider(text: &str) -> Option<String> {
+    if let Ok(table) = parse_config(text) {
+        return table
+            .get("model_provider")
+            .and_then(toml::Value::as_str)
+            .filter(|provider| !provider.is_empty())
+            .map(ToString::to_string);
+    }
+    // Invalid TOML: still show what the line seems to say.
     for raw in text.lines() {
         let line = strip_comment(raw).trim();
         if line.is_empty() {
@@ -73,44 +114,32 @@ pub fn list_configured_providers(config_path: &Path) -> Vec<String> {
     out
 }
 
-pub fn set_root_provider(config_path: &Path, new_provider: &str) -> Result<String, String> {
-    let original = fs::read_to_string(config_path).unwrap_or_default();
-
-    let mut lines: Vec<String> = if original.is_empty() {
-        Vec::new()
-    } else {
-        original.split('\n').map(|s| s.to_string()).collect()
-    };
-
-    let mut replaced = false;
-    let mut first_section_idx: Option<usize> = None;
-    for (i, raw) in lines.iter().enumerate() {
-        let line = strip_comment(raw).trim();
-        if line.starts_with('[') {
-            first_section_idx = Some(i);
-            break;
+/// Set the root `model_provider`, keeping comments and formatting. Fails
+/// without writing when the file cannot be read or parsed, or when another
+/// program changes it in the meantime.
+pub fn set_root_provider(config_path: &Path, new_provider: &str) -> Result<(), String> {
+    let original = read_config_text(config_path)?;
+    let mut doc = original
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("config.toml 无法解析，未改动：{e}"))?;
+    match doc.get_mut("model_provider") {
+        Some(item) => {
+            let value = item
+                .as_value_mut()
+                .ok_or_else(|| "config.toml 中的 model_provider 不是字符串，未改动".to_string())?;
+            let decor = value.decor().clone();
+            *value = toml_edit::Value::from(new_provider);
+            *value.decor_mut() = decor;
         }
-        if line.starts_with("model_provider") && line.contains('=') {
-            lines[i] = format!("model_provider = \"{}\"", new_provider);
-            replaced = true;
-            break;
+        None => {
+            doc.insert("model_provider", toml_edit::value(new_provider));
         }
     }
-
-    if !replaced {
-        let insert_at = first_section_idx.unwrap_or(lines.len());
-        lines.insert(insert_at, format!("model_provider = \"{}\"", new_provider));
-        if first_section_idx.is_some() {
-            lines.insert(insert_at + 1, String::new());
-        }
+    let next = render_document(&doc, &original)?;
+    if parse_root_provider(&next).as_deref() != Some(new_provider) {
+        return Err("生成的配置没有包含新的 model_provider，未写入".to_string());
     }
-
-    let new_text = lines.join("\n");
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(config_path, &new_text).map_err(|e| e.to_string())?;
-    Ok(original)
+    write_config_text(config_path, &original, &next)
 }
 
 /// Provider ids built into Codex; sessions saved under them always resolve.
@@ -189,18 +218,13 @@ fn compat_block(id: &str, template: Option<(&str, &toml::Table)>) -> String {
 
 /// Append compatibility definitions for `ids` to `config.toml`, leaving every
 /// existing line untouched. The result is parsed before it is written, and
-/// the write is aborted if the file changed in the meantime. Returns the
-/// original text.
+/// the write is aborted if the file changed in the meantime.
 pub fn append_compat_providers(
     config_path: &Path,
     ids: &[String],
     template: Option<&str>,
-) -> Result<String, String> {
-    let original = match fs::read_to_string(config_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("读取 config.toml 失败：{e}")),
-    };
+) -> Result<(), String> {
+    let original = read_config_text(config_path)?;
     let table = parse_config(&original)?;
     let providers = table.get("model_providers");
     if providers.is_some_and(|value| !value.is_table()) {
@@ -238,24 +262,7 @@ pub fn append_compat_providers(
         return Err("生成的配置缺少新的 provider 定义，未写入".to_string());
     }
 
-    let current = match fs::read_to_string(config_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("读取 config.toml 失败：{e}")),
-    };
-    if current != original {
-        return Err("config.toml 在修复期间被其他程序修改，已停止写入，请刷新后重试".to_string());
-    }
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = config_path.with_extension("toml.asv-tmp");
-    fs::write(&tmp, &next).map_err(|e| format!("写入 config.toml 失败：{e}"))?;
-    if let Err(e) = fs::rename(&tmp, config_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("保存 config.toml 失败：{e}"));
-    }
-    Ok(original)
+    write_config_text(config_path, &original, &next)
 }
 
 /// Re-key the per-directory `[projects."<path>"]` entries (trust levels)
@@ -298,14 +305,8 @@ pub fn remap_project_entries(
     if dry_run || moved == 0 {
         return Ok(moved);
     }
-    let next = doc.to_string();
-    parse_config(&next).map_err(|e| format!("生成的配置无效，未写入：{e}"))?;
-    let tmp = config_path.with_extension("toml.asv-tmp");
-    fs::write(&tmp, &next).map_err(|e| format!("写入 config.toml 失败：{e}"))?;
-    if let Err(e) = fs::rename(&tmp, config_path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("保存 config.toml 失败：{e}"));
-    }
+    let next = render_document(&doc, &text)?;
+    write_config_text(config_path, &text, &next)?;
     Ok(moved)
 }
 
@@ -338,6 +339,48 @@ mod tests {
         let path = dir.join("config.toml");
         fs::write(&path, text).unwrap();
         path
+    }
+
+    #[test]
+    fn set_root_provider_keeps_comments_line_endings_and_nested_keys() {
+        let path = temp_config(
+            "# top\r\n# about provider\r\nmodel_provider = 'old' # why\r\nmodel_provider_extra = 1\r\n\r\n[profiles.a]\r\nmodel_provider = \"nested\"\r\n",
+        );
+        set_root_provider(&path, "new \"quoted\"").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .replace("'new \"quoted\"'", "<value>")
+                .replace("\"new \\\"quoted\\\"\"", "<value>"),
+            "# top\r\n# about provider\r\nmodel_provider = <value> # why\r\nmodel_provider_extra = 1\r\n\r\n[profiles.a]\r\nmodel_provider = \"nested\"\r\n"
+        );
+        assert_eq!(read_current_provider(&path), ("new \"quoted\"".to_string(), false));
+    }
+
+    #[test]
+    fn set_root_provider_adds_a_missing_key_at_the_root() {
+        let path = temp_config("[profiles.a]\nmodel_provider = \"nested\"\n");
+        set_root_provider(&path, "new").unwrap();
+        let table = fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap();
+        assert_eq!(table["model_provider"].as_str(), Some("new"));
+        assert_eq!(table["profiles"]["a"]["model_provider"].as_str(), Some("nested"));
+
+        let missing = path.with_file_name("missing.toml");
+        set_root_provider(&missing, "new").unwrap();
+        assert_eq!(read_current_provider(&missing).0, "new");
+    }
+
+    #[test]
+    fn set_root_provider_refuses_unreadable_and_invalid_files() {
+        let invalid = "model_provider = \"old\"\n[broken\n";
+        let path = temp_config(invalid);
+        assert!(set_root_provider(&path, "new").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+        // Not valid UTF-8: must not be treated as an empty file.
+        let not_utf8: &[u8] = b"\xff\xfe\x00";
+        fs::write(&path, not_utf8).unwrap();
+        assert!(set_root_provider(&path, "new").is_err());
+        assert_eq!(fs::read(&path).unwrap().as_slice(), not_utf8);
     }
 
     #[test]

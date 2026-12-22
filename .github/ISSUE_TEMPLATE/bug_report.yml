@@ -1,0 +1,96 @@
+name: Bug 反馈 / Bug report
+description: 功能异常、显示错误或崩溃 / Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ⚠️ **Issue 是公开的。** 会话文件常含 API Key、令牌、源代码和私人对话，请不要粘贴会话原文或上传会话文件；截图和日志请先打码。
+        Issues are public. Do not paste API keys, tokens or session content, and redact screenshots and logs.
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / What happened
+      description: 实际发生了什么，你期望的是什么。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 看到……
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: 数据源 / Source
+      multiple: true
+      options:
+        - Claude Code
+        - Codex CLI
+        - Grok CLI
+        - Oh My Pi
+        - Gemini CLI
+        - Antigravity
+        - 与数据源无关 / Not source-specific
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 平台 / Platform
+      options:
+        - Windows
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: 安装方式 / Installation
+      options:
+        - Windows .exe 安装版 / NSIS installer
+        - Windows .msi 安装版 / MSI installer
+        - Windows 便携版 / Portable zip
+        - macOS .dmg
+        - Linux .deb
+        - Linux .rpm
+        - Linux AppImage
+        - Web 服务器（二进制） / Web server binary
+        - Web 服务器（Docker） / Web server in Docker
+        - 源码构建 / Built from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本 / App version
+      description: 在「设置」中查看。Is it still there in the latest release?
+      placeholder: 3.8.1
+    validations:
+      required: true
+  - type: input
+    id: cli-version
+    attributes:
+      label: CLI 版本 / CLI version
+      description: 会话解析、恢复或续聊问题请填写，例如 `claude --version` 的输出。
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错信息或截图 / Errors or screenshots
+      description: 请先删除密钥、令牌、用户名和会话内容。
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 提交前确认 / Before submitting
+      options:
+        - label: 内容中没有密钥、令牌或会话隐私 / No secrets or private session content is included
+          required: true
+        - label: 已搜索现有 Issue，没有相同问题 / I searched existing issues
+          required: true

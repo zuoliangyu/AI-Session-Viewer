@@ -51,9 +51,11 @@ pub struct SessionMeta {
 
 // ── Locations ──
 
-/// `~/.gemini` (or `$GEMINI_CLI_HOME/.gemini`), shared with Antigravity.
+/// `~/.gemini` (or `$GEMINI_CLI_HOME/.gemini`), shared with Antigravity. An
+/// empty variable counts as unset.
 pub(crate) fn gemini_home() -> Option<PathBuf> {
     std::env::var_os("GEMINI_CLI_HOME")
+        .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(dirs::home_dir)
         .map(|home| home.join(".gemini"))
@@ -92,6 +94,15 @@ pub(crate) fn session_files() -> Vec<PathBuf> {
                     && path.with_extension("jsonl").is_file())
         })
         .collect()
+}
+
+/// `path` and the legacy `.json` that [`session_files`] hides behind it.
+pub(crate) fn session_copies(path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_path_buf()];
+    if path.extension().is_some_and(|ext| ext == "jsonl") {
+        files.extend(Some(path.with_extension("json")).filter(|legacy| legacy.is_file()));
+    }
+    files
 }
 
 fn project_id_of(path: &Path) -> Option<String> {
@@ -202,7 +213,31 @@ fn is_injected_context(text: &str) -> bool {
 
 struct ParsedSession {
     header: Map<String, Value>,
+    /// The conversation as it stands, after rewinds and checkpoints.
     records: Vec<Value>,
+    /// Every reply with token usage that ever appeared, latest version per
+    /// message id. A rewind drops a reply from the conversation, but it has
+    /// been paid for already.
+    billed: Vec<Value>,
+}
+
+/// Keep `record` in `billed` when it carries usage. Records without an id
+/// (possible in old files) are identified by their content, so a checkpoint
+/// repeating them does not bill them twice.
+fn push_billed(billed: &mut Vec<Value>, index_by_key: &mut HashMap<String, usize>, record: &Value) {
+    if record.get("type").and_then(Value::as_str) != Some("gemini")
+        || !record.get("tokens").is_some_and(Value::is_object)
+    {
+        return;
+    }
+    let key = string_field(record, "id").unwrap_or_else(|| record.to_string());
+    match index_by_key.get(&key) {
+        Some(&index) => billed[index] = record.clone(),
+        None => {
+            index_by_key.insert(key, billed.len());
+            billed.push(record.clone());
+        }
+    }
 }
 
 fn push_record(records: &mut Vec<Value>, index_by_id: &mut HashMap<String, usize>, record: Value) {
@@ -219,6 +254,8 @@ fn push_record(records: &mut Vec<Value>, index_by_id: &mut HashMap<String, usize
 }
 
 fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
+    let mut billed = Vec::new();
+    let mut billed_index: HashMap<String, usize> = HashMap::new();
     let is_legacy = path.extension().and_then(|ext| ext.to_str()) == Some("json");
     if is_legacy {
         let content =
@@ -233,10 +270,11 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
         let mut index_by_id = HashMap::new();
         if let Some(Value::Array(messages)) = messages {
             for record in messages {
+                push_billed(&mut billed, &mut billed_index, &record);
                 push_record(&mut records, &mut index_by_id, record);
             }
         }
-        return Ok(ParsedSession { header, records });
+        return Ok(ParsedSession { header, records, billed });
     }
 
     let file = fs::File::open(path).map_err(|e| format!("Failed to open Gemini session: {e}"))?;
@@ -254,6 +292,7 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
                 records.clear();
                 index_by_id.clear();
                 for record in messages.as_array().into_iter().flatten() {
+                    push_billed(&mut billed, &mut billed_index, record);
                     push_record(&mut records, &mut index_by_id, record.clone());
                 }
             }
@@ -268,12 +307,14 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
             continue;
         }
         if row.contains_key("type") {
-            push_record(&mut records, &mut index_by_id, Value::Object(row));
+            let record = Value::Object(row);
+            push_billed(&mut billed, &mut billed_index, &record);
+            push_record(&mut records, &mut index_by_id, record);
         } else if row.contains_key("sessionId") {
             header.extend(row);
         }
     }
-    Ok(ParsedSession { header, records })
+    Ok(ParsedSession { header, records, billed })
 }
 
 fn string_field(record: &Value, key: &str) -> Option<String> {
@@ -446,7 +487,8 @@ pub(crate) fn parse_navigation_messages(path: &Path) -> Result<Vec<NavigationMes
     navigation_from(parse_all_messages(path))
 }
 
-/// Billing streams of every model reply (one per record id). Gemini reports
+/// Billing streams of every model reply (one per record id), including replies
+/// a rewind removed from the conversation. Gemini reports
 /// `input` = promptTokenCount *including* `cached`, and bills `thoughts` at the
 /// output rate; `tool` (toolUsePromptTokenCount) is billed as prompt input.
 /// `total` = input + output + thoughts + tool.
@@ -457,12 +499,20 @@ pub(crate) fn transcript_usage(
 
     let parsed = parse_session_file(path)?;
     let number = |tokens: &Value, key: &str| tokens.get(key).and_then(Value::as_u64).unwrap_or(0);
-    Ok(parsed
+    // The message a request links to; rewound replies are no longer shown.
+    let shown_ids: HashMap<String, String> = parsed
         .records
         .iter()
         .enumerate()
-        .filter(|(_, record)| record.get("type").and_then(Value::as_str) == Some("gemini"))
-        .filter_map(|(index, record)| {
+        .map(|(index, record)| {
+            let key = string_field(record, "id").unwrap_or_else(|| record.to_string());
+            (key, record_id(index, record))
+        })
+        .collect();
+    Ok(parsed
+        .billed
+        .iter()
+        .filter_map(|record| {
             let usage = record.get("tokens")?;
             let input = number(usage, "input");
             let cached = number(usage, "cached").min(input);
@@ -475,7 +525,9 @@ pub(crate) fn transcript_usage(
             };
             (tokens.prompt_tokens() + tokens.output > 0).then(|| {
                 crate::transcript_stats::TranscriptUsage {
-                    message_uuid: Some(record_id(index, record)),
+                    message_uuid: string_field(record, "id")
+                        .or_else(|| Some(record.to_string()))
+                        .and_then(|key| shown_ids.get(&key).cloned()),
                     timestamp: string_field(record, "timestamp").unwrap_or_default(),
                     model: string_field(record, "model").unwrap_or_else(|| "unknown".to_string()),
                     tokens,
@@ -565,6 +617,7 @@ fn session_entry(path: &Path, roots: &HashMap<String, Option<String>>) -> Option
         alias: None,
         tags: None,
         status: status_for(message_count),
+        ..Default::default()
     })
 }
 
@@ -578,7 +631,7 @@ fn sessions_cache() -> &'static Mutex<SessionSnapshot> {
     CACHE.get_or_init(|| Mutex::new(SessionSnapshot::default()))
 }
 
-fn load_all_sessions() -> Vec<SessionIndexEntry> {
+pub(crate) fn load_all_sessions() -> Vec<SessionIndexEntry> {
     let files = session_files();
     let registry = project_registry();
     let roots: HashMap<String, Option<String>> = files
@@ -664,7 +717,7 @@ pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, S
         .unwrap_or_else(|| project_id.to_string());
     let sessions = sessions
         .into_iter()
-        .map(|session| (vec![PathBuf::from(&session.file_path)], session.session_id))
+        .map(|session| (session_copies(Path::new(&session.file_path)), session.session_id))
         .collect();
     let result = recycle_project_group(SOURCE, project_id, project_name, sessions);
     invalidate_sessions_cache();
@@ -736,6 +789,39 @@ mod tests {
         let meta = extract_session_meta(&path).unwrap();
         assert_eq!(meta.id, "s1");
         assert_eq!(meta.project_id, "proj");
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn rewound_replies_leave_the_conversation_but_stay_billed() {
+        let reply = |id: &str, output: u64| {
+            serde_json::json!({"id":id,"timestamp":"t","type":"gemini","content":id,"model":"m","tokens":{"input":1,"output":output}})
+        };
+        let user = |id: &str| serde_json::json!({"id":id,"timestamp":"t","type":"user","content":id});
+        let rows = [
+            serde_json::json!({"sessionId":"s1","kind":"main"}),
+            user("u1"),
+            reply("g1", 10),
+            user("u2"),
+            reply("g2", 19),
+            // The same reply again with its final numbers replaces the first.
+            reply("g2", 20),
+            serde_json::json!({"$rewindTo":"u2"}),
+            user("u3"),
+            reply("g3", 30),
+            // A checkpoint repeating the current log bills nothing twice.
+            serde_json::json!({"$set":{"messages":[user("u1"), reply("g1", 10), user("u3"), reply("g3", 30)]}}),
+        ];
+        let content = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let path = temp_file("session-rewind.jsonl", &content);
+
+        assert_eq!(parse_all_messages(&path).unwrap().len(), 4);
+        let usage = transcript_usage(&path).unwrap();
+        let billed: Vec<_> = usage
+            .iter()
+            .map(|usage| (usage.message_uuid.as_deref(), usage.tokens.output))
+            .collect();
+        assert_eq!(billed, [(Some("g1"), 10), (None, 20), (Some("g3"), 30)]);
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap()).unwrap();
     }
 

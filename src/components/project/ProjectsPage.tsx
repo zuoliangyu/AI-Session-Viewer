@@ -1,18 +1,13 @@
 import { t, getDateLocale } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useAppStore } from "../../stores/appStore";
 import type { ProjectEntry } from "../../types";
 import {
-  FolderOpen,
-  FolderClock,
-  Clock,
-  Hash,
+  FolderGit2,
   Tag,
-  MoreHorizontal,
-  AlertCircle,
   CheckSquare,
   X,
   Trash2,
@@ -22,15 +17,31 @@ import {
 import { formatDistanceToNow } from "date-fns";
 
 import { ProjectActionsMenu } from "./ProjectActionsMenu";
-import { DeleteProjectDialog } from "./DeleteProjectDialog";
+import { ProjectCard, RepositoryCard, WorktreeSummary } from "./ProjectCard";
+import { CleanConfigOption, DeleteProjectDialog, projectDeleteScope } from "./DeleteProjectDialog";
 import { ScanProgressView } from "../common/ScanProgressView";
 import { collapseDirectBuckets, DIRECT_GROUP_ID } from "../../utils/directChat";
+import { errorText } from "../../utils/errors";
 import { useShallow } from "zustand/react/shallow";
-import { EmptyState } from "../common/StateViews";
+import { EmptyState, ErrorState, RefreshErrorNotice } from "../common/StateViews";
 import { PageHeader } from "../common/PageHeader";
 import { EscapeToClose } from "../common/EscapeToClose";
 import { TagLoadError } from "../common/TagLoadError";
 import { sourceSupportsDelete, type SessionSource } from "../layout/sourceOptions";
+import { useWorktreeGrouping } from "../../hooks/useWorktreeGrouping";
+import {
+  buildProjectRows,
+  groupWorktrees,
+  hasSelectedWorktree,
+  projectName,
+  repositoryName,
+  toggleGroupSelection,
+  type ProjectListItem,
+  type WorktreeGroup,
+} from "../../services/projectGroups";
+
+/** Opened groups, kept while the user visits a project and comes back. */
+let openedGroups: ReadonlySet<string> = new Set();
 
 /** Empty project list hint per source (functions so the active language is used). */
 const EMPTY_PROJECTS_TEXT: Record<SessionSource, () => string> = {
@@ -50,15 +61,17 @@ export function ProjectsPage() {
     projects,
     loadProjects,
     projectsLoading,
+    projectsError,
     refreshInBackground,
     crossProjectTags,
     globalTagFilter,
     loadCrossProjectTags,
     setGlobalTagFilter,
     deleteProject,
+    setProjectDeleteNotice,
     setProjectAlias,
   } = useAppStore(
-    useShallow((state) => ({ source: state.source, projects: state.projects, loadProjects: state.loadProjects, projectsLoading: state.projectsLoading, refreshInBackground: state.refreshInBackground, crossProjectTags: state.crossProjectTags, globalTagFilter: state.globalTagFilter, loadCrossProjectTags: state.loadCrossProjectTags, setGlobalTagFilter: state.setGlobalTagFilter, deleteProject: state.deleteProject, setProjectAlias: state.setProjectAlias })),
+    useShallow((state) => ({ source: state.source, projects: state.projects, loadProjects: state.loadProjects, projectsLoading: state.projectsLoading, projectsError: state.projectsError, refreshInBackground: state.refreshInBackground, crossProjectTags: state.crossProjectTags, globalTagFilter: state.globalTagFilter, loadCrossProjectTags: state.loadCrossProjectTags, setGlobalTagFilter: state.setGlobalTagFilter, deleteProject: state.deleteProject, setProjectDeleteNotice: state.setProjectDeleteNotice, setProjectAlias: state.setProjectAlias })),
   );
 
   // ⋯ 操作菜单状态
@@ -82,6 +95,7 @@ export function ProjectsPage() {
   const [batchBusy, setBatchBusy] = useState(false);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
   const [batchWithCcConfig, setBatchWithCcConfig] = useState(false);
+  const [batchResult, setBatchResult] = useState<{ deleted: number; failures: { id: string; name: string; reason: string }[] } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   const handleRefresh = async () => {
@@ -121,14 +135,14 @@ export function ProjectsPage() {
 
   // Deduplicated sorted list of all tags across projects
   const allGlobalTags = useMemo(() => {
-    const tagSet = new Set<string>();
+    const tagSet = new Set<string>(globalTagFilter); // a selected tag may be gone; it must stay removable
     for (const tags of Object.values(crossProjectTags)) {
       for (const tag of tags) {
         tagSet.add(tag);
       }
     }
     return Array.from(tagSet).sort();
-  }, [crossProjectTags]);
+  }, [crossProjectTags, globalTagFilter]);
 
   const toggleGlobalTag = (tag: string) => {
     if (globalTagFilter.includes(tag)) {
@@ -138,28 +152,26 @@ export function ProjectsPage() {
     }
   };
 
-  // Filter projects by global tag filter
-  const tagFilteredProjects =
-    globalTagFilter.length > 0
+  // Filter projects by global tag filter. Without one, Codex Desktop
+  // direct-chat date buckets are collapsed into one pinned aggregate card (the
+  // synthetic group carries no tags, and per-date buckets shouldn't surface
+  // tag-matched anyway).
+  const filteredProjects = useMemo(
+    () => globalTagFilter.length > 0
       ? projects.filter((p) => {
           const projectTags = crossProjectTags[p.id] || [];
-          return globalTagFilter.every((t) => projectTags.includes(t));
+          return globalTagFilter.every((tag) => projectTags.includes(tag));
         })
-      : projects;
-
-  // Collapse Codex Desktop direct-chat date buckets into one pinned aggregate
-  // card. Skip while a tag filter is active (the synthetic group carries no
-  // tags, and per-date buckets shouldn't surface tag-matched anyway).
-  const filteredProjects =
-    globalTagFilter.length > 0
-      ? tagFilteredProjects
-      : collapseDirectBuckets(tagFilteredProjects);
+      : collapseDirectBuckets(projects),
+    [projects, globalTagFilter, crossProjectTags, t],
+  );
 
   const emptyText = EMPTY_PROJECTS_TEXT[source]();
   // Antigravity is view-only: no project deletion, hence no batch-select mode.
   const canDelete = sourceSupportsDelete(source);
 
-  const selectedProjects = filteredProjects.filter((p) => selected.has(p.id));
+  const selectableProjects = filteredProjects.filter((p) => p.id !== DIRECT_GROUP_ID);
+  const selectedProjects = selectableProjects.filter((p) => selected.has(p.id));
 
   // 网格虚拟化：按容器宽度算列数（1~3），把项目分块成「行」，只渲染可见行。
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -178,18 +190,38 @@ export function ProjectsPage() {
     return () => ro.disconnect();
   }, [projectView]);
 
-  const rows = useMemo(() => {
-    const out: ProjectEntry[][] = [];
-    for (let i = 0; i < filteredProjects.length; i += cols) {
-      out.push(filteredProjects.slice(i, i + cols));
-    }
-    return out;
-  }, [filteredProjects, cols]);
+  const [grouped, setGrouped] = useWorktreeGrouping();
+  const hasWorktrees = projects.some((project) => project.worktreeOf);
+  const items = useMemo<ProjectListItem[]>(
+    () => grouped
+      ? groupWorktrees(filteredProjects, projects)
+      : filteredProjects.map((project) => ({ kind: "project", project })),
+    [grouped, filteredProjects, projects],
+  );
+  const [opened, setOpened] = useState(openedGroups);
+  const toggleOpened = (key: string) => {
+    const next = new Set(opened);
+    if (!next.delete(key)) next.add(key);
+    openedGroups = next;
+    setOpened(next);
+  };
+  // Matches of a filter and selected worktrees must not be folded away.
+  const mustStayOpen = useCallback(
+    (group: WorktreeGroup) => globalTagFilter.length > 0 || (selectMode && hasSelectedWorktree(selected, group)),
+    [globalTagFilter, selectMode, selected],
+  );
+  const isExpanded = useCallback(
+    (group: WorktreeGroup) => mustStayOpen(group) || opened.has(group.key),
+    [mustStayOpen, opened],
+  );
+  const rows = useMemo(() => buildProjectRows(items, cols, isExpanded), [items, cols, isExpanded]);
+  const getItemKey = useCallback((index: number) => rows[index]?.key ?? index, [rows]);
 
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => projectView === "list" ? 112 : 156,
+    getItemKey,
     overscan: 4,
   });
 
@@ -205,22 +237,80 @@ export function ProjectsPage() {
     return m;
   }, [filteredProjects, t]);
 
+  const closeBatchDelete = () => {
+    setBatchDeleteOpen(false);
+    setBatchWithCcConfig(false);
+    setBatchResult(null);
+  };
+
+  // Every project is tried. Failed ones stay selected, so confirming again
+  // retries just those.
   const handleBatchDelete = async () => {
     if (selectedProjects.length === 0) return;
     setBatchBusy(true);
+    setBatchResult(null);
     const level =
       source === "claude" && batchWithCcConfig ? "withCcConfig" : "sessionOnly";
-    try {
-      await Promise.all(selectedProjects.map((p) => deleteProject(p.id, level)));
+    const results = await Promise.allSettled(selectedProjects.map((p) => deleteProject(p.id, level)));
+    const failures = results.flatMap((result, index) => {
+      if (result.status === "fulfilled") return [];
+      const project = selectedProjects[index];
+      return [{ id: project.id, name: project.alias ?? project.shortName, reason: errorText(result.reason) }];
+    });
+    setBatchBusy(false);
+    const deleted = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    if (deleted.length > 0) setProjectDeleteNotice({ results: deleted, withCleanup: level === "withCcConfig" });
+    if (failures.length === 0) {
       exitSelectMode();
-    } catch (err) {
-      console.error("Failed to batch delete projects:", err);
-    } finally {
-      setBatchBusy(false);
-      setBatchDeleteOpen(false);
-      setBatchWithCcConfig(false);
+      closeBatchDelete();
+      return;
     }
+    console.error("Failed to batch delete projects:", failures);
+    setSelected(new Set(failures.map(({ id }) => id)));
+    setBatchResult({ deleted: results.length - failures.length, failures });
   };
+
+  const openProject = (project: ProjectEntry) => {
+    if (selectMode) toggleSelected(project.id);
+    else navigate(project.id === DIRECT_GROUP_ID ? "/direct-chat" : `/projects/${encodeURIComponent(project.id)}`);
+  };
+
+  const renderProject = (project: ProjectEntry, group?: WorktreeGroup) => (
+    <ProjectCard
+      key={project.id}
+      project={project}
+      tags={crossProjectTags[project.id]}
+      modified={lastModifiedMap.get(project.id)}
+      selectMode={selectMode}
+      selected={selected.has(project.id)}
+      onOpen={() => openProject(project)}
+      onToggleSelected={() => toggleSelected(project.id)}
+      onOpenMenu={(anchorRect) => setActionsMenu({ project, anchorRect })}
+      repository={!group && project.worktreeOf ? repositoryName(project.worktreeOf, projects) : undefined}
+    >
+      {group && group.main === project && <WorktreeSummary {...summaryProps(group)} />}
+    </ProjectCard>
+  );
+  const summaryProps = (group: WorktreeGroup) => ({
+    group,
+    modified: group.lastModified
+      ? formatDistanceToNow(new Date(group.lastModified), { addSuffix: true, locale: getDateLocale() })
+      : undefined,
+    expanded: isExpanded(group),
+    locked: mustStayOpen(group),
+    onToggle: () => toggleOpened(group.key),
+    selectMode,
+    selected,
+    onToggleGroup: () => setSelected((previous) => toggleGroupSelection(previous, group)),
+  });
+  const renderItem = (item: ProjectListItem) => {
+    if (item.kind === "project") return renderProject(item.project);
+    const { group } = item;
+    return group.main
+      ? renderProject(group.main, group)
+      : <RepositoryCard key={`group:${group.key}`} {...summaryProps(group)} />;
+  };
+  const selectedWorktrees = selectedProjects.filter((project) => project.worktreeOf).length;
 
   return (
     <>
@@ -232,6 +322,17 @@ export function ProjectsPage() {
         description={<>{filteredProjects.length} {t("个项目 · 选择项目查看会话")}</>}
         actions={<>
           <select aria-label={t("项目显示方式")} className="toolbar-button" value={projectView} onChange={(event) => { setProjectView(event.target.value); localStorage.setItem("projectLayout", event.target.value); }}><option value="list">{t("列表")}</option><option value="grid">{t("网格")}</option></select>
+          {hasWorktrees && (
+            <button
+              type="button"
+              aria-pressed={grouped}
+              onClick={() => setGrouped(!grouped)}
+              title={t("把同一仓库的 Git 工作树折叠在主仓库下，只影响显示")}
+              className={`toolbar-button ${grouped ? "border-primary/50 bg-primary/10 text-foreground" : ""}`}
+            >
+              <FolderGit2 className="w-3.5 h-3.5" />
+              {t("按仓库归组")}</button>
+          )}
           <button
             onClick={handleRefresh}
             disabled={refreshing || projectsLoading || selectMode}
@@ -260,6 +361,9 @@ export function ProjectsPage() {
 
       {/* Global tag filter bar */}
       <TagLoadError />
+      {projectsError && projects.length > 0 && (
+        <RefreshErrorNotice className="mb-3" message={projectsError} retrying={projectsLoading} onRetry={() => void loadProjects()} />
+      )}
       {allGlobalTags.length > 0 && (
         <details className="workspace-filter"><summary>{t("标签筛选")}{globalTagFilter.length > 0 ? t(" · 已选 ") + globalTagFilter.length : ""}</summary>
         <div className="flex flex-wrap items-center gap-2">
@@ -291,8 +395,10 @@ export function ProjectsPage() {
 
       {/* 项目网格（行分块虚拟化滚动容器） */}
       <div ref={scrollRef} className={"workspace-list-body " + (projectView === "list" ? "project-list-view" : "")}>
-      {projectsLoading ? (
+      {projectsLoading && projects.length === 0 ? (
         <ScanProgressView label={t("加载项目列表")} />
+      ) : projectsError && projects.length === 0 ? (
+        <ErrorState title={t("项目列表加载失败")} message={projectsError} onRetry={() => void loadProjects()} />
       ) : filteredProjects.length === 0 ? (
         <EmptyState
           title={globalTagFilter.length > 0 ? t("没有匹配筛选条件的项目。") : emptyText}
@@ -301,7 +407,7 @@ export function ProjectsPage() {
         <div style={{ height: rowVirtualizer.getTotalSize(), position: "relative", width: "100%" }}>
           {rowVirtualizer.getVirtualItems().map((virtualRow) => (
             <div
-              key={virtualRow.index}
+              key={virtualRow.key}
               data-index={virtualRow.index}
               ref={rowVirtualizer.measureElement}
               style={{
@@ -313,131 +419,26 @@ export function ProjectsPage() {
                 paddingBottom: "0.75rem",
               }}
             >
-              <div className="grid gap-3" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
-                {rows[virtualRow.index].map((project) => (
-            <div
-              key={project.id}
-              role="button"
-              tabIndex={0}
-              onClick={() => {
-                if (selectMode) {
-                  toggleSelected(project.id);
-                  return;
+              {(() => {
+                const row = rows[virtualRow.index];
+                const style = { gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` };
+                if (row.kind === "items") {
+                  return <div className="grid gap-3" style={style}>{row.items.map(renderItem)}</div>;
                 }
-                if (project.id === DIRECT_GROUP_ID) {
-                  navigate("/direct-chat");
-                  return;
-                }
-                navigate(`/projects/${encodeURIComponent(project.id)}`);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  if (selectMode) {
-                    toggleSelected(project.id);
-                  } else if (project.id === DIRECT_GROUP_ID) {
-                    navigate("/direct-chat");
-                  } else {
-                    navigate(`/projects/${encodeURIComponent(project.id)}`);
-                  }
-                }
-              }}
-              className={`project-card relative bg-card border rounded-lg p-3 text-left hover:border-primary/50 hover:bg-accent/30 transition-colors group cursor-pointer ${
-                selected.has(project.id) ? "border-primary bg-primary/5" : "border-border"
-              }`}
-            >
-              {/* 多选 checkbox（CSS 显隐，避免切换模式时整列表挂卸） */}
-              <input
-                type="checkbox"
-                checked={selected.has(project.id)}
-                onChange={() => toggleSelected(project.id)}
-                onClick={(e) => e.stopPropagation()}
-                className={`absolute top-2 right-2 accent-primary w-4 h-4 ${
-                  selectMode && project.id !== DIRECT_GROUP_ID ? "" : "hidden"
-                }`}
-              />
-              {/* ⋯ 操作按钮（聚合卡不显示——它不是真项目，不能删/改名） */}
-              {project.id !== DIRECT_GROUP_ID && (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setActionsMenu({ project, anchorRect: e.currentTarget.getBoundingClientRect() });
-                  }}
-                  className={`absolute top-2 right-2 p-1.5 rounded transition-opacity text-muted-foreground hover:bg-accent/50 ${
-                    selectMode ? "hidden" : "opacity-0 group-hover:opacity-100"
-                  }`}
-                  title={t("操作")}
-                >
-                  <MoreHorizontal className="w-3.5 h-3.5" />
-                </button>
-              )}
-              <div className="project-card-content flex items-start gap-3">
-                {project.isVirtual ? (
-                  <FolderClock className="w-5 h-5 text-muted-foreground mt-0.5 shrink-0" />
-                ) : (
-                  <FolderOpen className="w-5 h-5 text-primary mt-0.5 shrink-0" />
-                )}
-                <div className="project-card-details min-w-0 flex-1">
-                  <h3 className="font-medium text-foreground truncate">
-                    {project.alias ?? project.shortName}
-                  </h3>
-                  {project.alias && (
-                    <p className="text-[10px] text-muted-foreground/60 truncate">
-                      {project.shortName}
-                    </p>
-                  )}
-                  <p
-                    className={`text-xs truncate mt-1 ${
-                      project.isVirtual
-                        ? "text-muted-foreground italic"
-                        : project.pathExists === false
-                          ? "text-warning"
-                          : "text-muted-foreground"
-                    }`}
-                    title={
-                      project.isVirtual
-                        ? t("{{v0}}（按日期合成的虚拟项目）", { v0: project.displayPath })
-                        : project.displayPath + (project.pathExists === false ? t(" (路径不存在，解码可能不准确)") : "")
-                    }
-                  >
-                    {project.displayPath}
-                    {!project.isVirtual && project.pathExists === false && (
-                      <AlertCircle className="w-3 h-3 inline ml-1 -mt-0.5" />
+                return (
+                  <div role="group" aria-label={t("{{name}} 的工作树", { name: row.group.title })} className="ml-2 border-l-2 border-primary/30 pl-3">
+                    {row.first && (
+                      <p className="mb-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+                        <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{t("{{name}} 的工作树", { name: row.group.title })}</span>
+                      </p>
                     )}
-                  </p>
-                  {/* Project tags */}
-                  {crossProjectTags[project.id] && crossProjectTags[project.id].length > 0 && (
-                    <div className="project-card-tags flex items-center gap-1.5 mt-2 flex-wrap">
-                      {crossProjectTags[project.id].map((tag) => (
-                        <span
-                          key={tag}
-                          className="inline-block px-2 py-0.5 text-xs rounded-full bg-primary/15 text-primary"
-                        >
-                          {tag}
-                        </span>
-                      ))}
+                    <div className="grid gap-3" style={style}>
+                      {row.projects.map((project) => renderProject(project, row.group))}
                     </div>
-                  )}
-                  <div className="project-card-meta flex items-center gap-4 mt-2 text-xs text-muted-foreground">
-                    <span className="flex items-center gap-1">
-                      <Hash className="w-3 h-3" />
-                      {project.sessionCount} {t("个会话")}</span>
-                    {project.lastModified && (
-                      <span className="flex items-center gap-1">
-                        <Clock className="w-3 h-3" />
-                        {lastModifiedMap.get(project.id)}
-                      </span>
-                    )}
-                  {project.modelProvider && (
-                    <span className="inline-block text-xs px-2 py-0.5 bg-muted rounded">
-                      {project.modelProvider}
-                    </span>
-                  )}
                   </div>
-                </div>
-              </div>
-            </div>
-                ))}
-              </div>
+                );
+              })()}
             </div>
           ))}
         </div>
@@ -466,8 +467,10 @@ export function ProjectsPage() {
       <DeleteProjectDialog
         project={deleteTarget}
         source={source}
+        worktreeCount={projects.filter((project) => project.worktreeOf === deleteTarget.displayPath).length}
         onConfirm={async (level) => {
-          await deleteProject(deleteTarget.id, level);
+          const result = await deleteProject(deleteTarget.id, level);
+          setProjectDeleteNotice({ results: [result], withCleanup: level === "withCcConfig" });
           setDeleteTarget(null);
           navigate("/projects");
         }}
@@ -490,12 +493,6 @@ export function ProjectsPage() {
             placeholder={renameTarget.shortName}
             autoFocus
             className="w-full bg-muted border border-border rounded px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setRenameTarget(null);
-                setRenameError(null);
-              }
-            }}
           />
           {renameError && (
             <p className="text-xs text-destructive mt-1">{renameError}</p>
@@ -558,17 +555,20 @@ export function ProjectsPage() {
       <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 bg-card border border-border rounded-xl shadow-lg px-4 py-2.5">
         <button
           onClick={() => {
-            if (selectedProjects.length === filteredProjects.length) {
+            if (selectedProjects.length === selectableProjects.length) {
               setSelected(new Set());
             } else {
-              setSelected(new Set(filteredProjects.map((p) => p.id)));
+              setSelected(new Set(selectableProjects.map((p) => p.id)));
             }
           }}
           className="text-xs text-muted-foreground hover:text-foreground transition-colors"
         >
-          {selectedProjects.length === filteredProjects.length ? t("取消全选") : t("全选")}
+          {selectedProjects.length === selectableProjects.length ? t("取消全选") : t("全选")}
         </button>
-        <span className="text-sm text-foreground">{t("已选")}{selectedProjects.length}</span>
+        <span className="text-sm text-foreground">
+          {t("已选")}{selectedProjects.length}
+          {selectedWorktrees > 0 && <span className="text-muted-foreground">{t("（含 {{n}} 个工作树）", { n: selectedWorktrees })}</span>}
+        </span>
         <button
           onClick={() => setBatchDeleteOpen(true)}
           disabled={batchBusy || selectedProjects.length === 0}
@@ -586,45 +586,63 @@ export function ProjectsPage() {
 
     {/* 批量删除项目确认 */}
     {batchDeleteOpen && (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" role="dialog" aria-modal="true">
-        <EscapeToClose onClose={() => { setBatchDeleteOpen(false); setBatchWithCcConfig(false); }} disabled={batchBusy} />
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" role="dialog" aria-modal="true" aria-label={t("批量删除工程")}>
+        <EscapeToClose onClose={closeBatchDelete} disabled={batchBusy} />
         <div className="bg-card border border-border rounded-lg p-6 max-w-sm w-full mx-4 shadow-lg">
           <h3 className="text-lg font-semibold mb-2">{t("批量删除工程")}</h3>
-          <p className="text-sm text-muted-foreground mb-4">
-            {t("将删除选中的{{v0}} 个工程的会话记录（移入回收站，可在回收站还原）。", { v0: selectedProjects.length })}</p>
+          <p className="text-sm text-muted-foreground mb-3">
+            {t("将删除选中的 {{n}} 个工程。", { n: selectedProjects.length })}{projectDeleteScope(source)}</p>
+          <p className="mb-1 text-xs text-foreground">
+            {selectedWorktrees > 0
+              ? t("将删除以下工程（其中 {{n}} 个是工作树）：", { n: selectedWorktrees })
+              : t("将删除以下工程：")}</p>
+          <ul tabIndex={0} aria-label={t("将删除以下工程：")} className="mb-4 max-h-48 space-y-1.5 overflow-y-auto rounded-md border border-border p-2 text-xs">
+            {selectedProjects.map((project) => (
+              <li key={project.id}>
+                <span className="font-medium text-foreground">{projectName(project)}</span>
+                <span className="text-muted-foreground">
+                  {" · "}{project.sessionCount} {t("个会话")}
+                  {project.worktreeOf && ` · ${t("{{name}} 的工作树", { name: repositoryName(project.worktreeOf, projects) })}`}
+                </span>
+                <span className="block break-all text-muted-foreground">{project.displayPath}</span>
+              </li>
+            ))}
+          </ul>
+
+          {batchResult && (
+            <div role="alert" className="mb-4 rounded-md border border-destructive/30 bg-destructive/5 p-3 text-xs">
+              <p className="text-destructive">
+                {t("已删除 {{deleted}} 个，{{failed}} 个失败并保持选中，可重试。", { deleted: batchResult.deleted, failed: batchResult.failures.length })}</p>
+              <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+                {batchResult.failures.map(({ id, name, reason }) => (
+                  <li key={id} className="break-words">
+                    <span className="font-medium text-foreground">{name}</span>
+                    <span className="block text-muted-foreground">{reason}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {source === "claude" && (
-            <label className="flex items-start gap-2 cursor-pointer mb-4 group">
-              <input
-                type="checkbox"
-                checked={batchWithCcConfig}
-                onChange={(e) => setBatchWithCcConfig(e.target.checked)}
-                disabled={batchBusy}
-                className="mt-0.5 accent-destructive"
-              />
-              <span className="text-xs text-muted-foreground leading-relaxed">
-                {t("同时清理 Claude Code 项目配置")}{batchWithCcConfig && (
-                  <span className="block mt-1 text-warning">
-                    {t("将从 ~/.claude.json 移除这些项目配置")}</span>
-                )}
-              </span>
-            </label>
+            <CleanConfigOption checked={batchWithCcConfig} disabled={batchBusy} onChange={setBatchWithCcConfig} />
           )}
 
           <div className="flex justify-end gap-2">
             <button
-              onClick={() => { setBatchDeleteOpen(false); setBatchWithCcConfig(false); }}
+              autoFocus
+              onClick={closeBatchDelete}
               disabled={batchBusy}
               className="px-4 py-2 text-sm rounded-md border border-border hover:bg-accent transition-colors"
             >
               {t("取消")}</button>
             <button
               onClick={handleBatchDelete}
-              disabled={batchBusy}
+              disabled={batchBusy || selectedProjects.length === 0}
               className="px-4 py-2 text-sm rounded-md bg-destructive text-destructive-foreground hover:bg-destructive/90 transition-colors flex items-center gap-1.5 disabled:opacity-50"
             >
               {batchBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              {batchBusy ? t("删除中...") : t("删除")}
+              {batchBusy ? t("删除中...") : batchResult ? t("重试") : t("删除")}
             </button>
           </div>
         </div>

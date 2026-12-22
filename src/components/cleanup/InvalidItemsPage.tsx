@@ -18,6 +18,7 @@ import { api } from "../../services/api";
 import { useAppStore } from "../../stores/appStore";
 import type { ProjectEntry, SessionIndexEntry } from "../../types";
 import { formatDateTime } from "../../utils/dateTime";
+import { errorText } from "../../utils/errors";
 import { useShallow } from "zustand/react/shallow";
 import { EscapeToClose } from "../common/EscapeToClose";
 import { sourceSupportsDelete } from "../layout/sourceOptions";
@@ -122,6 +123,7 @@ export function InvalidItemsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [deleteFailures, setDeleteFailures] = useState<{ name: string; reason: string }[]>([]);
   const [scanProgress, setScanProgress] = useState<ScanProgress>({
     total: 0,
     completed: 0,
@@ -155,6 +157,7 @@ export function InvalidItemsPage() {
     }
     setLoadError(null);
     setActionError(null);
+    setDeleteFailures([]);
     setScanProgress({ total: 0, completed: 0, failed: 0 });
     // 重扫时直接清掉旧选择；in-flight 选项的 file path 可能已经失效。
     setSelectedKeys(new Set());
@@ -199,7 +202,10 @@ export function InvalidItemsPage() {
       let invalidSessions: SessionIndexEntry[] = [];
       let scanFailed = false;
       try {
-        invalidSessions = await api.getInvalidSessions(source, project.id);
+        // Sessions whose messages are still being counted are not known to be empty.
+        invalidSessions = (await api.getInvalidSessions(source, project.id)).filter(
+          (session) => session.status === "corrupt" || !session.messageCountPending,
+        );
       } catch (e) {
         scanFailed = true;
         console.error(
@@ -407,29 +413,51 @@ export function InvalidItemsPage() {
             session.filePath,
             source,
             projectId,
-            session.sessionId || undefined
+            session.sessionId || undefined,
+            // Listed as empty: refuse it if messages were added meanwhile.
+            session.status === "corrupt" ? undefined : true
           )
         )
       );
 
+      const failures = [
+        ...projectResults.map((result, index) => ({
+          result,
+          name: projectTargets[index].project.alias ?? projectTargets[index].project.shortName,
+        })),
+        ...sessionResults.map((result, index) => ({
+          result,
+          name: getSessionTitle(selectedSessions[index].session),
+        })),
+      ].flatMap(({ result, name }) =>
+        result.status === "rejected" ? [{ name, reason: errorText(result.reason) }] : [],
+      );
       const failedProjectCount = projectResults.filter(
         (result) => result.status === "rejected"
       ).length;
-      const failedSessionCount = sessionResults.filter(
-        (result) => result.status === "rejected"
-      ).length;
+      const failedSessionCount = failures.length - failedProjectCount;
 
-      await loadProjects();
-      await reload();
+      // A refused session was listed from an outdated scan. Read its project
+      // again, so it leaves this page once it is known to have messages.
+      const refusedProjects = new Set(
+        selectedSessions
+          .filter((_, index) => sessionResults[index].status === "rejected")
+          .map(({ projectId }) => projectId),
+      );
+      await Promise.allSettled(
+        [...refusedProjects].map((projectId) => api.refreshSessionsCache(source, projectId)),
+      );
 
-      if (failedProjectCount > 0 || failedSessionCount > 0) {
+      // The result is shown on the page; the lists reload behind it.
+      setConfirmDeleteOpen(false);
+      const reloading = reload();
+      if (failures.length > 0) {
         setActionError(
-          t("已删除 {{v0}} 个项目、{{v1}} 个会话，仍有 {{v2}} 项删除失败。", { v0: projectTargets.length - failedProjectCount, v1: selectedSessions.length - failedSessionCount, v2: failedProjectCount + failedSessionCount })
+          t("已删除 {{v0}} 个项目、{{v1}} 个会话，仍有 {{v2}} 项删除失败。", { v0: projectTargets.length - failedProjectCount, v1: selectedSessions.length - failedSessionCount, v2: failures.length })
         );
-      } else {
-        setConfirmDeleteOpen(false);
-        setSelectedKeys(new Set());
+        setDeleteFailures(failures);
       }
+      await Promise.all([loadProjects(), reloading]);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -570,9 +598,21 @@ export function InvalidItemsPage() {
             </div>
           )}
           {actionError && (
-            <div className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
+            <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
-              <span>{actionError}</span>
+              <div className="min-w-0">
+                <span>{actionError}</span>
+                {deleteFailures.length > 0 && (
+                  <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto text-xs">
+                    {deleteFailures.map(({ name, reason }, index) => (
+                      <li key={index} className="break-words">
+                        <span className="font-medium">{name}</span>
+                        <span className="block text-muted-foreground">{reason}</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -589,7 +629,7 @@ export function InvalidItemsPage() {
           <div className="flex items-start gap-2 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-sm text-warning">
             <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
             <span>
-              {t("当前数据源为 `codex`，项目删除后端暂不支持。此页仅可清理无效会话，不能删除无效项目索引。")}</span>
+              {t("此页只清理 Codex 的无效会话。要删除整个项目，请到项目列表操作。")}</span>
           </div>
         )}
         {scanWarning && (
@@ -764,7 +804,7 @@ export function InvalidItemsPage() {
                         </button>
                       ) : (
                         <span className="text-xs px-2.5 py-1 rounded-md border border-border text-muted-foreground/70">
-                          {t("`codex` 下项目删除不可用")}</span>
+                          {t("请到项目列表删除")}</span>
                       )
                     )}
                     <button
@@ -807,9 +847,11 @@ export function InvalidItemsPage() {
                               {group.project.displayPath}
                             </p>
                             <p className="mt-1 text-xs text-muted-foreground">
-                              {canDeleteInvalidProjects
-                                ? t("删除后会移除该项目索引。当前页面默认使用项目删除接口的 `sessionOnly` 级别。")
-                                : t("`codex` 数据源当前不支持项目删除，无法在此页移除此项目索引。")}
+                              {!canDeleteInvalidProjects
+                                ? t("项目目录已不存在。要删除它的会话，请到项目列表操作。")
+                                : source === "claude"
+                                  ? t("删除会把整个项目目录移入回收站，包括全部会话、子代理记录、工具结果和 memory。")
+                                  : t("删除会把该项目的全部会话移入回收站。")}
                             </p>
                           </div>
                         </div>
@@ -917,12 +959,14 @@ export function InvalidItemsPage() {
               <h2 className="text-lg font-semibold text-foreground">{t("确认删除已选项")}</h2>
             </div>
             <p className="mt-3 text-sm text-muted-foreground">
-              {t("将删除{{v0}} 个项目和{{v1}} 个独立会话。 已选项目下的空/损坏会话会随项目一起移除，不会重复调用会话删除接口。", { v0: selectedProjects.length, v1: selectedSessions.length })}</p>
+              {t("将删除 {{projects}} 个项目和 {{sessions}} 个独立会话。删除项目会移走其中的全部会话，包括正常会话。", { projects: selectedProjects.length, sessions: selectedSessions.length })}</p>
             <div className="mt-4 rounded-lg bg-muted/50 px-4 py-3 text-sm text-muted-foreground space-y-1">
               <div>
-                {t("项目删除：")}{canDeleteInvalidProjects
-                  ? t("默认使用 `sessionOnly` 级别")
-                  : t("`codex` 数据源不支持项目删除")}
+                {t("项目删除：")}{!canDeleteInvalidProjects
+                  ? t("请到项目列表删除")
+                  : source === "claude"
+                    ? t("整个项目目录移入回收站，可还原")
+                    : t("会话移入回收站，可还原")}
               </div>
               <div>{t("会话删除：移入回收站")}</div>
               <div>{t("此操作请确认后继续。")}</div>

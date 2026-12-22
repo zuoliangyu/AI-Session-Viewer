@@ -5,6 +5,8 @@ import { X } from "lucide-react";
 import { useAppStore } from "../../stores/appStore";
 import { useShallow } from "zustand/react/shallow";
 import { EscapeToClose } from "../common/EscapeToClose";
+import { errorText } from "../../utils/errors";
+import { isImeKey } from "../../utils/keyboard";
 
 interface Props {
   sessionId: string;
@@ -24,6 +26,7 @@ export function SessionMetaEditor({
   const [tags, setTags] = useState<string[]>(currentTags || []);
   const [tagInput, setTagInput] = useState("");
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [selectedSuggestion, setSelectedSuggestion] = useState(-1);
   const tagInputRef = useRef<HTMLInputElement>(null);
@@ -64,6 +67,8 @@ export function SessionMetaEditor({
   };
 
   const handleTagKeyDown = (e: React.KeyboardEvent) => {
+    // These keys belong to the input method while it is composing a tag.
+    if (isImeKey(e.nativeEvent)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       if (selectedSuggestion >= 0 && selectedSuggestion < suggestions.length) {
@@ -87,17 +92,16 @@ export function SessionMetaEditor({
       setSelectedSuggestion((prev) =>
         prev > 0 ? prev - 1 : suggestions.length - 1
       );
-    } else if (e.key === "Escape") {
-      if (suggestions.length > 0) {
-        setSuggestions([]);
-      } else {
-        onClose();
-      }
+    } else if (e.key === "Escape" && suggestions.length > 0) {
+      // Only the list closes; without suggestions EscapeToClose closes the dialog.
+      e.stopPropagation();
+      setSuggestions([]);
     }
   };
 
   const handleSave = async () => {
     setSaving(true);
+    setSaveError(null);
     try {
       await updateSessionMeta(
         sessionId,
@@ -107,6 +111,7 @@ export function SessionMetaEditor({
       onClose();
     } catch (err) {
       console.error("Failed to save metadata:", err);
+      setSaveError(errorText(err));
     } finally {
       setSaving(false);
     }
@@ -194,6 +199,9 @@ export function SessionMetaEditor({
         </div>
 
         {/* Actions */}
+        {saveError && (
+          <p role="alert" className="mb-3 break-words text-xs text-destructive">{t("保存失败：{{message}}", { message: saveError })}</p>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}

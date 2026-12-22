@@ -27,11 +27,21 @@ ASV_HOST=0.0.0.0 ASV_PORT=8080 ASV_TOKEN=my-secret ./session-web
 | `--port` | `ASV_PORT` | `3000` |
 | `--token` | `ASV_TOKEN` | None; required for non-loopback hosts |
 | `--allow-no-auth` | `ASV_ALLOW_NO_AUTH` | Off; allow a non-loopback host without a token (unsafe) |
-| `--allowed-origins` | `ASV_ALLOWED_ORIGINS` | None; extra comma-separated origins allowed for CORS / WebSockets |
+| `--allowed-origins` | `ASV_ALLOWED_ORIGINS` | None; extra trusted page origins, comma separated, e.g. `https://asv.example.com`; without a token these are also accepted as server addresses |
 | `--allow-skip-permissions` | `ASV_ALLOW_SKIP_PERMISSIONS` | Off; let chat clients request `--dangerously-skip-permissions` |
 | `--allow-client-credentials` | `ASV_ALLOW_CLIENT_CREDENTIALS` | Off; let chat clients supply their own API key / base URL |
 
 When querying models through Web/remote nodes, a custom Base URL requires an explicit, non-empty API key. Leave both blank to use the server's CLI configuration. Server-discovered keys are never implicitly sent to a client-supplied endpoint. Local desktop mode still supports local credential discovery.
+
+### Access rules
+
+The server refuses requests that another website makes through your browser (status 403, with the reason):
+
+- **Without a token**, it only answers requests addressed to `localhost` / `127.0.0.0/8` / `[::1]` (any port), the specific address given to `--host`, or an address in `--allowed-origins`. If you run `--host 0.0.0.0 --allow-no-auth` and open the server by LAN IP or domain, add that address, e.g. `--allowed-origins http://192.168.1.5:3000`.
+- **Writes and WebSockets** from a web page require the page to be same-origin, a local page, the desktop app, or listed in `--allowed-origins`.
+- Command-line clients such as curl send no origin and are not affected by the origin rule.
+
+A reverse proxy in front of a server with a token usually needs no extra setup: requests count as same-origin if the proxy forwards `Host` unchanged, or if a modern browser opens the site over HTTPS. If writes still return 403, add the public address to `--allowed-origins`.
 
 ## Docker
 
@@ -41,7 +51,11 @@ docker compose up -d
 
 Configure mounts and ports in [docker-compose.yml](../docker-compose.yml). The container binds `0.0.0.0`, so a token is **required**: `ASV_TOKEN=my-secret docker compose up -d`.
 
-Compose pins the published `3.2.0` image and its manifest digest; it does not follow `latest` or include unpublished local fixes. To upgrade, verify the new version and digest, set `ASV_IMAGE=ghcr.io/zuoliangyu/ai-session-viewer-web:<version>@sha256:<digest>`, then run `docker compose pull` and `docker compose up -d`. To deploy the current source instead, run `docker build -t asv-web:local .`, then `ASV_IMAGE=asv-web:local ASV_TOKEN=my-secret docker compose up -d`.
+Claude Code and Codex CLI data are mounted by default. Mounts for Grok CLI, Oh My Pi, and Gemini CLI / Antigravity are included as comments; enable the ones you use.
+
+Application data such as bookmarks, tags, the recycle bin, and usage records lives in the named volume `asv-data` (`/root/.config/ai-session-viewer` in the container) and survives rebuilding or upgrading the container; `docker compose down -v` deletes it. With `docker run`, add `-v asv-data:/root/.config/ai-session-viewer` yourself.
+
+Compose pins the published `3.8.1` image and its manifest digest; it does not follow `latest` or include unpublished local fixes. To upgrade, verify the new version and digest, set `ASV_IMAGE=ghcr.io/zuoliangyu/ai-session-viewer-web:<version>@sha256:<digest>`, then run `docker compose pull` and `docker compose up -d`. To deploy the current source instead, run `docker build -t asv-web:local .`, then `ASV_IMAGE=asv-web:local ASV_TOKEN=my-secret docker compose up -d`.
 
 The Dockerfile also pins Node, Rust, and Alpine base-image versions and digests; maintainers upgrade them by hand and review and validate each change before merging. Dependency security checks run in regular CI, before releases, and daily; they do not publish images automatically.
 

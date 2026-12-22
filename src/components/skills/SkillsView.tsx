@@ -221,7 +221,7 @@ export function SkillDetailModal({
   const [content, setContent] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const { copied, markCopied } = useCopyFeedback(1500);
+  const { copied, copy } = useCopyFeedback(1500);
 
   useEffect(() => {
     let cancelled = false;
@@ -292,10 +292,7 @@ export function SkillDetailModal({
               </p>
             )}
             <button
-              onClick={() => {
-                navigator.clipboard.writeText(skill.path);
-                markCopied();
-              }}
+              onClick={() => void copy(skill.path)}
               className="mt-1 flex items-center gap-1 text-[10px] text-muted-foreground/60 hover:text-foreground font-mono transition-colors max-w-full"
               title={t("复制路径")}
             >

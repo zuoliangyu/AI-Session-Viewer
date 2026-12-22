@@ -1,5 +1,7 @@
 # 多机访问与配置同步设计
 
+> **历史文档，仅作参考。** 节点切换、Claude 全局 Skill 同步、MCP 脱敏同步与插件声明只读预览均已实现；下文的「现状结论」描述的是设计之前的状态，「API 草案」也与最终接口不同。当前行为见 [部署文档的「多机节点」](./docs/deployment.md#多机节点)，接口见 [开发指南的 REST API](./docs/development.md#rest-api)。
+
 ## 目标
 
 让一个 AI Session Viewer 客户端管理多个 `session-web` 节点，并在明确选择源节点和目标节点后同步 Skill、MCP 声明和插件安装声明。

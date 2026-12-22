@@ -14,9 +14,11 @@ import {
 import { useAppStore } from "../../stores/appStore";
 import { getSourceLabel } from "../layout/sourceOptions";
 import type { RequestLogFilter, RequestRecord } from "../../types";
-import { formatShortDateTime } from "../../utils/dateTime";
+import { formatShortDateTime, getSystemTimeZone } from "../../utils/dateTime";
+import { RequestLogExport } from "./RequestLogExport";
 import { useShallow } from "zustand/react/shallow";
 import { buildSessionMessageUrl } from "../../services/messageNavigation";
+import { canOpenRequest, parseSourceFileFilter, sourceDeletedOf } from "../../services/deletedUsage";
 import { formatCost, formatDuration, formatTokens } from "../../utils/format";
 
 /** Truncate the middle of a path so the "interesting" tail is preserved. */
@@ -56,12 +58,15 @@ export function RequestLogPage() {
     startDate: searchParams.get("startDate"),
     endDate: searchParams.get("endDate"),
     model: searchParams.get("model"),
+    sourceDeleted: sourceDeletedOf(parseSourceFileFilter(searchParams.get("sourceFile"))),
     page: 0,
     pageSize: 500,
   }), [searchParams]);
+  const appliedSourceFile = parseSourceFileFilter(searchParams.get("sourceFile"));
 
   const [projectId, setProjectId] = useState(initialFilter.projectId ?? "");
   const [modelFilter, setModelFilter] = useState(initialFilter.model ?? "");
+  const [sourceFile, setSourceFile] = useState(appliedSourceFile);
   const [startDate, setStartDate] = useState(initialFilter.startDate ?? "");
   const [endDate, setEndDate] = useState(initialFilter.endDate ?? "");
 
@@ -72,10 +77,11 @@ export function RequestLogPage() {
   useEffect(() => {
     setProjectId(initialFilter.projectId ?? "");
     setModelFilter(initialFilter.model ?? "");
+    setSourceFile(appliedSourceFile);
     setStartDate(initialFilter.startDate ?? "");
     setEndDate(initialFilter.endDate ?? "");
     void loadRequestLog(initialFilter);
-  }, [source, timeZone, initialFilter, loadRequestLog]);
+  }, [source, timeZone, initialFilter, appliedSourceFile, loadRequestLog]);
 
   const applyFilterParams = (params: URLSearchParams) => {
     if (params.toString() === searchParams.toString()) {
@@ -90,6 +96,7 @@ export function RequestLogPage() {
     const params = new URLSearchParams();
     if (projectId) params.set("projectId", projectId);
     if (modelFilter) params.set("model", modelFilter);
+    if (sourceFile) params.set("sourceFile", sourceFile);
     if (startDate) params.set("startDate", startDate);
     if (endDate) params.set("endDate", endDate);
     applyFilterParams(params);
@@ -98,6 +105,7 @@ export function RequestLogPage() {
   const resetFilters = () => {
     setProjectId("");
     setModelFilter("");
+    setSourceFile("");
     setStartDate("");
     setEndDate("");
     applyFilterParams(new URLSearchParams());
@@ -128,7 +136,7 @@ export function RequestLogPage() {
   const rangeEnd = requestLog.length ? rangeStart + requestLog.length - 1 : 0;
 
   const handleRowClick = (record: RequestRecord) => {
-    if (!record.projectId || !record.filePath) return;
+    if (!canOpenRequest(record)) return;
     navigate(buildSessionMessageUrl(record.projectId, record.filePath, record.messageUuid));
   };
 
@@ -157,6 +165,17 @@ export function RequestLogPage() {
               {requestLogHasUnpricedUsage ? t("未定价") : formatCost(requestLogTotalCost)}
             </span>
           </span>
+          {/* The URL holds the applied filter; the form may have unapplied edits. */}
+          <RequestLogExport
+            source={source}
+            timeZone={timeZone || getSystemTimeZone()}
+            filter={initialFilter}
+            projectName={(id) => {
+              const project = projects.find((item) => item.id === id);
+              return project ? project.alias ?? project.shortName : id;
+            }}
+            disabled={requestLogTotal === 0}
+          />
         </div>
       </div>
 
@@ -170,6 +189,10 @@ export function RequestLogPage() {
             className="bg-background border border-border rounded px-2 py-1 text-foreground min-w-[12rem] max-w-[20rem]"
           >
             <option value="">{t("全部")}</option>
+            {/* A project whose sessions are all deleted is no longer listed. */}
+            {projectId && !projects.some((p) => p.id === projectId) && (
+              <option value={projectId}>{truncatePath(projectId)}</option>
+            )}
             {projects.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.alias ?? p.shortName}
@@ -190,6 +213,18 @@ export function RequestLogPage() {
                 {m}
               </option>
             ))}
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5">
+          <span className="text-muted-foreground">{t("源文件：")}</span>
+          <select
+            value={sourceFile}
+            onChange={(e) => setSourceFile(parseSourceFileFilter(e.target.value))}
+            className="bg-background border border-border rounded px-2 py-1 text-foreground"
+          >
+            <option value="">{t("全部")}</option>
+            <option value="existing">{t("仍存在")}</option>
+            <option value="deleted">{t("已删除")}</option>
           </select>
         </label>
         <label className="flex items-center gap-1.5">
@@ -249,7 +284,7 @@ export function RequestLogPage() {
       <div ref={scrollRef} className="flex-1 overflow-auto bg-background">
         {requestLog.length === 0 && !requestLogLoading && !requestLogError ? (
           <div className="p-8 text-center text-sm text-muted-foreground">
-            {projectId || modelFilter || startDate || endDate
+            {projectId || modelFilter || sourceFile || startDate || endDate
               ? t("当前筛选下没有匹配的请求。")
               : t("暂无请求记录。")}
           </div>
@@ -267,7 +302,9 @@ export function RequestLogPage() {
                 <button
                   key={virtualItem.key}
                   onClick={() => handleRowClick(record)}
-                  className="grid grid-cols-[10rem_1fr_10rem_8rem_5rem_5rem_5rem_5rem_4.5rem_5rem] gap-2 items-center text-xs hover:bg-accent/40 transition-colors border-b border-border/50 cursor-pointer w-full text-left"
+                  // Not `disabled`: the tooltip with the reason must still show.
+                  aria-disabled={!canOpenRequest(record)}
+                  className={`grid grid-cols-[10rem_1fr_10rem_8rem_5rem_5rem_5rem_5rem_4.5rem_5rem] gap-2 items-center text-xs transition-colors border-b border-border/50 w-full text-left ${canOpenRequest(record) ? "hover:bg-accent/40 cursor-pointer" : "cursor-default"}`}
                   style={{
                     position: "absolute",
                     top: 0,
@@ -278,7 +315,7 @@ export function RequestLogPage() {
                     paddingLeft: "1.5rem",
                     paddingRight: "1.5rem",
                   }}
-                  title={`${record.filePath}\n${record.timestamp}`}
+                  title={`${record.sourceDeleted ? `${t("会话文件已删除，无法打开。用量来自本机保留的用量记录。")}\n` : ""}${record.filePath}\n${record.timestamp}`}
                 >
                   <span className="text-muted-foreground font-mono">
                     {record.timestamp ? formatShortDateTime(record.timestamp, timeZone) : "—"}
@@ -291,6 +328,9 @@ export function RequestLogPage() {
                   </span>
                   <span className="font-mono text-[10.5px] truncate text-muted-foreground">
                     {record.sessionId.slice(0, 8)}
+                    {record.sourceDeleted && (
+                      <span className="ml-1 rounded bg-muted px-1 font-sans text-[10px]">{t("已删除")}</span>
+                    )}
                   </span>
                   <span className="text-right font-mono text-foreground">
                     {formatTokens(record.inputTokens)}
@@ -310,7 +350,7 @@ export function RequestLogPage() {
                   </span>
                   <span className="text-right font-mono text-success flex items-center justify-end gap-1">
                     {record.isPriced ? formatCost(record.costUsd) : t("未定价")}
-                    <ExternalLink className="w-2.5 h-2.5 opacity-40" />
+                    {canOpenRequest(record) && <ExternalLink className="w-2.5 h-2.5 opacity-40" />}
                   </span>
                 </button>
               );

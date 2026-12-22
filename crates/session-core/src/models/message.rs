@@ -41,7 +41,7 @@ pub enum ContentValue {
 }
 
 /// A single content block in a Claude message
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type")]
 pub enum ContentBlock {
     #[serde(rename = "text")]
@@ -61,8 +61,48 @@ pub enum ContentBlock {
         #[serde(default)]
         is_error: Option<bool>,
     },
+    #[serde(rename = "image")]
+    Image {
+        #[serde(default)]
+        source: Option<RawImageSource>,
+    },
     #[serde(other)]
     Unknown,
+}
+
+/// An image's `source`. An unexpected shape must not make the whole record
+/// unreadable, so anything unknown falls through to `Other`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum RawImageSource {
+    Known {
+        #[serde(default)]
+        media_type: Option<String>,
+        #[serde(default)]
+        data: Option<Base64Size>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+/// The decoded size of a base64 string; the string itself is not kept, so
+/// listing messages never holds image payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Base64Size(pub u64);
+
+impl<'de> Deserialize<'de> for Base64Size {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SizeVisitor;
+        impl serde::de::Visitor<'_> for SizeVisitor {
+            type Value = Base64Size;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a base64 string")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Base64Size, E> {
+                Ok(Base64Size(base64_decoded_len(value)))
+            }
+        }
+        deserializer.deserialize_str(SizeVisitor)
+    }
 }
 
 // ── Unified display types (sent to frontend) ──
@@ -112,6 +152,101 @@ pub enum DisplayContentBlock {
     },
     #[serde(rename = "function_call_output")]
     FunctionCallOutput { call_id: String, output: String },
+    /// An image placeholder. Image bytes are never sent with the message list:
+    /// `image_ref` is an opaque locator resolved on demand through
+    /// `sources::load_message_image`; `None` means "placeholder only".
+    #[serde(rename = "image")]
+    Image {
+        media_type: Option<String>,
+        byte_size: Option<u64>,
+        image_ref: Option<String>,
+    },
+}
+
+/// Decoded-size ceiling for an image fetched on demand.
+pub const MAX_MESSAGE_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+
+impl DisplayContentBlock {
+    /// An image placeholder. The locator is only attached when the image can
+    /// actually be fetched, so the UI never offers a load that must fail.
+    pub fn image(media_type: Option<String>, byte_size: Option<u64>, image_ref: String) -> Self {
+        let loadable = media_type
+            .as_deref()
+            .is_some_and(|media_type| normalized_image_type(media_type).is_some())
+            && byte_size.is_some_and(|size| size > 0 && size <= MAX_MESSAGE_IMAGE_BYTES);
+        Self::Image {
+            media_type,
+            byte_size,
+            image_ref: loadable.then_some(image_ref),
+        }
+    }
+}
+
+/// One image fetched on demand, still base64-encoded for a `data:` URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageImage {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+impl MessageImage {
+    /// Build from a base64 payload found in a session file. Only the four
+    /// raster types are allowed (no SVG, which can carry script), and the
+    /// decoded size is checked before the payload is copied.
+    pub fn from_base64(media_type: &str, data: &str) -> Result<Self, String> {
+        let media_type = normalized_image_type(media_type)
+            .ok_or_else(|| format!("不支持的图片类型：{media_type}"))?;
+        let data = data.trim();
+        if data.is_empty() {
+            return Err("图片内容为空".to_string());
+        }
+        if base64_decoded_len(data) > MAX_MESSAGE_IMAGE_BYTES {
+            return Err("图片超过 20 MB，无法加载".to_string());
+        }
+        if !data
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return Err("图片内容不是有效的 base64".to_string());
+        }
+        Ok(Self {
+            media_type: media_type.to_string(),
+            data_base64: data.to_string(),
+        })
+    }
+
+    /// Build from a `data:image/png;base64,...` URL.
+    pub fn from_data_url(url: &str) -> Result<Self, String> {
+        let (media_type, data) =
+            split_image_data_url(url).ok_or_else(|| "不是内嵌的 base64 图片".to_string())?;
+        Self::from_base64(media_type, data)
+    }
+}
+
+/// Split `data:<type>;base64,<payload>` without copying the payload.
+pub fn split_image_data_url(url: &str) -> Option<(&str, &str)> {
+    let (header, data) = url.trim().strip_prefix("data:")?.split_once(',')?;
+    let media_type = header.strip_suffix(";base64")?;
+    // Drop optional parameters such as `;charset=...`.
+    Some((media_type.split(';').next().unwrap_or(media_type), data))
+}
+
+/// Decoded byte length of a base64 payload, computed from its length alone.
+pub fn base64_decoded_len(data: &str) -> u64 {
+    let data = data.trim_end();
+    let symbols = data.trim_end_matches('=').len() as u64;
+    symbols * 3 / 4
+}
+
+fn normalized_image_type(media_type: &str) -> Option<&'static str> {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
 }
 
 /// A lightweight, session-wide user-question index for navigation and summaries.
@@ -387,6 +522,40 @@ mod tests {
         assert!(entries[0].has_tool);
         assert_eq!(entries[1].message_id, "user-2");
         assert_eq!(entries[1].parent_message_index, Some(0));
+    }
+
+    #[test]
+    fn message_images_accept_only_bounded_raster_payloads() {
+        assert_eq!(base64_decoded_len("QUJD"), 3);
+        assert_eq!(base64_decoded_len("QUI="), 2);
+        assert_eq!(base64_decoded_len("QQ=="), 1);
+
+        let image = MessageImage::from_data_url("data:image/JPG;base64,QUJD").unwrap();
+        assert_eq!(image.media_type, "image/jpeg");
+        assert_eq!(image.data_base64, "QUJD");
+
+        assert!(MessageImage::from_data_url("https://example.com/a.png").is_err());
+        assert!(MessageImage::from_base64("image/svg+xml", "QUJD").is_err());
+        assert!(MessageImage::from_base64("image/png", "").is_err());
+        assert!(MessageImage::from_base64("image/png", "a\"b").is_err());
+        let oversized = "A".repeat((MAX_MESSAGE_IMAGE_BYTES as usize / 3 + 1) * 4);
+        assert!(MessageImage::from_base64("image/png", &oversized).is_err());
+    }
+
+    #[test]
+    fn image_blocks_serialize_like_the_other_display_blocks() {
+        let value = serde_json::to_value(DisplayContentBlock::Image {
+            media_type: Some("image/png".to_string()),
+            byte_size: Some(3),
+            image_ref: None,
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "image", "media_type": "image/png", "byte_size": 3, "image_ref": null
+            })
+        );
     }
 
     #[test]

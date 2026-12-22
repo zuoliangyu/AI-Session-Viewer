@@ -30,8 +30,17 @@ pub struct BackupSummary {
     pub created_at: String,
     pub target_provider: String,
     pub changed_session_count: u32,
-    /// `sync` (rollout/SQLite rewrite or clone) or `repair` (config.toml only).
+    /// `sync` (rollout/SQLite rewrite or clone), `repair` (config.toml only)
+    /// or `restore` (the state saved automatically before a restore).
     pub kind: String,
+}
+
+/// A session file an operation left untouched, and why.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFailure {
+    pub path: String,
+    pub reason: String,
 }
 
 /// A provider id that sessions still reference but Codex cannot resolve:
@@ -77,6 +86,11 @@ pub struct ProviderSyncStatus {
     pub mismatched_rollouts: u32,
     pub mismatched_archived: u32,
     pub mismatched_sqlite_threads: u32,
+    /// `.jsonl.zst` rollouts. They are part of `rollout_stats` /
+    /// `archived_stats`, but are never rewritten.
+    pub compressed_rollouts: u32,
+    /// Those of them saved under another provider (not in `mismatched_*`).
+    pub mismatched_compressed: u32,
     pub encrypted_warnings: Vec<EncryptedWarning>,
     pub backups: Vec<BackupSummary>,
     pub missing_providers: Vec<MissingProvider>,
@@ -92,8 +106,14 @@ pub struct SyncResult {
     pub updated_rollouts: u32,
     pub updated_sqlite_rows: u32,
     pub global_state_updated: bool,
+    /// Why `.codex-global-state.json` could not be normalised, if it failed.
+    pub global_state_error: Option<String>,
     pub config_updated: bool,
-    pub skipped_locked: Vec<String>,
+    /// Rollouts that could not be rewritten (in use, changed meanwhile, …).
+    pub failed_rollouts: Vec<SessionFailure>,
+    /// Compressed rollouts still saved under another provider: rewriting them
+    /// in place is not supported.
+    pub skipped_compressed: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -103,8 +123,8 @@ pub struct CloneResult {
     pub target_provider: String,
     /// Number of sessions successfully cloned.
     pub cloned: u32,
-    /// Source file paths that couldn't be cloned (missing/locked/no thread row).
-    pub skipped: Vec<String>,
+    /// Source files that couldn't be cloned.
+    pub skipped: Vec<SessionFailure>,
     /// New session ids created by the clone.
     pub new_session_ids: Vec<String>,
     /// Subset of clones whose source carried `encrypted_content` — these may
@@ -134,4 +154,8 @@ fn default_true() -> bool {
 pub struct RestoreResult {
     pub restored_files: u32,
     pub restored_sessions: u32,
+    /// Sessions whose `session_meta` line was not restored.
+    pub failed_sessions: Vec<SessionFailure>,
+    /// Backup of the state right before this restore; restoring it undoes it.
+    pub safety_backup_dir: String,
 }

@@ -1,9 +1,10 @@
 import { t } from "./i18n/index.js";
 import { useTranslation } from "react-i18next";
 import { Suspense, lazy, type ReactNode } from "react";
-import { Navigate, Route, Routes } from "react-router-dom";
+import { Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { AppLayout } from "./components/layout/AppLayout";
 import { AuthGate } from "./components/auth/AuthGate";
+import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 
 const ProjectsPage = lazy(async () => {
   const module = await import("./components/project/ProjectsPage");
@@ -78,9 +79,24 @@ function RouteFallback() {
   );
 }
 
+/** A failing page shows its error here; the sidebar stays usable, and going to
+ *  another path clears it. */
 function LazyRoute({ children }: { children: ReactNode }) {
   useTranslation();
-  return <Suspense fallback={<RouteFallback />}>{children}</Suspense>;
+  const { pathname } = useLocation();
+  return (
+    <ErrorBoundary resetKey={pathname}>
+      <Suspense fallback={<RouteFallback />}>{children}</Suspense>
+    </ErrorBoundary>
+  );
+}
+
+/** The page reads its query when it mounts. A search started elsewhere passes a
+ *  new id, so the page also shows it when it is already open. */
+function SearchRoute() {
+  const state: unknown = useLocation().state;
+  const searchId = state && typeof state === "object" && "searchId" in state ? String(state.searchId) : "";
+  return <SearchPage key={searchId} />;
 }
 
 function App() {
@@ -127,7 +143,7 @@ function App() {
           path="/search"
           element={
             <LazyRoute>
-              <SearchPage />
+              <SearchRoute />
             </LazyRoute>
           }
         />

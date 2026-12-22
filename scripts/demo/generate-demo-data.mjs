@@ -4,7 +4,11 @@
 // nothing is copied from real session data.
 //
 // Usage:
-//   node scripts/demo/generate-demo-data.mjs <outDir>
+//   node scripts/demo/generate-demo-data.mjs <outDir> [--home <dir>] [--workspace <dir>]
+//
+// The paths recorded inside the data default to the Docker layout below. To run
+// the web server directly on Linux with HOME=<outDir>, pass --home <outDir> and
+// --workspace <outDir>/demo-workspace/projects (smoke.mjs does this).
 //
 // Creates (wiping and recreating only these on every run):
 //   <outDir>/.claude  .codex  .grok  .omp  .gemini      session data of the six sources
@@ -17,19 +21,26 @@
 //     ghcr.io/zuoliangyu/ai-session-viewer-web:3.7.0
 // (Git Bash: prefix with MSYS_NO_PATHCONV=1 and use E:/... style paths.)
 //
-// Only Node built-ins are used. Output is deterministic (seeded PRNG, fixed clock).
+// Only Node built-ins are used (22.15+ for zstd). Output is deterministic
+// (seeded PRNG, fixed clock).
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { parseArgs } from "node:util";
+import zlib from "node:zlib";
 
 // ── Settings ──────────────────────────────────────────────────────────────
 
-const OUT = path.resolve(process.argv[2] ?? ".tmp-demo-home");
-/** HOME inside the container. */
-const HOME = "/root";
-/** Fictional project root inside the container (mounted from demo-workspace). */
-const WS = "/home/demo/projects";
+const { values: OPTIONS, positionals } = parseArgs({
+  allowPositionals: true,
+  options: { home: { type: "string" }, workspace: { type: "string" } },
+});
+const OUT = path.resolve(positionals[0] ?? ".tmp-demo-home");
+/** HOME of the server that reads the data. */
+const HOME = OPTIONS.home ?? "/root";
+/** Fictional project root as the server sees it (demo-workspace/projects). */
+const WS = OPTIONS.workspace ?? "/home/demo/projects";
 /** "Now" for the demo: 2026-12-04 10:30 Asia/Shanghai. */
 const NOW_LOCAL = { y: 2026, m: 12, d: 4 };
 const TZ_OFFSET_H = 8;
@@ -193,7 +204,7 @@ function expand(session) {
       pending = tools.reduce((n, item) => n + Math.min(String(item.result).length, 6000), 0);
       return { think: step.think, say: step.say, tools, ts, usage };
     });
-    return { user: turn.u, ts: userTs, steps };
+    return { user: turn.u, images: turn.images ?? [], ts: userTs, steps };
   });
   return { ...session, id, start, end: t, turns, cwd: `${WS}/${session.project}` };
 }
@@ -235,7 +246,13 @@ function writeClaude(sessions, projectAliases) {
       });
       for (const turn of s.turns) {
         const userUuid = uuid();
-        rows.push({ ...base(), type: "user", message: { role: "user", content: turn.user }, uuid: userUuid, timestamp: iso(turn.ts) });
+        const content = turn.images.length
+          ? [
+              { type: "text", text: turn.user },
+              ...turn.images.map((data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data: data.toString("base64") } })),
+            ]
+          : turn.user;
+        rows.push({ ...base(), type: "user", message: { role: "user", content }, uuid: userUuid, timestamp: iso(turn.ts) });
         parent = userUuid;
         count += 1;
         for (const step of turn.steps) {
@@ -411,8 +428,10 @@ function writeCodex(sessions) {
   for (const s of sessions) {
     s.id = uuid7(s.start);
     const [y, m, d] = localDateParts(s.start);
-    const name = `rollout-${localStamp(s.start)}-${s.id}.jsonl`;
-    const file = path.join(home, "sessions", y, m, d, name);
+    // Codex moves archived threads to a flat folder and compresses idle ones.
+    const name = `rollout-${localStamp(s.start)}-${s.id}.jsonl${s.compressed ? ".zst" : ""}`;
+    const folder = s.archived ? ["archived_sessions"] : ["sessions", y, m, d];
+    const file = path.join(home, ...folder, name);
     const rows = [];
     const at = (ms, type, payload) => rows.push({ timestamp: iso(ms), type, payload });
     at(s.start - 900, "session_meta", {
@@ -437,7 +456,8 @@ function writeCodex(sessions) {
         effort: s.effort ?? "medium",
         summary: "auto",
       });
-      at(turn.ts, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text: turn.user }] });
+      const images = turn.images.map((data) => ({ type: "input_image", image_url: `data:image/png;base64,${data.toString("base64")}` }));
+      at(turn.ts, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text: turn.user }, ...images] });
       at(turn.ts, "event_msg", { type: "user_message", message: turn.user, images: [] });
       let lastText = "";
       for (const step of turn.steps) {
@@ -457,6 +477,12 @@ function writeCodex(sessions) {
         }
         for (const item of step.tools) {
           item.id = `call_${b62(24)}`;
+          // Newer CLIs send apply_patch as a free-form tool: plain text, no JSON.
+          if (s.customTools && item.name === "apply_patch") {
+            at(step.ts + 100, "response_item", { type: "custom_tool_call", status: "completed", call_id: item.id, name: item.name, input: item.input.input });
+            at(item.resultTs, "response_item", { type: "custom_tool_call_output", call_id: item.id, output: item.result });
+            continue;
+          }
           at(step.ts + 100, "response_item", { type: "function_call", name: item.name, arguments: JSON.stringify(item.input), call_id: item.id });
           at(item.resultTs, "response_item", { type: "function_call_output", call_id: item.id, output: item.result });
         }
@@ -483,9 +509,9 @@ function writeCodex(sessions) {
       const lastStep = turn.steps[turn.steps.length - 1];
       at(lastStep.ts + 500, "event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: lastText });
     }
-    writeFile(file, jsonl(rows));
+    writeFile(file, s.compressed ? zlib.zstdCompressSync(jsonl(rows)) : jsonl(rows));
     setTime(file, s.end + 600);
-    s.file = `${HOME}/.codex/sessions/${y}/${m}/${d}/${name}`;
+    s.file = `${HOME}/.codex/${folder.join("/")}/${name}`;
     s.projectId = s.cwd;
     index.push({ id: s.id, thread_name: s.title, updated_at: iso(s.end + 600) });
     if (s.tags?.length) meta.sessions[s.id] = { tags: s.tags };
@@ -825,16 +851,33 @@ function writeSkillsAndWorkspace(all) {
 
   const projects = new Set(all.map((s) => s.project));
   for (const project of projects) {
+    if (WORKTREES[project]?.deleted) continue;
     const dir = path.join(OUT, "demo-workspace", "projects", project);
     const info = PROJECT_INFO[project] ?? "Demo project.";
     writeFile(path.join(dir, "README.md"), `# ${project}\n\n${info}\n\n> Fictional project generated for AI Session Viewer screenshots.\n`);
   }
+  writeWorktrees();
   skill(path.join(OUT, "demo-workspace", "projects", "acme-dashboard", ".claude", "skills"), "ui-checklist", "提交前检查 UI 改动：暗色模式、窄屏、键盘可达性与加载态。", `
 # UI Checklist
 
 - [ ] 亮色 / 暗色下截图对比
 - [ ] 375px 宽度下无横向滚动
 - [ ] Tab 键可以走完主要操作`);
+}
+
+/** The files that tell a Git worktree from a repository of its own. The
+ *  pointers are relative, so they hold wherever the workspace is mounted. */
+function writeWorktrees() {
+  const root = path.join(OUT, "demo-workspace", "projects");
+  for (const [project, { of, deleted }] of Object.entries(WORKTREES)) {
+    writeFile(path.join(root, of, ".git", "HEAD"), "ref: refs/heads/main\n");
+    if (deleted) continue;
+    const admin = path.join(root, of, ".git", "worktrees", project);
+    writeFile(path.join(admin, "HEAD"), `ref: refs/heads/${project}\n`);
+    writeFile(path.join(admin, "commondir"), "../..\n");
+    writeFile(path.join(admin, "gitdir"), `../../../../${project}/.git\n`);
+    writeFile(path.join(root, project, ".git"), `gitdir: ../${of}/.git/worktrees/${project}\n`);
+  }
 }
 
 function groupBy(list, key) {
@@ -861,7 +904,53 @@ const PROJECT_INFO = {
   "ml-forecast": "门店销量预测（PyTorch + LightGBM）。",
   "infra-terraform": "AWS 基础设施（Terraform 1.x，staging / prod 两套环境）。",
   "landing-page": "产品落地页（Next.js + Tailwind）。",
+  "acme-dashboard-reports": "acme-dashboard 的工作树：报表导出分支。",
+  "inventory-api-hotfix": "inventory-api 的工作树：线上修复分支。",
+  "design-tokens-v2": "design-tokens 的工作树：v2 命名方案。",
+  "design-tokens-docs": "design-tokens 的工作树：文档站分支。",
 };
+
+/** Git worktrees and the repository each belongs to. `design-tokens` has no
+ *  sessions of its own; the deleted one follows Claude Code's own layout. */
+const WORKTREES = {
+  "acme-dashboard-reports": { of: "acme-dashboard" },
+  "acme-dashboard/.claude/worktrees/bold-otter": { of: "acme-dashboard", deleted: true },
+  "inventory-api-hotfix": { of: "inventory-api" },
+  "design-tokens-v2": { of: "design-tokens" },
+  "design-tokens-docs": { of: "design-tokens" },
+};
+
+/** A small bar chart as PNG, standing in for a pasted screenshot. */
+function chartImage(bars) {
+  const [width, height, bar] = [320, 180, Math.floor(280 / bars.length)];
+  const raw = Buffer.alloc((width * 3 + 1) * height, 0xff);
+  for (let y = 0; y < height; y++) {
+    raw[y * (width * 3 + 1)] = 0;
+    for (let x = 20; x < 20 + bar * bars.length; x++) {
+      const index = Math.floor((x - 20) / bar);
+      const filled = (x - 20) % bar < bar - 8 && height - 20 - y <= bars[index] && y < height - 20;
+      if (filled) raw.set([0x4f, 0x46, 0xe5], y * (width * 3 + 1) + 1 + x * 3);
+    }
+  }
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const framed = Buffer.alloc(body.length + 8);
+    framed.writeUInt32BE(data.length, 0);
+    body.copy(framed, 4);
+    framed.writeUInt32BE(zlib.crc32(body), body.length + 4);
+    return framed;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8); // 8-bit RGB
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", zlib.deflateSync(raw)),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
 
 const CLAUDE_PROJECT_ALIASES = { "sales-pipeline": "销售数据管道" };
 
@@ -3101,6 +3190,78 @@ func (c *Counter) Get(code string) int {
       },
     ],
   },
+
+  // Git worktrees (see WORKTREES) ─────────────────────────────────────────
+  {
+    project: "acme-dashboard-reports",
+    title: "报表导出支持按周汇总",
+    showTitle: true,
+    model: "claude-sonnet-5-5",
+    daysAgo: 3,
+    at: "15:20",
+    branch: "feat/weekly-report",
+    tags: ["报表"],
+    turns: [
+      {
+        u: "设计稿里这张柱状图要按周汇总，现在的导出只有按天。看一下截图，帮我改导出逻辑。",
+        images: [chartImage([60, 92, 74, 118, 135, 101, 128])],
+        a: [
+          {
+            say: "截图是 7 根按周汇总的柱子。我先看导出函数。",
+            tools: [tool("Read", { file_path: P("acme-dashboard-reports", "src/export/report.ts") }, numbered("export function toRows(days: DayStat[]) {\n  return days.map((day) => [day.date, day.revenue]);\n}"))],
+          },
+          {
+            tools: [tool("Edit", { file_path: P("acme-dashboard-reports", "src/export/report.ts"), old_string: "export function toRows(days: DayStat[]) {\n  return days.map((day) => [day.date, day.revenue]);\n}", new_string: "export function toRows(days: DayStat[], unit: \"day\" | \"week\" = \"day\") {\n  if (unit === \"day\") return days.map((day) => [day.date, day.revenue]);\n  const weeks = Map.groupBy(days, (day) => startOfWeek(day.date));\n  return [...weeks].map(([week, items]) => [week, sum(items, \"revenue\")]);\n}" }, edited(P("acme-dashboard-reports", "src/export/report.ts")))],
+          },
+          "`toRows` 新增 `unit` 参数，传 `\"week\"` 时按周一分组求和；默认仍按天，原有调用不受影响。",
+        ],
+      },
+    ],
+  },
+  {
+    project: "acme-dashboard/.claude/worktrees/bold-otter",
+    title: "试验：用 CSS Grid 重排首页",
+    showTitle: true,
+    model: "claude-haiku-5-5",
+    daysAgo: 12,
+    at: "17:05",
+    branch: "worktree-bold-otter",
+    turns: [
+      {
+        u: "在单独的工作树里试一下，用 CSS Grid 重排首页的卡片，看看值不值得换。",
+        a: ["试验结论：Grid 让卡片在 1280px 以上能自动填满一行，代码少了约 20 行；但图表卡片需要跨两列，窄屏要单独处理。建议等暗色主题合并后再换。"],
+      },
+    ],
+  },
+  {
+    project: "design-tokens-v2",
+    title: "整理颜色令牌命名",
+    showTitle: true,
+    model: "claude-sonnet-5-5",
+    daysAgo: 6,
+    at: "10:40",
+    branch: "v2",
+    turns: [
+      {
+        u: "颜色令牌现在有 blue-500 也有 primary，帮我定一套命名规则。",
+        a: ["建议分两层：**原始令牌**（`blue-500`）只在令牌文件里出现，**语义令牌**（`color-primary`、`color-border`）给组件使用。组件里禁止直接引用原始令牌，可以用 lint 规则检查。"],
+      },
+    ],
+  },
+  {
+    project: "design-tokens-docs",
+    title: "文档站展示全部令牌",
+    model: "claude-haiku-5-5",
+    daysAgo: 7,
+    at: "16:30",
+    branch: "docs",
+    turns: [
+      {
+        u: "文档站加一页，把所有令牌按类别列出来，带色块预览。",
+        a: ["页面从 `tokens.json` 生成：按 `color / space / radius` 分组，颜色类显示色块和对比度，其余显示数值。令牌文件更新后重新构建即可，不需要手动维护。"],
+      },
+    ],
+  },
 ];
 
 // ── Codex ─────────────────────────────────────────────────────────────────
@@ -3708,6 +3869,92 @@ ${F}
       },
     ],
   },
+  {
+    project: "inventory-api",
+    title: "库存趋势图和截图对不上",
+    model: "gpt-5.5",
+    daysAgo: 5,
+    at: "14:10",
+    branch: "fix/trend-chart",
+    customTools: true,
+    turns: [
+      {
+        u: "接口返回的最后一周是 0，但后台截图里明明有数据，帮我看看。",
+        images: [chartImage([88, 104, 97, 120, 76, 131])],
+        a: [
+          {
+            say: "截图里最后一根柱子有值，说明数据在库里，问题应该在查询的时间范围。",
+            tools: [
+              patch("*** Update File: src/services/trend.ts\n@@\n-  const end = startOfWeek(now);\n+  const end = endOfWeek(now);", ["M src/services/trend.ts"]),
+            ],
+          },
+          "原因是结束时间取了本周一零点，把当前这一周整个排除了。改成 `endOfWeek` 后，最后一周会包含到今天为止的数据。",
+        ],
+      },
+    ],
+  },
+  {
+    project: "inventory-api",
+    title: "清理废弃的 v1 接口",
+    model: "gpt-5.4-mini",
+    daysAgo: 24,
+    at: "11:15",
+    compressed: true,
+    turns: [
+      {
+        u: "v1 接口已经没有调用方了，列一下可以删的路由。",
+        a: [
+          {
+            tools: [sh("inventory-api", "rg -l \"/v1/\" src", "src/routes/v1/items.ts\nsrc/routes/v1/stock.ts\nsrc/routes/v1/index.ts")],
+          },
+          "可以删除 `src/routes/v1/` 下的 3 个文件，并去掉 `app.ts` 里的注册。最近 30 天的访问日志里没有 `/v1/` 请求。",
+        ],
+      },
+    ],
+  },
+  {
+    project: "infra-terraform",
+    title: "评估迁移到 OpenTofu",
+    model: "gpt-5.5",
+    daysAgo: 21,
+    at: "16:45",
+    archived: true,
+    turns: [
+      {
+        u: "评估一下我们迁移到 OpenTofu 的成本。",
+        a: ["现有模块只用到标准语法和 AWS provider，可以直接替换命令；要改的是 CI 镜像和状态锁配置，大约半天。暂时没有必须迁移的理由，建议先观望。"],
+      },
+    ],
+  },
+  {
+    project: "infra-terraform",
+    title: "归档：旧堡垒机下线清单",
+    model: "gpt-5.4-mini",
+    daysAgo: 28,
+    at: "09:35",
+    archived: true,
+    compressed: true,
+    turns: [
+      {
+        u: "列一下下线旧堡垒机要做的事。",
+        a: ["1. 确认 7 天内没有登录记录；\n2. 从安全组规则里移除它的地址；\n3. 删除 DNS 记录；\n4. `terraform destroy -target` 只针对该实例，并保留最后一份快照。"],
+      },
+    ],
+  },
+  {
+    project: "inventory-api-hotfix",
+    title: "修复导出接口超时",
+    model: "gpt-5.5",
+    daysAgo: 4,
+    at: "18:20",
+    branch: "hotfix/export-timeout",
+    turns: [
+      {
+        u: "线上导出接口 30 秒超时，先给一个最小改动的修复。",
+        a: ["把一次性查询改为按 1000 条分批读取并流式写出，首字节时间从 30 秒以上降到 1 秒内，接口契约不变。"],
+      },
+    ],
+  },
 ];
 
 // ── Grok ──────────────────────────────────────────────────────────────────
@@ -4187,6 +4434,9 @@ const BOOKMARKS = [
 // ── Main ──────────────────────────────────────────────────────────────────
 
 function main() {
+  if (typeof zlib.zstdCompressSync !== "function") {
+    throw new Error(`Node.js 22.15 or newer is needed for compressed Codex sessions (running ${process.version})`);
+  }
   prepareOutDir();
   const expandAll = (list) => list.map(expand);
   const claude = expandAll(CLAUDE_SESSIONS.map((s) => ({ ...s, source: "claude" })));

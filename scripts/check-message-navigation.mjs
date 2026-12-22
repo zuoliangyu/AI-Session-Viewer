@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { blockSource, createExcerpt, indexMatches } from "../src/services/sessionFind.ts";
 import { registerHooks } from "node:module";
 import { currentQuestionAt } from "../src/services/reading.ts";
+import { hitTicks, occurrenceAt, placeOf } from "../src/services/findPosition.ts";
+import { followAfterScroll, isNearBottom } from "../src/services/followBottom.ts";
+import { changesInclude, createChangeBatcher } from "../src/services/fileChanges.ts";
+import { loadAllMessages } from "../src/services/messageLoading.ts";
+import { filterByTerms } from "../src/services/questionFilter.ts";
 import {
   buildSessionMessageUrl, getDisplayMessageId, getFocusedMessageWindow,
   navigateToMessage, readMessageTarget,
@@ -214,6 +219,124 @@ try {
   last().resolve(changedRange);
   assert.deepEqual(await changed, { status: "missing" });
 
+  // "Load all" reads 300 messages per request, first backwards, then forwards.
+  const waitForRange = async (start, end) => {
+    await settle();
+    assert.deepEqual(last().args, ["claude", "A", start, end]);
+  };
+  const loadAll = (signal = new AbortController().signal) => {
+    const before = requests.length;
+    return { done: loadAllMessages(state, signal), count: () => requests.length - before };
+  };
+  openWindow("A", 700, 9500);
+  const whole = loadAll();
+  for (const [start, end] of [[400, 700], [100, 400], [0, 100], [9500, 9800], [9800, 10000]]) {
+    await waitForRange(start, end);
+    replyRange();
+  }
+  await whole.done;
+  assert.equal(whole.count(), 5, "The last page of each side is the remainder");
+  assert.deepEqual([state().loadedStart, state().loadedEnd, state().messages.length], [0, 10000, 10000]);
+  assert.ok(state().messages.every((message, index) => message.uuid === `id-${index}`), "No gap, no repetition");
+
+  // Stopping lets the pending page finish and requests nothing more.
+  openWindow("A", 700, 1000);
+  const stop = new AbortController();
+  const stopped = loadAll(stop.signal);
+  await waitForRange(400, 700);
+  stop.abort();
+  replyRange();
+  await stopped.done;
+  assert.equal(stopped.count(), 1);
+  assert.equal(state().messages.length, state().loadedEnd - state().loadedStart);
+
+  // Opening another session ends the run, and its late page is not installed.
+  openWindow("A", 700, 1000);
+  const left = loadAll();
+  await waitForRange(400, 700);
+  openWindow("B", 9970, 10000);
+  replyRange();
+  await left.done;
+  assert.equal(left.count(), 1);
+  assert.deepEqual([state().selectedFilePath, state().loadedStart, state().messages.length], ["B", 9970, 30]);
+
+  // Scrolling keeps its small pages.
+  openWindow("A", 700, 1000);
+  const scrolled = state().loadMoreMessages();
+  await waitForRange(670, 700);
+  replyRange();
+  await scrolled;
+
+  // Results of a session that grew: stay on the same hit, or the next one.
+  const grown = [
+    { messageIndex: 5, blockIndex: 0, count: 1 },
+    { messageIndex: 82, blockIndex: 0, count: 2 },
+    { messageIndex: 82, blockIndex: 1, count: 4 },
+    { messageIndex: 200, blockIndex: 0, count: 1 },
+  ];
+  const before = indexMatches("q", grown.slice(1, 3)).select(3);
+  const place = placeOf(before);
+  assert.deepEqual(place, { messageIndex: 82, blockIndex: 1, relative: 1 });
+  const after = indexMatches("q", grown).select(occurrenceAt(grown, place));
+  assert.equal(after.occurrence, 4);
+  assert.deepEqual(placeOf(after), place);
+  assert.equal(occurrenceAt(grown, { messageIndex: 82, blockIndex: 1, relative: 9 }), 6, "Fewer hits in the block");
+  assert.equal(occurrenceAt(grown, { messageIndex: 100, blockIndex: 0, relative: 0 }), 7, "A vanished hit moves on");
+  assert.equal(occurrenceAt(grown, { messageIndex: 900, blockIndex: 0, relative: 0 }), 7);
+  assert.equal(occurrenceAt([], place), 0);
+
+  // Rail ticks: at most one per step, and no hit is lost by merging.
+  const dense = indexMatches("q", Array.from({ length: 5000 }, (_, index) => ({ messageIndex: index, blockIndex: 0, count: 2 }))).select(0);
+  const ticks = hitTicks(dense.byMessage, 5000, 200);
+  assert.equal(ticks.length, 200);
+  assert.equal(ticks.reduce((sum, tick) => sum + tick.count, 0), 10000);
+  assert.deepEqual([ticks[0].percent, ticks.at(-1).percent], [0, 100]);
+  assert.deepEqual(hitTicks(indexMatches("q", [{ messageIndex: 0, blockIndex: 0, count: 1 }]).select(0).byMessage, 1, 0.5), [{ percent: 0, count: 1 }]);
+
+  // Question filter: every word has to match, in any order.
+  const previews = ["Fix the login page", "登录页 报错", "page layout"];
+  assert.deepEqual(filterByTerms(previews, " PAGE  fix ", (item) => item), ["Fix the login page"]);
+  assert.deepEqual(filterByTerms(previews, "登录", (item) => item), ["登录页 报错"]);
+  assert.equal(filterByTerms(previews, "  ", (item) => item), previews);
+
+  // Following the end: leaving it is immediate, content growth is not leaving.
+  const at = (scrollTop, scrollHeight = 1000) => ({ scrollTop, scrollHeight, clientHeight: 200 });
+  assert.equal(followAfterScroll(true, at(800), at(800, 1600)), true, "Growth keeps following");
+  assert.equal(followAfterScroll(true, at(800), at(790)), false, "A small step up stops it");
+  assert.equal(followAfterScroll(false, at(300), at(500)), false);
+  assert.equal(followAfterScroll(false, at(700), at(770)), true, "Returning near the end resumes it");
+  assert.equal(followAfterScroll(true, at(800), at(600, 850)), true, "Shorter content is not a step up");
+  assert.equal(isNearBottom(at(700)), false);
+
+  // File changes: quiet period, but with an upper limit while writes go on.
+  const realTimers = [globalThis.setTimeout, globalThis.clearTimeout];
+  let clock = 0, nextTimer = 0;
+  const pendingTimers = new Map();
+  globalThis.setTimeout = (callback, delay) => { pendingTimers.set(++nextTimer, { callback, due: clock + delay }); return nextTimer; };
+  globalThis.clearTimeout = (id) => { pendingTimers.delete(id); };
+  const advance = (ms) => {
+    clock += ms;
+    for (const [id, timer] of [...pendingTimers]) {
+      if (timer.due <= clock && pendingTimers.delete(id)) timer.callback();
+    }
+  };
+  try {
+    const flushed = [];
+    const batcher = createChangeBatcher((paths) => flushed.push([clock, paths]), 2000, 4000);
+    for (let index = 0; index < 10; index++) { batcher.add([`/f${index % 2}`]); advance(1000); }
+    assert.deepEqual(flushed, [[4000, ["/f0", "/f1"]], [8000, ["/f0", "/f1"]]]);
+    advance(1000);
+    assert.equal(flushed.length, 3);
+    batcher.add(["/known"]); batcher.add(undefined); advance(2000);
+    assert.equal(flushed.at(-1)[1], undefined, "Unknown changes refresh everything");
+    batcher.add(["/x"]); batcher.cancel(); advance(9000);
+    assert.equal(flushed.length, 4);
+  } finally { [globalThis.setTimeout, globalThis.clearTimeout] = realTimers; }
+  assert.equal(changesInclude(["C:\\Data\\sessions"], "c:/data/sessions/a.jsonl"), true);
+  assert.equal(changesInclude(["/data/sessions"], "/data/sessions-other/a.jsonl"), false);
+  assert.equal(changesInclude([], "/a"), false);
+  assert.equal(changesInclude(undefined, "/a"), true);
+
   const tauriApi = await import("../src/services/tauriApi.ts");
   const query = "中文 +%&.*";
   const hits = [
@@ -266,7 +389,7 @@ try {
   const fetches = [];
   globalThis.fetch = async (url) => {
     fetches.push(new URL(url));
-    return new Response(JSON.stringify({ messageIndex: 321 }), { status: 200 });
+    return Response.json({ messageIndex: 321 });
   };
   try {
     const webApi = await import("../src/services/webApi.ts");
@@ -279,9 +402,27 @@ try {
       assert.equal(new URL(url).pathname, "/api/messages/find");
       assert.equal(options.method, "POST");
       assert.deepEqual(JSON.parse(options.body), { source: "codex", filePath: path, query, includeDetails: false });
-      return new Response(JSON.stringify(hits));
+      return Response.json(hits);
     };
     assert.deepEqual(await webApi.findInSession("codex", path, query, false), hits);
+
+    // Nodes older than 3.9 ignore new parameters and answer unknown routes with their web page.
+    let answer;
+    globalThis.fetch = async () => answer();
+    const oldHits = [{ sessionId: "a", tags: ["x"] }, { sessionId: "b", tags: null }];
+    answer = () => Response.json(oldHits);
+    assert.deepEqual(await webApi.globalSearch("claude", "q", 50, "all", { tags: ["x"] }), { results: [oldHits[0]], truncated: false });
+    assert.equal((await webApi.globalSearch("claude", "q", 2)).truncated, true);
+    answer = () => new Response("<!doctype html>", { headers: { "content-type": "text/html" } });
+    await assert.rejects(webApi.getSearchIndexStatus(), /版本较旧/);
+    answer = () => new Response("everything");
+    assert.equal(await webApi.exportSession("claude", path, "markdown"), "everything");
+    await assert.rejects(webApi.exportSession("claude", path, "markdown", "conversation"), /版本较旧/);
+    answer = () => new Response("dialogue", { headers: { "x-export-content": "conversation" } });
+    assert.equal(await webApi.exportSession("claude", path, "markdown", "conversation"), "dialogue");
+    answer = () => Response.json({ records: [{ model: "m" }], total: 1 });
+    await assert.rejects(webApi.getRequestLog("claude", { sourceDeleted: true }), /版本较旧/);
+    assert.equal((await webApi.getRequestLog("claude", { sourceDeleted: false })).total, 1);
   } finally { globalThis.fetch = savedFetch; }
 
   console.log("Message deep-link navigation regression checks passed");

@@ -23,19 +23,19 @@ description: 下载安装 AI Session Viewer，首次启动后浏览、搜索和�
 | 来源 | 会话目录 |
 |---|---|
 | Claude Code | `~/.claude/projects/` |
-| Codex CLI | `~/.codex/sessions/` |
+| Codex CLI | `~/.codex/sessions/`、`~/.codex/archived_sessions/` |
 | Grok CLI | `$GROK_HOME/sessions/`，默认 `~/.grok/sessions/` |
 | Oh My Pi | `~/.omp/agent/sessions/` |
 | Gemini CLI | `~/.gemini/tmp/` |
 | Antigravity | `~/.gemini/antigravity*/brain/` |
 
-`~` 在 Windows 上是 `C:\Users\<用户名>`。
+`~` 在 Windows 上是 `C:\Users\<用户名>`。设置了 `CLAUDE_CONFIG_DIR` 或 `CODEX_HOME` 时，读取对应目录。
 
 ## 3. 首次启动
 
 打开应用后会自动扫描上述目录：
 
-- **切换来源**：侧边栏顶部的一行图标，当前来源会被记住。
+- **切换来源**：侧边栏左侧窄栏的来源图标，当前来源会被记住。
 - **检查检测结果**：「工具 → 应用」列出每个来源在本机的会话目录和是否检测到，也可以在这里选择侧栏显示哪些来源。
 - **切换英文界面**：左下角「设置 → 显示设置 → 界面语言 / Language」。
 
@@ -52,7 +52,7 @@ description: 下载安装 AI Session Viewer，首次启动后浏览、搜索和�
 
 ## 5. 更新
 
-- **安装版**（`.exe` / `.msi` / `.dmg` / `.deb`）：启动后自动检查，发现新版可在应用内下载安装并重启。
+- **安装版**（`.exe` / `.msi` / `.dmg` / `.deb` / `.rpm` / `.AppImage`）：启动后自动检查，发现新版可在应用内下载安装并重启。3.8.1 及更早的 `.msi` 安装版需先手动安装一次新版本。
 - **便携版**（Windows `.zip`）：检测到新版后会打开对应的 GitHub Release 页面，手动下载替换。
 
 ## 在服务器上使用

@@ -867,12 +867,12 @@ function AskUserQuestionContent({
   interactive?: boolean;
 }) {
   const { t } = useTranslation();
+  const [draftAnswers, setDraftAnswers] = useState<Record<string, string | string[]>>({});
   if (result?.isError) {
     return <ErrorBlock content={result.content} />;
   }
 
   const questions = (parsed?.questions as AskQuestion[] | undefined) ?? [];
-  const [draftAnswers, setDraftAnswers] = useState<Record<string, string | string[]>>({});
   const answers = parseAnswerRecord(result?.content);
 
   if (questions.length === 0) {

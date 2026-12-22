@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
-use crate::{check_ws_origin, require_ws_auth, AllowedOrigins, AppToken, WsTicketStore};
+use crate::{require_ws_auth, AppToken, WsTicketStore};
 
 /// Minimum interval between sending file change events.
 /// Docker volume mounts can produce frequent inotify events,
@@ -36,9 +36,21 @@ pub fn start_file_watcher() -> FsChangeTx {
     let tx = Arc::new(tx);
     let tx_clone = tx.clone();
 
+    // Registered once, outside the retry loop, so it also works while no
+    // watcher could be created. No path is reported: the UI then reloads its
+    // lists only. A directory would count as a change to every session below
+    // it and re-read the open one, although only list entries were updated.
+    let counts_tx = tx.clone();
+    session_core::provider::codex::on_counts_changed(move || {
+        let _ = counts_tx.send(Vec::new());
+    });
+
     std::thread::spawn(move || {
+        // Files may have changed while no watcher was running.
+        let mut missed_changes = false;
         loop {
-            run_file_watcher_once(&tx_clone);
+            run_file_watcher_once(&tx_clone, missed_changes);
+            missed_changes = true;
             // The inner function only returns when the watcher dies. Pause
             // before respawning so a chronic failure can't pin a CPU core.
             tracing::warn!("file watcher exited; respawning in 5s");
@@ -51,7 +63,7 @@ pub fn start_file_watcher() -> FsChangeTx {
 
 /// One pass of the file watcher loop. Returns when the watcher fails or its
 /// event stream ends.
-fn run_file_watcher_once(tx_clone: &broadcast::Sender<Vec<String>>) {
+fn run_file_watcher_once(tx_clone: &broadcast::Sender<Vec<String>>, missed_changes: bool) {
     let (notify_tx, notify_rx) = std::sync::mpsc::channel();
 
     let mut watcher = match RecommendedWatcher::new(notify_tx, Config::default()) {
@@ -66,6 +78,10 @@ fn run_file_watcher_once(tx_clone: &broadcast::Sender<Vec<String>>) {
     let mut watched = [RootWatchState::default(); ROOT_COUNT];
     let mut changed = HashSet::new();
     let mut invalidated = HashSet::new();
+    if missed_changes {
+        // Marking every root as invalidated makes the first pass refresh it.
+        invalidated.extend(directories.iter().flatten().cloned());
+    }
 
     loop {
         let changed_roots = sync_root_watches(
@@ -133,11 +149,9 @@ pub async fn ws_handler(
     axum::extract::State(tx): axum::extract::State<FsChangeTx>,
     axum::extract::Extension(app_token): axum::extract::Extension<AppToken>,
     axum::extract::Extension(tickets): axum::extract::Extension<WsTicketStore>,
-    axum::extract::Extension(allowed_origins): axum::extract::Extension<AllowedOrigins>,
     headers: axum::http::HeaderMap,
     axum::extract::Query(query): axum::extract::Query<WsAuthQuery>,
 ) -> Result<Response, StatusCode> {
-    check_ws_origin(&headers, &allowed_origins)?;
     require_ws_auth(&headers, query.ticket.as_deref(), &app_token, &tickets)?;
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, tx)))
 }

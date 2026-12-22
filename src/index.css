@@ -314,6 +314,21 @@
   user-select: none;
 }
 
+/* Activity map: one hue in four steps, each theme with its own ramp (checked
+   for even lightness steps and >= 2:1 against the card). */
+:root { --activity-1: #5cb8ca; --activity-2: #2597ad; --activity-3: #13748a; --activity-4: #0b4f5e; }
+.dark { --activity-1: #155e6b; --activity-2: #1b8798; --activity-3: #22b3c8; --activity-4: #7be6f5; }
+.activity-0 { fill: hsl(var(--muted)); stroke: hsl(var(--border)); }
+.activity-1 { fill: var(--activity-1); }
+.activity-2 { fill: var(--activity-2); }
+.activity-3 { fill: var(--activity-3); }
+.activity-4 { fill: var(--activity-4); }
+.activity-cell { outline: none; }
+.activity-cell:is(:hover, :focus-visible) > :last-child { stroke: hsl(var(--foreground)); stroke-width: 1.5; }
+@media (forced-colors: active) {
+  .activity-0, .activity-1, .activity-2, .activity-3, .activity-4 { forced-color-adjust: none; }
+}
+
 /* Shared workspace layout: quiet surfaces, explicit actions, content first. */
 @layer components {
   .workspace-navigation { @apply relative z-40 h-full shrink-0; }

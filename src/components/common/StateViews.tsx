@@ -37,6 +37,22 @@ export function EmptyState({
   );
 }
 
+/** Shown above data that is still on screen after refreshing it failed. */
+export function RefreshErrorNotice({ message, onRetry, retrying = false, className = "" }: {
+  message: string;
+  onRetry: () => void;
+  retrying?: boolean;
+  className?: string;
+}) {
+  return (
+    <div role="alert" className={`flex items-center gap-2 rounded-md border border-warning/40 bg-warning/5 px-3 py-2 text-xs text-warning ${className}`}>
+      {retrying ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" /> : <AlertCircle className="h-3.5 w-3.5 shrink-0" />}
+      <span className="min-w-0 flex-1 break-words">{t("刷新失败，当前显示的是之前的数据：{{message}}", { message })}</span>
+      <button type="button" onClick={onRetry} disabled={retrying} className="shrink-0 underline disabled:opacity-60">{t("重试")}</button>
+    </div>
+  );
+}
+
 export function ErrorState({
   title,
   message,

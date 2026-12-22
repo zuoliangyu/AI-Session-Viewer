@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { isImeKey } from "../../utils/keyboard";
 
 /** Open dialogs, innermost last. Only the top one reacts to Escape, so a
  *  confirm opened over another dialog doesn't close both at once. */
@@ -18,8 +19,10 @@ export function EscapeToClose({ onClose, disabled = false }: { onClose: () => vo
     const id = Symbol("dialog");
     stack.push(id);
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || stack[stack.length - 1] !== id) return;
+      if (event.key !== "Escape" || isImeKey(event) || stack[stack.length - 1] !== id) return;
       if (disabledRef.current) return;
+      // Other listeners on window still run; the page skips handled events.
+      event.preventDefault();
       event.stopPropagation();
       onCloseRef.current();
     };

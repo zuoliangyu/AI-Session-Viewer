@@ -23,7 +23,11 @@ import { errorText } from "../../utils/errors";
 import type { ProjectEntry } from "../../types";
 import type {
   TransferConflictPolicy,
+  TransferExportOmission,
+  TransferExportPreview,
+  TransferExportRequest,
   TransferJob,
+  TransferOmissionReason,
   TransferPreview,
   TransferPreviewProject,
   RelocatePreview,
@@ -167,6 +171,101 @@ function ErrorBanner({ message, onClose }: { message: string; onClose: () => voi
 
 // ── Export ──
 
+const OMISSION_REASONS: Record<TransferOmissionReason, string> = {
+  get unreadable() { return t("无法读取或解压"); },
+  get unsupported() { return t("链接或不支持的文件"); },
+  get unrecognized() { return t("会话信息缺失或损坏，无法识别"); },
+  get disappeared() { return t("导出期间被删除或移动"); },
+  get sourceFailed() { return t("读取数据源失败"); },
+};
+
+/** What an export leaves out; renders nothing when it is complete. */
+function OmissionList({ omissions, done }: { omissions: TransferExportOmission[]; done: boolean }) {
+  const { t } = useTranslation();
+  if (omissions.length === 0) return null;
+  const total = omissions.reduce((sum, omission) => sum + omission.count, 0);
+  return (
+    <div role="alert" className="rounded-md border border-warning/50 bg-warning/10 p-3 text-xs space-y-2">
+      <div className="flex items-start gap-1.5 text-sm font-medium text-warning">
+        <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+        {done
+          ? t("有 {{count}} 项内容没有包含在导出文件中", { count: total })
+          : t("有 {{count}} 项内容无法导出", { count: total })}
+      </div>
+      <ul className="space-y-1.5">
+        {omissions.map((omission) => (
+          <li key={`${omission.source}-${omission.reason}`}>
+            <span className="font-medium">{getSourceLabel(omission.source)}</span>
+            {" · "}{OMISSION_REASONS[omission.reason]}{" · "}{t("{{count}} 项", { count: omission.count })}
+            <ul className="mt-0.5 pl-3 font-mono text-[11px] text-muted-foreground">
+              {omission.examples.map((example, index) => (
+                <li key={index} className="break-all">{example}</li>
+              ))}
+              {omission.count > omission.examples.length && <li>…</li>}
+            </ul>
+          </li>
+        ))}
+      </ul>
+      <p className="text-muted-foreground">{t("换电脑前请另外备份这些文件，或直接备份整个数据目录。")}</p>
+    </div>
+  );
+}
+
+function ExportScope() {
+  const { t } = useTranslation();
+  return (
+    <details className="rounded-md border border-border px-3 py-2 text-xs" open>
+      <summary className="cursor-pointer font-medium">{t("导出文件包含什么")}</summary>
+      <dl className="mt-2 space-y-1.5 text-muted-foreground">
+        <div>
+          <dt className="inline font-medium text-foreground">{t("包含：")}</dt>
+          <dd className="inline">{t("会话记录（含 Codex 已归档、已压缩的会话）、子代理记录、会话附件目录、Claude 项目记忆，以及本应用的别名、标签和收藏。")}</dd>
+        </div>
+        <div>
+          <dt className="inline font-medium text-foreground">{t("不包含：")}</dt>
+          <dd className="inline">{t("登录信息、各工具的配置、MCP 与 Skills、提示词历史、已删除会话的用量记录，以及项目代码本身。")}</dd>
+        </div>
+      </dl>
+      <p className="mt-2 text-warning">
+        {t("换电脑时，建议同时备份整个 ~/.codex 与 ~/.claude 目录。其中含有登录凭据，请勿分享。")}
+      </p>
+    </details>
+  );
+}
+
+const PREVIEW_DELAY_MS = 400;
+
+/** Scan what the current selection would export. */
+function useExportPreview(request: TransferExportRequest) {
+  const [preview, setPreview] = useState<TransferExportPreview | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setPreview(null);
+    setError(null);
+    if (request.sources.length === 0) {
+      setLoading(false);
+      return;
+    }
+    let stale = false;
+    setLoading(true);
+    const timer = setTimeout(() => {
+      api
+        .previewTransferExport(request)
+        .then((next) => { if (!stale) setPreview(next); })
+        .catch((e) => { if (!stale) setError(errorText(e)); })
+        .finally(() => { if (!stale) setLoading(false); });
+    }, PREVIEW_DELAY_MS);
+    return () => {
+      stale = true;
+      clearTimeout(timer);
+    };
+  }, [request]);
+
+  return { preview, loading, error };
+}
+
 type SourceChoice = { enabled: boolean; all: boolean; selected: Set<string> };
 
 function ExportSection() {
@@ -225,6 +324,7 @@ function ExportSection() {
     }),
     [choices],
   );
+  const { preview, loading: previewLoading, error: previewError } = useExportPreview(request);
 
   const handleExport = async () => {
     setError(null);
@@ -259,6 +359,7 @@ function ExportSection() {
       <p className="text-xs text-muted-foreground">
         {t("把所选数据源的原始会话文件（含子代理、附件、别名、标签与收藏）打包成一个 .zip，在另一台电脑上导入即可继续查看和续聊。")}
       </p>
+      <ExportScope />
 
       <div className="space-y-1.5">
         {TRANSFER_SOURCE_OPTIONS.map((option) => {
@@ -391,6 +492,30 @@ function ExportSection() {
 
       {error && <ErrorBanner message={error} onClose={() => setError(null)} />}
 
+      {!running && !summary && (
+        <>
+          {previewLoading && (
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              {t("正在检查可导出的内容...")}
+            </p>
+          )}
+          {previewError && (
+            <p className="text-xs text-warning">{t("无法检查可导出的内容：{{error}}", { error: previewError })}</p>
+          )}
+          {preview && (
+            <p className="text-xs text-muted-foreground">
+              {t("将导出 {{projects}} 个项目、{{sessions}} 个会话，共 {{size}}", {
+                projects: preview.projectCount,
+                sessions: preview.sessionCount,
+                size: formatBytes(preview.totalBytes),
+              })}
+            </p>
+          )}
+          {preview && <OmissionList omissions={preview.omissions} done={false} />}
+        </>
+      )}
+
       {running ? (
         <JobProgress job={job} onCancel={() => job && void api.cancelTransferJob(job.id)} />
       ) : (
@@ -439,6 +564,7 @@ function ExportSection() {
           )}
         </div>
       )}
+      {summary && <OmissionList omissions={summary.omissions ?? []} done />}
     </section>
   );
 }

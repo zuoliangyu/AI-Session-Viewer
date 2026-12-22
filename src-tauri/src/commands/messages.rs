@@ -163,6 +163,21 @@ pub async fn find_in_session(
     .map_err(|error| error.to_string())?
 }
 
+/// Fetch one image of a message, only after the user asked for it.
+#[tauri::command]
+pub async fn get_message_image(
+    source: String,
+    file_path: String,
+    image_ref: String,
+) -> Result<session_core::models::message::MessageImage, String> {
+    let path = validate_session_file(&source, &file_path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        session_core::sources::load_message_image(&source, &path, &image_ref)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub async fn get_message_location(
     source: String,

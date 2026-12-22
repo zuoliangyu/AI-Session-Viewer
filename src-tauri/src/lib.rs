@@ -17,7 +17,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(navigation::init())
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(ChatProcessState::new())
@@ -42,10 +41,12 @@ pub fn run() {
             commands::messages::get_question_index,
             commands::messages::find_in_session,
             commands::messages::get_message_location,
+            commands::messages::get_message_image,
             commands::perf::report_perf_events,
             commands::trajectory::get_trajectory,
             commands::export::export_session,
             commands::export::write_export_file,
+            commands::transfer::transfer_export_preview,
             commands::transfer::transfer_start_export,
             commands::transfer::transfer_inspect,
             commands::transfer::transfer_start_import,
@@ -55,6 +56,10 @@ pub fn run() {
             commands::transfer::transfer_start_relocate,
             commands::progress::get_scan_progress,
             commands::search::global_search,
+            commands::search_index::get_search_index_status,
+            commands::search_index::set_search_index_enabled,
+            commands::search_index::rebuild_search_index,
+            commands::search_index::clear_search_index,
             commands::skills::list_skills,
             commands::skills::get_skill_content,
             commands::skills::delete_skill,
@@ -63,6 +68,9 @@ pub fn run() {
             commands::stats::get_request_log,
             commands::stats::get_project_costs,
             commands::stats::get_session_cost,
+            commands::usage_ledger::get_usage_ledger_status,
+            commands::usage_ledger::set_usage_ledger_delete_with_session,
+            commands::usage_ledger::clear_deleted_usage,
             commands::pricing::get_pricing_status,
             commands::pricing::set_pricing_auto_update,
             commands::pricing::refresh_pricing,
@@ -96,10 +104,13 @@ pub fn run() {
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
 
-            let handle = app.handle().clone();
-            if let Err(e) = watcher::fs_watcher::start_watcher(handle) {
-                eprintln!("Warning: Failed to start file watcher: {}", e);
-            }
+            watcher::fs_watcher::start_watcher(app.handle().clone());
+
+            // Opt-in as well: the thread idles while the search index is off.
+            session_core::search_index::start();
+
+            // Keeps the usage of sessions that a CLI cleans up later.
+            session_core::usage_ledger::start_background_recording();
 
             // Online price updates are opt-in; both calls are no-ops while off.
             tauri::async_runtime::spawn(async {

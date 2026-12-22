@@ -146,26 +146,50 @@ fn compose_path(cli_path: &str) -> Result<Option<std::ffi::OsString>, String> {
         .map_err(|e| format!("Failed to compose PATH for chat CLI: {e}"))
 }
 
+/// Session ids to resume come from the client. Both CLIs use hyphenated
+/// UUIDs; anything else (such as a value starting with `--`) is refused.
+pub fn validate_session_id(session_id: &str) -> Result<(), String> {
+    if session_id.len() == 36 && uuid::Uuid::parse_str(session_id).is_ok() {
+        Ok(())
+    } else {
+        Err("会话 id 格式无效，无法继续对话".to_string())
+    }
+}
+
+/// Model names are free text (relays use their own), but never an option.
+fn validate_model(model: &str) -> Result<(), String> {
+    if model.starts_with('-') || model.chars().any(char::is_control) {
+        return Err("模型名称无效".to_string());
+    }
+    Ok(())
+}
+
 /// Arguments for one headless Claude turn:
-/// `[--resume <id>] -p [--model m] --output-format stream-json
+/// `[--resume=<id>] -p [--model=<m>] --output-format stream-json
 ///  --include-partial-messages --verbose [--dangerously-skip-permissions] -- <prompt>`.
+///
+/// Client-supplied values are validated and attached with `=`, so none of
+/// them can be read as an option of its own.
 pub fn claude_print_args(
     prompt: &str,
     model: &str,
     skip_permissions: bool,
     resume_session_id: Option<&str>,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     if let Some(session_id) = resume_session_id {
-        args.push("--resume".to_string());
-        args.push(session_id.to_string());
+        validate_session_id(session_id)?;
+        args.push(format!("--resume={session_id}"));
     }
     args.push("-p".to_string());
     if !model.is_empty() {
+        validate_model(model)?;
         // Claude CLI expects full names like "claude-sonnet-4-6", not the
         // API-style "-latest" aliases.
-        args.push("--model".to_string());
-        args.push(model.strip_suffix("-latest").unwrap_or(model).to_string());
+        args.push(format!(
+            "--model={}",
+            model.strip_suffix("-latest").unwrap_or(model)
+        ));
     }
     args.extend(
         ["--output-format", "stream-json", "--include-partial-messages", "--verbose"]
@@ -177,7 +201,7 @@ pub fn claude_print_args(
     // `--` ends option parsing so a prompt starting with `-` is never read as a flag.
     args.push("--".to_string());
     args.push(prompt.to_string());
-    args
+    Ok(args)
 }
 
 // ── Running one turn (shared by the desktop and web chat) ──
@@ -237,7 +261,7 @@ pub async fn run_claude_turn(
         turn.model,
         turn.skip_permissions,
         turn.resume_session_id,
-    ));
+    )?);
     apply_cli_env(&mut cmd, "claude", turn.cli_path, turn.credentials)?;
     cmd.current_dir(turn.project_dir);
     // No interactive terminal: a closed stdin keeps the CLI from waiting on
@@ -318,7 +342,8 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
 
 /// Run a Codex turn through the shared `codex app-server`: open (or resume)
 /// the thread, report its id and history, then stream notifications until
-/// the turn ends. Cancellation or a gone client interrupts the turn.
+/// the turn ends. Cancellation or a gone client interrupts the turn. A failed
+/// turn is an `Err` carrying Codex's own message; `Ok(false)` means stopped.
 pub async fn run_codex_turn(
     credentials: &ResolvedCliCredentials,
     project_dir: &str,
@@ -331,6 +356,10 @@ pub async fn run_codex_turn(
     if *cancel.borrow() {
         return Ok(false);
     }
+    if let Some(thread_id) = resume_thread_id {
+        validate_session_id(thread_id)?;
+    }
+    validate_model(model)?;
     let server = crate::codex_app_server::CodexAppServer::global();
     let model = (!model.is_empty()).then_some(model);
     let opened = server
@@ -371,6 +400,7 @@ pub async fn run_codex_turn(
             }
         };
         let outcome = notification.turn_outcome();
+        let failure = notification.failure_message();
         let delivered = sink
             .send(ChatEvent::Notification {
                 method: notification.method,
@@ -382,7 +412,10 @@ pub async fn run_codex_turn(
             return Ok(false);
         }
         if let Some(success) = outcome {
-            return Ok(success);
+            return match failure {
+                Some(message) => Err(message),
+                None => Ok(success),
+            };
         }
     }
 }
@@ -393,10 +426,30 @@ mod tests {
 
     #[test]
     fn claude_args_end_options_before_prompt() {
-        let args = claude_print_args("--dangerously-skip-permissions", "claude-x-latest", false, Some("abc"));
-        assert_eq!(&args[..3], ["--resume", "abc", "-p"]);
-        assert!(args.contains(&"claude-x".to_string()));
+        let id = "0198c0de-1234-7abc-8def-0123456789ab";
+        let args =
+            claude_print_args("--dangerously-skip-permissions", "claude-x-latest", false, Some(id))
+                .unwrap();
+        assert_eq!(args[..2], [format!("--resume={id}"), "-p".to_string()]);
+        assert!(args.contains(&"--model=claude-x".to_string()));
         assert!(!args[..args.len() - 1].contains(&"--dangerously-skip-permissions".to_string()));
         assert_eq!(&args[args.len() - 2..], ["--", "--dangerously-skip-permissions"]);
+    }
+
+    #[test]
+    fn client_values_cannot_become_options() {
+        for id in [
+            "",
+            "abc",
+            "--dangerously-skip-permissions",
+            "{0198c0de-1234-7abc-8def-0123456789ab}",
+            "0198c0de12347abc8def0123456789ab",
+            "0198c0de-1234-7abc-8def-0123456789ab --debug",
+        ] {
+            assert!(claude_print_args("hi", "", false, Some(id)).is_err(), "{id}");
+        }
+        assert!(claude_print_args("hi", "--mcp-config=x", false, None).is_err());
+        assert!(claude_print_args("hi", "a\nb", false, None).is_err());
+        assert!(claude_print_args("hi", "vendor/claude-x[1m]", false, None).is_ok());
     }
 }

@@ -52,6 +52,7 @@ export function blockSource(block: DisplayContentBlock): string {
     case "function_call": return block.name + "\n" + block.arguments;
     case "tool_result": return block.content;
     case "function_call_output": return block.output;
+    case "image": return "";
   }
 }
 

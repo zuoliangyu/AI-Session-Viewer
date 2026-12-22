@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
-import { safeMarkdownHref, openMarkdownExternalLink } from "../src/services/markdownLinks.ts";
+import { markdownImage, safeMarkdownHref, openMarkdownExternalLink } from "../src/services/markdownLinks.ts";
 
 const opened = [];
 const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
@@ -36,6 +36,16 @@ try {
   await openMarkdownExternalLink("#details");
   assert.deepEqual(opened, ["https://example.com/docs", "mailto:reader@example.com", "http://[::1]:3000/docs", "mailto:?subject=Report", "mailto:+tag@example.com"]);
   for (const href of ["file:///tmp/file", "javascript:alert(1)", "--enable-debugging", "https://example.com\n"]) assert(!shellScope.test(href), href);
+  // Images: only embedded ones appear by themselves, remote ones name their host.
+  const pixel = "data:image/png;base64,iVBORw0KGgo=";
+  assert.deepEqual(markdownImage(pixel), { kind: "inline", src: pixel });
+  assert.deepEqual(markdownImage("https://img.example.com:8443/a.png?u=1"),
+    { kind: "remote", src: "https://img.example.com:8443/a.png?u=1", host: "img.example.com:8443" });
+  assert.equal(markdownImage("//cdn.example.com/a.png").host, "cdn.example.com");
+  for (const src of [undefined, "", "a.png", "/a.png", "file:///etc/passwd", "javascript:alert(1)", "data:text/html,x", "https://user:secret@example.com/a.png"]) {
+    assert.equal(markdownImage(src).kind, "unavailable", String(src));
+  }
+
   console.log("Markdown link safety checks passed");
 } finally {
   hooks.deregister();

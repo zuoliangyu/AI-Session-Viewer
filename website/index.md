@@ -31,7 +31,7 @@ features:
     linkText: 消息详情
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M8 17v-5"/><path d="M13 17V8"/><path d="M18 17v-3"/></svg>'
     title: 搜索与花费统计
-    details: 跨项目、跨来源全文搜索，结果直达对应消息；按日期、模型和项目统计 Token 与花费，支持逐请求账单。
+    details: 在当前来源的全部项目中全文搜索，结果直达对应消息；按日期、模型和项目统计 Token 与花费，支持逐请求账单。
     link: /guide/features#token-统计与花费分析
     linkText: 统计口径
   - icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>'

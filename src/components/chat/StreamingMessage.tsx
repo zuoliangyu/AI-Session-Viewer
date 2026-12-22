@@ -8,11 +8,8 @@ import {
   Brain,
   Settings,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
-import { SyntaxHighlighter } from "../common/SyntaxHighlighter";
 import { ToolViewer, normalizeToolName } from "./tool-viewers/ToolViewers";
-import { cleanMessageText, wrapAsciiArt } from "../message/utils";
+import { MarkdownContent } from "../message/MarkdownContent";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { useAppStore } from "../../stores/appStore";
 import { formatDateTime } from "../../utils/dateTime";
@@ -33,6 +30,8 @@ interface Props {
 }
 
 type ToolResultData = { content: string; isError: boolean };
+
+const MARKDOWN_CLASS_NAME = "prose prose-sm max-w-none text-sm leading-relaxed [&>*:first-child]:mt-0 [&>*:last-child]:mb-0";
 
 function getRelevantToolResultIds(message: ChatMessage): string[] {
   const ids: string[] = [];
@@ -318,10 +317,8 @@ function UserMsg({
         {message.content.map((block, i) => {
           if (block.type === "text") {
             return (
-              <div key={i} className="bg-primary/10 rounded-2xl px-4 py-2.5 text-sm leading-relaxed">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                  {wrapAsciiArt(cleanMessageText(block.text))}
-                </ReactMarkdown>
+              <div key={i} className="bg-primary/10 rounded-2xl px-4 py-2.5">
+                <MarkdownContent content={block.text} className={MARKDOWN_CLASS_NAME} />
               </div>
             );
           }
@@ -340,7 +337,7 @@ function UserMsg({
               >
                 <pre className="whitespace-pre-wrap break-all">
                   {block.content.length > 2000
-                    ? block.content.slice(0, 2000) + "\n... (truncated)"
+                    ? `${block.content.slice(0, 2000)}\n${t("...（已截断）")}`
                     : block.content}
                 </pre>
               </div>
@@ -412,7 +409,8 @@ function AssistantMsg({
         </div>
         {displayBlocks.map((block, i) => (
           <ContentBlockRenderer
-            key={i}
+            key={block.type === "tool_use" && block.id ? `tool-${block.id}`
+              : block.streamIndex !== undefined ? `stream-${block.streamIndex}` : i}
             block={block}
             toolResultMap={toolResultMap}
             onSubmitAnswers={onSubmitAnswers}
@@ -439,11 +437,12 @@ function ContentBlockRenderer({
 }) {
   useTranslation();
   if (block.type === "text") {
-    return <TextBlock text={block.text} />;
+    if (!block.text) return null;
+    return <MarkdownContent content={block.text} className={MARKDOWN_CLASS_NAME} streaming={block.streaming === true} />;
   }
 
   if (block.type === "thinking") {
-    return <ThinkingBlock text={block.text} />;
+    return block.text ? <ThinkingBlock text={block.text} /> : null;
   }
 
   if (block.type === "tool_use") {
@@ -465,90 +464,6 @@ function ContentBlockRenderer({
   }
 
   return null;
-}
-
-/* ── Text block with markdown ── */
-
-function TextBlock({ text }: { text: string }) {
-  useTranslation();
-  return (
-    <div className="prose prose-sm max-w-none text-sm leading-relaxed [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          code({ className, children, ...props }) {
-            const match = /language-(\w+)/.exec(className || "");
-            const codeStr = String(children).replace(/\n$/, "");
-            if (match) {
-              return (
-                <SyntaxHighlighter
-                  language={match[1]}
-                  PreTag="div"
-                  className="rounded-md text-xs !mt-2 !mb-2"
-                >
-                  {codeStr}
-                </SyntaxHighlighter>
-              );
-            }
-            return (
-              <code className="bg-muted px-1.5 py-0.5 rounded text-xs font-mono" {...props}>
-                {children}
-              </code>
-            );
-          },
-          pre({ children }) {
-            return (
-              <div className="not-prose my-2">
-                <pre className="rounded-md bg-muted border border-border p-3 text-xs font-mono overflow-x-auto [&>code]:bg-transparent [&>code]:p-0 [&>code]:rounded-none">
-                  {children}
-                </pre>
-              </div>
-            );
-          },
-          a({ href, children }) {
-            return (
-              <a href={href} target="_blank" rel="noopener noreferrer" className="text-primary hover:text-primary/80 underline underline-offset-2">
-                {children}
-              </a>
-            );
-          },
-          ul({ children }) {
-            return <ul className="list-disc pl-5 my-2 space-y-0.5">{children}</ul>;
-          },
-          ol({ children }) {
-            return <ol className="list-decimal pl-5 my-2 space-y-0.5">{children}</ol>;
-          },
-          li({ children }) {
-            return <li className="text-sm">{children}</li>;
-          },
-          h1({ children }) {
-            return <h1 className="text-lg font-bold mt-4 mb-2">{children}</h1>;
-          },
-          h2({ children }) {
-            return <h2 className="text-base font-bold mt-3 mb-2">{children}</h2>;
-          },
-          h3({ children }) {
-            return <h3 className="text-sm font-bold mt-3 mb-1">{children}</h3>;
-          },
-          blockquote({ children }) {
-            return (
-              <blockquote className="border-l-2 border-border pl-3 my-2 text-muted-foreground italic">
-                {children}
-              </blockquote>
-            );
-          },
-          hr() {
-            return <hr className="border-border my-4" />;
-          },
-          p({ children }) {
-            return <p className="my-2 leading-relaxed">{children}</p>;
-          },
-        }}
-      >
-        {wrapAsciiArt(cleanMessageText(text))}
-      </ReactMarkdown>
-    </div>
-  );
 }
 
 /* ── Thinking block ── */
@@ -602,14 +517,14 @@ function FallbackToolResult({ content, isError }: { content: string; isError: bo
         className={`w-full flex items-center gap-2 px-3 py-1.5 text-xs ${isError ? "bg-destructive/5" : "bg-muted/30"} hover:bg-muted/50 transition-colors`}
       >
         <span className={isError ? "text-destructive" : "text-muted-foreground"}>
-          {isError ? "Error" : "Result"} ({content.length} chars)
+          {isError ? t("错误（{{n}} 个字符）", { n: content.length }) : t("结果（{{n}} 个字符）", { n: content.length })}
         </span>
         {expanded ? <ChevronDown className="w-3 h-3 ml-auto" /> : <ChevronRight className="w-3 h-3 ml-auto" />}
       </button>
       {expanded && (
         <div className="p-3 text-xs font-mono bg-muted/10 overflow-x-auto max-h-96 overflow-y-auto">
           <pre className="whitespace-pre-wrap break-all">
-            {content.length > 10000 ? content.slice(0, 10000) + "\n... (truncated)" : content}
+            {content.length > 10000 ? `${content.slice(0, 10000)}\n${t("...（已截断）")}` : content}
           </pre>
         </div>
       )}

@@ -61,16 +61,26 @@ pub async fn get_invalid_sessions(
 /// Move a session to the recycle bin. The path must be an actual session of
 /// the source's root and belong to the given project and session id, so an
 /// IPC caller can't hand us e.g. `~/.ssh/id_rsa`.
+///
+/// `only_if_empty` (bulk cleanup of empty sessions) re-checks the file and
+/// refuses to delete a session that has messages by now.
 #[tauri::command]
 pub async fn delete_session(
     file_path: String,
     source: String,
     project_id: String,
     session_id: String,
+    only_if_empty: Option<bool>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         metadata::validate_session_id(&session_id)?;
-        sources::delete_session(&source, &file_path, Some(&project_id), Some(&session_id))
+        sources::delete_session(
+            &source,
+            &file_path,
+            Some(&project_id),
+            Some(&session_id),
+            only_if_empty.unwrap_or(false),
+        )
     })
     .await
     .map_err(|error| format!("会话删除任务失败: {error}"))?

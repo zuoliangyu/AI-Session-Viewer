@@ -40,7 +40,12 @@ export interface ContinueChatParams {
 
 // Unified chat message (parsed from stream)
 export interface ChatMessage {
+  /** Local identity, stable while the message grows (React key). */
   id: string;
+  /** The CLI's own `message.id`; events sharing it describe one message. */
+  cliMessageId?: string;
+  /** Opened by `message_start` and still able to receive deltas. */
+  open?: boolean;
   role: "system" | "user" | "assistant" | "tool";
   content: ChatContentBlock[];
   model?: string;
@@ -55,11 +60,19 @@ export interface TokenUsage {
   cacheReadInputTokens: number;
 }
 
-export type ChatContentBlock =
+interface StreamedBlock {
+  /** Block index in the CLI stream. Not the array position: some block types are never shown. */
+  streamIndex?: number;
+  /** Built from deltas; the complete block has not arrived yet. */
+  streaming?: boolean;
+}
+
+export type ChatContentBlock = StreamedBlock & (
   | { type: "text"; text: string }
   | { type: "thinking"; text: string }
   | { type: "tool_use"; id: string; name: string; input: string }
-  | { type: "tool_result"; toolUseId: string; content: string; isError: boolean };
+  | { type: "tool_result"; toolUseId: string; content: string; isError: boolean }
+);
 
 export interface CliConfig {
   source: string;

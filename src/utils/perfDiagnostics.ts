@@ -23,7 +23,6 @@ export type MessageRequestStage =
   | "older"
   | "newer"
   | "jump"
-  | "reload"
   | "background";
 
 export interface PendingMessageCommit {
@@ -152,6 +151,8 @@ function getMessageBlockChars(message: DisplayMessage): number {
         return total + block.arguments.length;
       case "function_call_output":
         return total + block.output.length;
+      case "image":
+        return total;
     }
   }, 0);
 }

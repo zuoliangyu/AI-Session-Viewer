@@ -20,6 +20,7 @@ import {
   Search,
   Wrench,
 } from "lucide-react";
+import { ErrorState } from "../common/StateViews";
 import { api } from "../../services/api";
 import type {
   Trajectory,
@@ -383,12 +384,12 @@ function RecordDetail({ record }: { record: TrajectoryRecord }) {
   return (
     <div className="border-b border-border bg-muted/20 px-4 py-3 text-xs">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-muted-foreground">
-        <span>{record.kind}</span>
-        <span>Turn {record.turn}</span>
-        <span>Step {record.step ?? "—"}</span>
+        <span>{RECORD_KIND_LABELS[record.kind] ?? record.kind}</span>
+        <span>{t("第 {{n}} 轮", { n: record.turn })}</span>
+        <span>{t("第 {{n}} 步", { n: record.step ?? "—" })}</span>
         <span>{formatTime(record.timestamp)}</span>
         {record.callId && (
-          <span className="font-mono">call {record.callId}</span>
+          <span className="font-mono">{t("调用 ID：{{id}}", { id: record.callId })}</span>
         )}
       </div>
       {(record.input || record.output) && (
@@ -463,7 +464,7 @@ const TurnBlock = memo(function TurnBlock({
         ) : (
           <ChevronRight className="h-4 w-4 shrink-0" />
         )}
-        <span className="font-semibold">Turn {turn.index}</span>
+        <span className="font-semibold">{t("第 {{n}} 轮", { n: turn.index })}</span>
         <span className={`text-xs ${statusClass(turn.status)}`}>
           {turn.status === "complete"
             ? t("完成")
@@ -526,6 +527,7 @@ export function TrajectoryView({ source, filePath }: TrajectoryViewProps) {
   const [pagingError, setPagingError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState("all");
+  const [reloadKey, setReloadKey] = useState(0);
 
   const requestTrajectory = useCallback(
     async (
@@ -636,7 +638,7 @@ export function TrajectoryView({ source, filePath }: TrajectoryViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [requestTrajectory]);
+  }, [requestTrajectory, reloadKey]);
 
   const availableKinds = useMemo(
     () =>
@@ -753,10 +755,11 @@ export function TrajectoryView({ source, filePath }: TrajectoryViewProps) {
     );
   if (error)
     return (
-      <div className="mx-auto mt-8 flex max-w-xl items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive">
-        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-        <span className="break-words">{error}</span>
-      </div>
+      <ErrorState
+        title={t("轨迹加载失败")}
+        message={error}
+        onRetry={() => setReloadKey((value) => value + 1)}
+      />
     );
   if (!trajectory) return null;
 
@@ -775,11 +778,11 @@ export function TrajectoryView({ source, filePath }: TrajectoryViewProps) {
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span>
-              {trajectory.stats.turns} turns
+              {t("{{n}} 轮", { n: trajectory.stats.turns })}
               {!trajectory.pagination.complete && t("（当前片段）")}
             </span>
             <span>
-              {trajectory.stats.records} records
+              {t("{{n}} 条记录", { n: trajectory.stats.records })}
               {!trajectory.pagination.complete && t("（当前片段）")}
             </span>
             <span>
@@ -809,6 +812,14 @@ export function TrajectoryView({ source, filePath }: TrajectoryViewProps) {
                 ? t("全量轨迹补全失败，当前显示最近片段")
                 : t("正在后台补全全局统计与早期轨迹...")}
             </span>
+            {enrichmentError && (
+              <button
+                type="button"
+                onClick={() => setReloadKey((value) => value + 1)}
+                className="ml-auto shrink-0 underline"
+              >
+                {t("重试")}</button>
+            )}
           </div>
         )}
         <section className="rounded-lg border border-border bg-card p-3">

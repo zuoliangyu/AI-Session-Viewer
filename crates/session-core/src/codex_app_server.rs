@@ -62,14 +62,61 @@ impl CodexNotification {
         self.params.get("turn")?.get("id")?.as_str()
     }
 
-    /// `Some(success)` when this notification ends the turn.
+    /// `turn/completed` also reports interrupted and failed turns through
+    /// `turn.status`; releases without the field only sent it on success.
+    fn turn_status(&self) -> &str {
+        self.params
+            .get("turn")
+            .and_then(|turn| turn.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("completed")
+    }
+
+    /// `Some(success)` when this notification ends the turn. An `error` that
+    /// Codex is about to retry (`willRetry`) does not.
     pub fn turn_outcome(&self) -> Option<bool> {
         match self.method.as_str() {
-            "turn/completed" => Some(true),
-            "turn/failed" | "error" => Some(false),
+            "turn/completed" => Some(self.turn_status() == "completed"),
+            "turn/failed" => Some(false),
+            "error" => {
+                let will_retry = self.params.get("willRetry").and_then(Value::as_bool);
+                (will_retry != Some(true)).then_some(false)
+            }
             _ => None,
         }
     }
+
+    /// Why the turn failed, when this notification ends it with a failure.
+    /// An interrupted turn is not one.
+    pub fn failure_message(&self) -> Option<String> {
+        if self.turn_outcome() != Some(false)
+            || (self.method == "turn/completed" && self.turn_status() == "interrupted")
+        {
+            return None;
+        }
+        let message = |value: Option<&Value>| {
+            value?
+                .get("message")?
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        message(self.params.get("turn").and_then(|turn| turn.get("error")))
+            .or_else(|| message(self.params.get("error")))
+            .or_else(|| message(Some(&self.params)))
+            .or_else(|| Some("Codex 未能完成这一轮对话".to_string()))
+    }
+}
+
+/// Notification this client adds to the stream when it had to turn down a
+/// request from Codex; `params` = `{ threadId, turnId, request, message }`.
+pub const REQUEST_DECLINED: &str = "viewer/requestDeclined";
+
+/// Threads opened here run unattended: nobody can answer an approval prompt,
+/// so new and resumed threads get the same non-interactive policy.
+fn apply_thread_policy(params: &mut Value) {
+    params["sandbox"] = json!("workspace-write");
+    params["approvalPolicy"] = json!("never");
 }
 
 /// Result of opening a thread for one chat turn.
@@ -449,11 +496,10 @@ impl CodexAppServer {
     ) -> Result<Value, String> {
         let mut params = json!({
             "cwd": cwd,
-            "sandbox": "workspace-write",
-            "approvalPolicy": "never",
             "experimentalRawEvents": false,
             "persistExtendedHistory": false,
         });
+        apply_thread_policy(&mut params);
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             params["model"] = json!(m);
         }
@@ -472,6 +518,7 @@ impl CodexAppServer {
             "cwd": cwd,
             "persistExtendedHistory": false,
         });
+        apply_thread_policy(&mut params);
         if let Some(m) = model.filter(|s| !s.is_empty()) {
             params["model"] = json!(m);
         }
@@ -678,11 +725,21 @@ async fn spawn_runtime(
         let pending = pending.clone();
         let subscribers = subscribers.clone();
         let alive = alive.clone();
+        // Weak: dropping the Runtime must still close the child's stdin.
+        let replies = stdin_tx.downgrade();
         tokio::spawn(async move {
             let reader = BufReader::new(stdout);
             let mut lines = reader.lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                handle_inbound_line(&line, &pending, &subscribers);
+                let Some(reply) = handle_inbound_line(&line, &pending, &subscribers) else {
+                    continue;
+                };
+                if let Some(stdin) = replies.upgrade() {
+                    // Never stop reading while stdin is backed up.
+                    tokio::spawn(async move {
+                        let _ = stdin.send(reply).await;
+                    });
+                }
             }
             fail_runtime(
                 &alive,
@@ -758,50 +815,141 @@ async fn spawn_runtime(
     Ok(rt)
 }
 
-fn handle_inbound_line(line: &str, pending: &PendingMap, subscribers: &SubscriberMap) {
+/// Handle one line from the server. Returns the reply frame when the line is a
+/// request that Codex is waiting on.
+///
+/// A message with `method` *and* `id` is a server request, `method` alone a
+/// notification, `id` alone the response to one of our requests. The ids of
+/// the two directions are independent and may be equal, so `method` decides.
+fn handle_inbound_line(
+    line: &str,
+    pending: &PendingMap,
+    subscribers: &SubscriberMap,
+) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
-        return;
+        return None;
     }
     let value: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
         Err(_) => {
             eprintln!("[codex app-server] non-JSON line: {}", trimmed);
-            return;
+            return None;
         }
-    };
-
-    // Response: has `id` (u64) and either `result` or `error`.
-    if let Some(id) = value.get("id").and_then(|v| v.as_u64()) {
-        let mut p = pending.lock();
-        if let Some(sender) = p.remove(&id) {
-            if let Some(err) = value.get("error") {
-                let msg = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("codex app-server error")
-                    .to_string();
-                let _ = sender.send(Err(msg));
-            } else {
-                let result = value.get("result").cloned().unwrap_or(Value::Null);
-                let _ = sender.send(Ok(result));
-            }
-            return;
-        }
-        // Unknown id — could be a server request (we don't handle those yet).
-        // Fallthrough to notification handling below.
-    }
-
-    // Notification: has `method` (string).
-    let Some(method) = value.get("method").and_then(|v| v.as_str()) else {
-        return;
     };
     let params = value.get("params").cloned().unwrap_or(Value::Null);
-    let notification = CodexNotification {
-        method: method.to_string(),
-        params: params.clone(),
+    let id = value.get("id").filter(|id| !id.is_null());
+    let Some(method) = value.get("method").and_then(Value::as_str) else {
+        if let Some(id) = id.and_then(Value::as_u64) {
+            complete_request(id, &value, pending);
+        }
+        return None;
+    };
+    let Some(id) = id else {
+        dispatch_notification(
+            CodexNotification {
+                method: method.to_string(),
+                params,
+            },
+            subscribers,
+        );
+        return None;
     };
 
+    let (reply, message) = answer_server_request(id, method);
+    // Legacy approval requests name the thread `conversationId`.
+    let thread_id = params
+        .get("threadId")
+        .or_else(|| params.get("conversationId"))
+        .and_then(Value::as_str);
+    match thread_id {
+        Some(thread_id) => dispatch_notification(
+            CodexNotification {
+                method: REQUEST_DECLINED.to_string(),
+                params: json!({
+                    "threadId": thread_id,
+                    "turnId": params.get("turnId"),
+                    "request": method,
+                    "message": message,
+                }),
+            },
+            subscribers,
+        ),
+        None => eprintln!("[codex app-server] declined server request {method}"),
+    }
+    Some(reply)
+}
+
+fn complete_request(id: u64, response: &Value, pending: &PendingMap) {
+    let Some(sender) = pending.lock().remove(&id) else {
+        return;
+    };
+    let result = match response.get("error") {
+        Some(error) => Err(error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("codex app-server error")
+            .to_string()),
+        None => Ok(response.get("result").cloned().unwrap_or(Value::Null)),
+    };
+    let _ = sender.send(result);
+}
+
+/// Reply frame and user-facing explanation for a request Codex sends to its
+/// client. This client cannot ask the user, so approvals are declined (the
+/// turn goes on without the action) and anything else gets a JSON-RPC error:
+/// leaving a request unanswered would block the turn forever.
+fn answer_server_request(id: &Value, method: &str) -> (String, String) {
+    let (result, message) = match method {
+        "item/commandExecution/requestApproval" => (
+            json!({ "decision": "decline" }),
+            "Codex 请求批准执行一条命令，应用内对话无法审批，已自动拒绝。",
+        ),
+        "item/fileChange/requestApproval" => (
+            json!({ "decision": "decline" }),
+            "Codex 请求批准修改文件，应用内对话无法审批，已自动拒绝。",
+        ),
+        // An empty profile grants nothing.
+        "item/permissions/requestApproval" => (
+            json!({ "permissions": {}, "scope": "turn" }),
+            "Codex 请求额外权限，应用内对话无法审批，已自动拒绝。",
+        ),
+        "execCommandApproval" | "applyPatchApproval" => (
+            json!({ "decision": { "denied": { "rejection": "This client cannot approve requests." } } }),
+            "Codex 请求批准一项操作，应用内对话无法审批，已自动拒绝。",
+        ),
+        "mcpServer/elicitation/request" => (
+            json!({ "action": "decline", "content": null }),
+            "MCP 服务器请求输入信息，应用内对话不支持，已自动拒绝。",
+        ),
+        "item/tool/requestUserInput" => (
+            json!({ "answers": {} }),
+            "Codex 向你提问，应用内对话无法作答，已按未回答处理。",
+        ),
+        _ => {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("{method} is not supported by this client"),
+                },
+            });
+            return (
+                frame.to_string(),
+                format!("Codex 发来应用内对话不支持的请求（{method}），已回复不支持。"),
+            );
+        }
+    };
+    let frame = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+    (
+        frame.to_string(),
+        format!("{message}如需执行，请在终端中继续此会话。"),
+    )
+}
+
+fn dispatch_notification(notification: CodexNotification, subscribers: &SubscriberMap) {
+    let params = &notification.params;
     // Route by threadId in params if present, else broadcast to all.
     let target = params
         .get("threadId")
@@ -1191,5 +1339,118 @@ mod tests {
             Some(false)
         );
         assert_eq!(notif("error", Value::Null).turn_outcome(), Some(false));
+    }
+
+    #[test]
+    fn turn_status_and_retries_decide_the_outcome() {
+        let completed = |status: &str| {
+            notif(
+                "turn/completed",
+                json!({ "turn": { "id": "t1", "status": status, "error": { "message": "boom" } } }),
+            )
+        };
+        assert_eq!(completed("completed").turn_outcome(), Some(true));
+        assert_eq!(completed("completed").failure_message(), None);
+        assert_eq!(completed("failed").turn_outcome(), Some(false));
+        assert_eq!(completed("failed").failure_message().as_deref(), Some("boom"));
+        assert_eq!(completed("interrupted").turn_outcome(), Some(false));
+        assert_eq!(completed("interrupted").failure_message(), None);
+
+        let error = |will_retry: bool| {
+            notif(
+                "error",
+                json!({ "threadId": "a", "turnId": "t1", "willRetry": will_retry, "error": { "message": "offline" } }),
+            )
+        };
+        assert_eq!(error(true).turn_outcome(), None);
+        assert_eq!(error(true).failure_message(), None);
+        assert_eq!(error(false).turn_outcome(), Some(false));
+        assert_eq!(error(false).failure_message().as_deref(), Some("offline"));
+    }
+
+    #[test]
+    fn approval_requests_are_declined_and_reported_to_their_thread() {
+        let pending = PendingMap::default();
+        let subscribers = SubscriberMap::default();
+        // Our own request happens to use the same id as the server's.
+        let (sender, mut response) = oneshot::channel();
+        pending.lock().insert(7, sender);
+        let mut owner = test_subscription(&subscribers, "thread-a");
+        let mut other = test_subscription(&subscribers, "thread-b");
+
+        for (id, method, expected) in [
+            (json!(7), "item/commandExecution/requestApproval", json!({ "decision": "decline" })),
+            (json!("r-1"), "item/fileChange/requestApproval", json!({ "decision": "decline" })),
+            (
+                json!(8),
+                "item/permissions/requestApproval",
+                json!({ "permissions": {}, "scope": "turn" }),
+            ),
+        ] {
+            let reply = handle_inbound_line(
+                &json!({ "id": id, "method": method, "params": { "threadId": "thread-a", "turnId": "t1", "itemId": "i" } })
+                    .to_string(),
+                &pending,
+                &subscribers,
+            )
+            .expect("a server request always gets a reply");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["result"], expected);
+
+            let shown = owner.receiver.try_recv().unwrap();
+            assert_eq!(shown.method, REQUEST_DECLINED);
+            assert_eq!(shown.params["request"], method);
+            assert_eq!(shown.params["turnId"], "t1");
+            assert_eq!(shown.turn_outcome(), None);
+            assert!(other.receiver.try_recv().is_err());
+        }
+
+        assert!(pending.lock().contains_key(&7));
+        let reply = handle_inbound_line(
+            &json!({ "id": 7, "result": "ours" }).to_string(),
+            &pending,
+            &subscribers,
+        );
+        assert!(reply.is_none());
+        assert_eq!(response.try_recv().unwrap().unwrap(), "ours");
+    }
+
+    #[test]
+    fn unknown_server_requests_get_a_json_rpc_error() {
+        let reply = handle_inbound_line(
+            &json!({ "id": 1, "method": "attestation/generate", "params": {} }).to_string(),
+            &PendingMap::default(),
+            &SubscriberMap::default(),
+        )
+        .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(reply["error"]["code"], -32601);
+        assert!(reply.get("result").is_none());
+    }
+
+    #[tokio::test]
+    async fn new_and_resumed_threads_use_the_same_policy() {
+        let (runtime, mut requests) = mock_runtime();
+        let server = CodexAppServer::new();
+        server.inner.lock().await.put("|".into(), runtime.clone());
+        let credentials = ResolvedCliCredentials::default();
+        for resume in [None, Some("thread")] {
+            let open = server.open_thread(&credentials, "/project", None, resume);
+            let answer = async {
+                let request: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();
+                assert_eq!(request["params"]["approvalPolicy"], "never");
+                assert_eq!(request["params"]["sandbox"], "workspace-write");
+                handle_inbound_line(
+                    &json!({ "id": request["id"], "result": { "thread": { "id": "thread" } } })
+                        .to_string(),
+                    &runtime.pending,
+                    &runtime.subscribers,
+                );
+            };
+            let (opened, ()) = tokio::join!(open, answer);
+            assert_eq!(opened.unwrap().thread_id, "thread");
+        }
     }
 }

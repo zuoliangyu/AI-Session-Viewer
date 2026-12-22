@@ -2,7 +2,6 @@ import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
 import {
   Profiler,
-  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -14,43 +13,46 @@ import { useShallow } from "zustand/react/shallow";
 import { useParams, useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
 import { useChatStore } from "../../stores/chatStore";
-import { Play, Copy, Loader2, ArrowDown, ArrowUp, AlertCircle, Tag, Ellipsis, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench, Search } from "lucide-react";
+import { Play, Copy, Loader2, ArrowDown, ArrowUp, Tag, Ellipsis, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench, Search } from "lucide-react";
 import { SessionFindBar } from "./SessionFindBar";
 import type { FindSelection } from "../../services/sessionFind";
 import { ActionMenu } from "../common/ActionMenu";
 import { rememberSession } from "../../services/recentSessions";
 import { MessageThread } from "./MessageThread";
+import { SplitSessionPane, getMessagesPaneId, type SplitDirection } from "./SplitSessionPane";
 import { ThreadSummaryView } from "./ThreadSummaryView";
 import { SelectionReplyButton } from "./SelectionReplyButton";
 import { TimelineDots } from "./TimelineDots";
 import { MessageTOCSidebar } from "./MessageTOCSidebar";
-import { loadAllMessages } from "../../services/messageLoading";
+import { loadAllMessages, loadToTail } from "../../services/messageLoading";
 import { getFocusedMessageWindow, navigateToMessage, readMessageTarget } from "../../services/messageNavigation";
-import { chatCompletionSucceeded } from "../../services/chatLifecycle";
 import { useChatPageLifecycle } from "../../hooks/useChatPageLifecycle";
 import { useChatHistoryHandoff } from "../../hooks/useChatHistoryHandoff";
+import { useFollowBottom } from "../../hooks/useFollowBottom";
+import { useLatestReply } from "../../hooks/useLatestReply";
+import { usePaneChatStream } from "../../hooks/usePaneChatStream";
+import { usePaneStatus } from "../../hooks/usePaneStatus";
+import { useQuestionIndex } from "../../hooks/useQuestionIndex";
+import { useVisibleHistory } from "../../hooks/useVisibleHistory";
 import { JumpToPercentControl } from "./JumpToPercentControl";
 import { SessionPositionRail, type RailMarker } from "./SessionPositionRail";
 import { ChatInput, type ChatInputHandle } from "../chat/ChatInput";
-import { StreamingMessage, getLinkedToolUseIds } from "../chat/StreamingMessage";
-import { preferenceKey, currentQuestionAt, readPosition, readSettings, savePosition, type ReadingPosition, type ReadingMode } from "../../services/reading";
+import { BackToBottomButton, LiveMessages } from "../chat/LiveMessages";
+import { preferenceKey, currentQuestionAt, readPosition, readSettings, savePosition, type ReadingPosition } from "../../services/reading";
 import { alignPosition, visiblePosition } from "./readingPosition";
 import { ReadingControls } from "./ReadingControls";
 import { formatTime } from "./utils";
 import { getResumeCommand } from "../../utils/resumeCommand";
+import { isImeKey } from "../../utils/keyboard";
 import { api } from "../../services/api";
-import { subscribeToChatWebSocketMessages } from "../../services/webApi";
-import { isActualChatError } from "../chat/chatError";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { SessionMetaEditor } from "../session/SessionMetaEditor";
 import { RepairThinkingDialog } from "../session/RepairThinkingDialog";
 import { ScrollArea } from "../ScrollArea";
-import type { DisplayMessage, QuestionIndexEntry, SessionIndexEntry } from "../../types";
-import type { ChatMessage } from "../../types/chat";
 import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { SessionCostBadge } from "./SessionCostBadge";
-import { antigravityGeminiDir, getAssistantName, isAntigravityIdeSession, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats, type SessionSource } from "../../utils/sources";
+import { antigravityGeminiDir, getAssistantName, isAntigravityIdeSession, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats } from "../../utils/sources";
 import { EmptyState, ErrorState, LoadingState } from "../common/StateViews";
 import { Breadcrumbs } from "../common/PageHeader";
 import { TrajectoryView } from "./TrajectoryView";
@@ -67,9 +69,7 @@ import {
 
 declare const __IS_TAURI__: boolean;
 const USE_TAURI_TRANSPORT = __IS_TAURI__ && !isRemoteNodeActive();
-type SplitDirection = "horizontal" | "vertical";
 
-const SPLIT_PANE_MESSAGES_PAGE_SIZE = 50;
 // Below this many total messages a single window already covers everything,
 // so the percentage-jump controls add nothing — hide them.
 const JUMP_CONTROLS_MIN_TOTAL = 60;
@@ -195,176 +195,6 @@ function useHorizontalDragScroll(enabled: boolean) {
   };
 }
 
-function getMessagesPaneId(filePath: string) {
-  return `messages:${filePath || "unknown"}`;
-}
-
-function handlePaneWebChatMessage(
-  paneId: string,
-  targetStreamId: string | null | undefined,
-  turnId: number,
-  rawMessage: string
-): void {
-  const {
-    addStreamLineToPane,
-    getPaneState,
-    setPaneError,
-    setPaneStreaming,
-    completePane,
-  } = useChatStore.getState();
-
-  try {
-    const data = JSON.parse(rawMessage);
-    const type = typeof data?.type === "string" ? data.type : "";
-    const payload =
-      typeof data?.data === "string"
-        ? data.data
-        : typeof data?.payload === "string"
-          ? data.payload
-          : "";
-    const eventSessionId =
-      typeof data?.sessionId === "string"
-        ? data.sessionId
-        : typeof data?.session_id === "string"
-          ? data.session_id
-          : null;
-    const pane = getPaneState(paneId);
-    if (pane.turnId !== turnId || pane.completion !== null) return;
-    const routingKey = pane.streamId ?? targetStreamId ?? null;
-
-    // Strict per-stream routing: a frame must carry our routing key (the
-    // server tags every frame with sessionId) and our pane must have one to
-    // compare against. Untagged frames or mismatches are dropped.
-    if (!eventSessionId || !routingKey || eventSessionId !== routingKey) {
-      // The handshake echo for `session_id` is consumed in webApi.ts; we can
-      // safely ignore everything else that doesn't carry our routing key.
-      return;
-    }
-
-    if (type === "output" || type === "chunk") {
-      if (payload && pane.isStreaming) {
-        addStreamLineToPane(paneId, payload);
-      }
-      return;
-    }
-
-    if (type === "error" || type === "auth_required") {
-      if (type === "auth_required") {
-        setPaneStreaming(paneId, false);
-        window.dispatchEvent(new CustomEvent("asv-auth-required"));
-      }
-      if (payload && isActualChatError(payload)) {
-        setPaneError(paneId, payload);
-      }
-      return;
-    }
-
-    if (type === "complete" || type === "done") {
-      completePane(paneId, routingKey, turnId, chatCompletionSucceeded(data));
-    }
-  } catch {
-    // ignore non-JSON frames
-  }
-}
-
-function usePaneChatStream(paneId: string, streamIdOverride?: string | null) {
-  const turnId = useChatStore((state) => state.panes[paneId]?.turnId ?? 0);
-  const paneStreamId = useChatStore(
-    useCallback((state) => state.panes[paneId]?.streamId ?? null, [paneId])
-  );
-  // Prefer the pane's own streamId once a turn is live; fall back to the
-  // override (the URL session id) so we still receive frames after a fresh
-  // navigation, before the user has typed anything.
-  const targetStreamId = paneStreamId ?? streamIdOverride ?? null;
-  const cleanupRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    if (!targetStreamId) return;
-    const isCurrentTurn = () => {
-      const pane = useChatStore.getState().getPaneState(paneId);
-      return pane.turnId === turnId && pane.streamId === targetStreamId && pane.completion === null;
-    };
-
-    if (USE_TAURI_TRANSPORT) {
-      const addStreamLineToPane = useChatStore.getState().addStreamLineToPane;
-      const completePane = useChatStore.getState().completePane;
-      const setPaneError = useChatStore.getState().setPaneError;
-      let cancelled = false;
-
-      const setupListeners = async () => {
-        const { listen } = await import("@tauri-apps/api/event");
-        if (cancelled) return;
-
-        const unlistenOutput = await listen<string>(
-          `chat-output:${targetStreamId}`,
-          (event) => {
-            if (!cancelled && isCurrentTurn()) {
-              addStreamLineToPane(paneId, event.payload);
-            }
-          }
-        );
-        if (cancelled) {
-          unlistenOutput();
-          return;
-        }
-
-        const unlistenError = await listen<string>(
-          `chat-error:${targetStreamId}`,
-          (event) => {
-            if (!cancelled && isCurrentTurn() && event.payload && isActualChatError(event.payload)) {
-              setPaneError(paneId, event.payload);
-            }
-          }
-        );
-        if (cancelled) {
-          unlistenOutput();
-          unlistenError();
-          return;
-        }
-
-        const unlistenComplete = await listen<string>(
-          `chat-complete:${targetStreamId}`,
-          (event) => {
-            if (!cancelled && isCurrentTurn()) {
-              completePane(paneId, targetStreamId, turnId, chatCompletionSucceeded(event.payload));
-            }
-          }
-        );
-        if (cancelled) {
-          unlistenOutput();
-          unlistenError();
-          unlistenComplete();
-          return;
-        }
-
-        cleanupRef.current = () => {
-          unlistenOutput();
-          unlistenError();
-          unlistenComplete();
-        };
-      };
-
-      void setupListeners();
-
-      return () => {
-        cancelled = true;
-        if (cleanupRef.current) {
-          cleanupRef.current();
-          cleanupRef.current = null;
-        }
-      };
-    }
-
-    const unsubscribe = subscribeToChatWebSocketMessages((rawMessage) => {
-      handlePaneWebChatMessage(paneId, targetStreamId, turnId, rawMessage);
-    });
-
-    return () => {
-      unsubscribe();
-    };
-  }, [paneId, targetStreamId, turnId]);
-}
-
 const REPAIR_HINT_HIDDEN_KEY = "asv.hideThinkingRepairHint";
 
 function readRepairHintHidden(): boolean {
@@ -459,7 +289,6 @@ export function MessagesPage() {
   const ideSession = isAntigravityIdeSession(source, filePath);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const bottomRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<ChatInputHandle>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [showScrollUp, setShowScrollUp] = useState(false);
@@ -490,7 +319,15 @@ export function MessagesPage() {
     localStorage.setItem("messagesAllExpanded", String(next));
   }, []);
   const expansion = useMemo(() => ({ expanded: allExpanded, version: expandVersion }), [allExpanded, expandVersion]);
-  const [splitFilePaths, setSplitFilePaths] = useState<string[]>([]);
+  const [splitPaths, setSplitFilePaths] = useState<string[]>([]);
+  // The main view and a split pane of the same session would share one chat
+  // pane. The effect below also forgets the path; this covers the render before.
+  const splitFilePaths = useMemo(() => splitPaths.filter((path) => path !== filePath), [splitPaths, filePath]);
+  useEffect(() => {
+    setSplitFilePaths((previous) => previous.includes(filePath) ? previous.filter((path) => path !== filePath) : previous);
+  }, [filePath]);
+  // Split panes read through the current source and project.
+  useEffect(() => setSplitFilePaths([]), [source, projectId]);
   const [showSplitPicker, setShowSplitPicker] = useState(false);
   const [loadingAll, setLoadingAll] = useState(false);
   const loadAllAbortRef = useRef<AbortController | null>(null);
@@ -525,7 +362,14 @@ export function MessagesPage() {
   const findButton = useRef<HTMLButtonElement>(null);
   const pendingFind = useRef<FindSelection | null>(null);
   const findJump = useRef<AbortController | null>(null);
-  const selectFind = useCallback((selection: FindSelection | null) => {
+  const selectFind = useCallback((selection: FindSelection | null, silent = false) => {
+    if (silent) {
+      // The same hit in a grown session: update highlights, don't scroll. A
+      // jump that is still pending goes on with the new selection.
+      if (pendingFind.current) pendingFind.current = selection;
+      setFind(selection);
+      return;
+    }
     pendingFind.current = selection;
     findJump.current?.abort();
     findJump.current = null;
@@ -556,7 +400,9 @@ export function MessagesPage() {
   useEffect(() => {
     if (viewMode !== "messages" || !filePath) return;
     const handleKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || isImeKey(event)) return;
+      // An open dialog owns the keyboard, Escape included.
+      if (document.querySelector("[aria-modal='true'], dialog[open]")) return;
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
         event.preventDefault();
         openFind();
@@ -593,7 +439,9 @@ export function MessagesPage() {
     }
     const frame = requestAnimationFrame(() => {
       if (pendingFind.current !== find) return;
-      const mark = containerRef.current?.querySelector('[data-find-active="true"]');
+      // Hits recorded by the running turn are hidden in favour of its live copy.
+      const mark = containerRef.current?.querySelector('[data-find-active="true"]')
+        ?? (liveStart !== null && index >= liveStart ? containerRef.current?.querySelector("[data-live-messages]") : null);
       mark?.scrollIntoView({ block: "center", inline: "nearest" });
       pendingFind.current = null;
       setFindFailed(!mark);
@@ -607,7 +455,8 @@ export function MessagesPage() {
     setTocCollapsed(next);
     localStorage.setItem("messageTocCollapsed", String(next));
   }, []);
-  const [questionIndex, setQuestionIndex] = useState<QuestionIndexEntry[]>([]);
+  const { questions: questionIndex, error: questionIndexError, reload: reloadQuestionIndex } =
+    useQuestionIndex(source, filePath, messagesTotal);
   const mainPaneId = useMemo(() => getMessagesPaneId(filePath), [filePath]);
   const sendAfterCancel = useChatPageLifecycle(mainPaneId, `${source}:${filePath}`);
   const activePaneId = useChatStore((state) => state.activePaneId);
@@ -626,7 +475,7 @@ export function MessagesPage() {
   } = useChatStore(
     useShallow((state) => ({ availableClis: state.availableClis, detectCli: state.detectCli, continueExistingChatInPane: state.continueExistingChatInPane, cancelPane: state.cancelPane, setPaneProjectPath: state.setPaneProjectPath, setPaneModel: state.setPaneModel, setPaneSource: state.setPaneSource, setActivePane: state.setActivePane, fetchModelList: state.fetchModelList })),
   );
-  const mainChatPane = useChatStore(useCallback((state) => state.panes[mainPaneId], [mainPaneId]));
+  const mainPane = usePaneStatus(mainPaneId);
 
   const session = sessions.find((s) => s.filePath === filePath);
   const searchHit = searchResults.find((r) => r.filePath === filePath);
@@ -650,8 +499,11 @@ export function MessagesPage() {
     (source !== "claude" ? searchHit?.projectId : "") ||
     "";
 
-  usePaneChatStream(mainPaneId, resolvedSessionId);
+  usePaneChatStream(mainPaneId, resolvedSessionId, true);
   const cliAvailable = supportsInlineChat && availableClis.some((cli) => cli.cliType === source);
+  // Codex refuses to fork or resume an archived thread; a compressed one is
+  // fine. Without a list entry the backend decides and its error is shown.
+  const archivedReason = session?.archived ? t("已归档的 Codex 会话需先执行 codex unarchive 取消归档") : null;
   const [editingSession, setEditingSession] = useState(false);
   const [repairOpen, setRepairOpen] = useState(false);
   const [emptyThinkingCount, setEmptyThinkingCount] = useState(0);
@@ -694,17 +546,25 @@ export function MessagesPage() {
     }
     return null;
   }, [messages]);
-  const chatMessages = mainChatPane?.messages ?? [];
-  const chatStreaming = mainChatPane?.isStreaming ?? false;
-  const chatError = mainChatPane?.error ?? null;
-  const chatModel = mainChatPane?.model ?? sessionModel ?? "";
+  const chatStreaming = mainPane.isStreaming;
+  const hasLive = mainPane.hasMessages || chatStreaming;
+  const chatModel = mainPane.model ?? sessionModel ?? "";
   const refreshChatHistory = useCallback(
     () => refreshInBackground(true, false, { reason: "chat-complete" }),
     [refreshInBackground],
   );
-  useChatHistoryHandoff(mainPaneId, mainChatPane, {
+  const catchUpHistory = useCallback(async (from: number, signal: AbortSignal) => {
+    const state = useAppStore.getState();
+    if (state.source !== source || state.selectedFilePath !== filePath) return false;
+    return loadToTail(useAppStore.getState, from, signal);
+  }, [source, filePath]);
+  const liveStart = useChatHistoryHandoff(mainPaneId, mainPane.finished, {
     source, filePath, messages, total: messagesTotal, loadedStart, loading: messagesLoading,
-  }, refreshChatHistory);
+  }, refreshChatHistory, catchUpHistory);
+  const history = useVisibleHistory(messages, loadedStart, liveStart);
+  // Newer messages the reader can't see yet. While a long turn runs, what is
+  // missing may only be the part the live area shows anyway.
+  const historyBehind = messagesHasNewer && (liveStart === null || loadedEnd < liveStart);
 
   useEffect(() => {
     setPaneProjectPath(mainPaneId, chatProjectPath);
@@ -747,27 +607,6 @@ export function MessagesPage() {
       cancelled = true;
     };
   }, [filePath, source, projectId]);
-
-  useEffect(() => {
-    if (!filePath) {
-      setQuestionIndex([]);
-      return;
-    }
-
-    let cancelled = false;
-    setQuestionIndex([]);
-    void api.getQuestionIndex(source, filePath)
-      .then((entries) => {
-        if (!cancelled) setQuestionIndex(entries);
-      })
-      .catch((error) => {
-        console.error("Failed to load question index:", error);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [filePath, source]);
 
   useEffect(() => {
     scrolledTargetRef.current = null;
@@ -1048,8 +887,21 @@ export function MessagesPage() {
     loadedEnd,
   ]);
 
+  const { detached, jumpToBottom } = useFollowBottom(containerRef, {
+    active: hasLive && viewMode === "messages",
+    turnId: mainPane.turnId,
+    viewKey: `${filePath}:${viewMode}`,
+    paused: findOpen || focus || targetState.status === "loading" || historyBehind,
+  });
+
   const scrollToBottom = () => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (hasLive) {
+      // A smooth scroll would aim at an end that keeps moving.
+      jumpToBottom();
+      return;
+    }
+    const viewport = containerRef.current;
+    viewport?.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
   };
 
   const scrollToTop = () => {
@@ -1097,11 +949,16 @@ export function MessagesPage() {
     },
     [jumpToMessageIndex]
   );
+  // The window may have been moved to an earlier part of the session.
+  const goToEnd = () => {
+    if (historyBehind && !matchedOnly) void handleJumpToPercent(100);
+    else scrollToBottom();
+  };
 
   const displayedWindow = useMemo(() => {
-    if (!matchedOnly || !scrollToMessageId) return { messages, offset: loadedStart };
-    return getFocusedMessageWindow(messages, loadedStart, scrollToMessageId);
-  }, [messages, loadedStart, matchedOnly, scrollToMessageId]);
+    if (!matchedOnly || !scrollToMessageId) return { messages: history, offset: loadedStart };
+    return getFocusedMessageWindow(history, loadedStart, scrollToMessageId);
+  }, [history, loadedStart, matchedOnly, scrollToMessageId]);
 
   useLayoutEffect(() => {
     if (!PERF_DIAGNOSTICS_ENABLED || messages.length === 0) return;
@@ -1180,7 +1037,8 @@ export function MessagesPage() {
         if (useAppStore.getState().messagesGeneration !== generation) return;
         const element = containerRef.current?.querySelector(
           `[data-message-index="${question.messageIndex}"]`,
-        );
+        ) ?? (liveStart !== null && question.messageIndex >= liveStart
+          ? containerRef.current?.querySelector("[data-live-messages]") : null);
         if (!element) return;
         element.scrollIntoView({ behavior: "smooth", block: "start" });
         element.classList.add("ring-2", "ring-primary/40", "rounded-lg");
@@ -1189,36 +1047,10 @@ export function MessagesPage() {
         }, 1200);
       });
     });
-  }, [jumpToMessageIndex, questionIndex]);
+  }, [jumpToMessageIndex, liveStart, questionIndex]);
 
   const assistantName = getAssistantName(source);
-
-
-  const latestReply = useMemo(() => {
-    if (chatMessages.length > 0) {
-      for (let i = chatMessages.length - 1; i >= 0; i--) {
-        if (chatMessages[i].role !== "assistant") continue;
-        const firstText = chatMessages[i].content.find((block) => block.type === "text");
-        return {
-          key: `${chatMessages[i].id}:${chatMessages[i].timestamp}`,
-          preview: firstText && "text" in firstText ? firstText.text.slice(0, 80) : t("有新回复"),
-        };
-      }
-      return null;
-    }
-
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role !== "assistant") continue;
-      const firstText = messages[i].content.find((block) => block.type === "text");
-      return {
-        key: `${messages[i].uuid ?? i}:${messages[i].timestamp}`,
-        preview: firstText && "text" in firstText ? firstText.text.slice(0, 80) : t("有新回复"),
-      };
-    }
-
-    return null;
-  }, [messages, chatMessages, t]);
-
+  const latestReply = useLatestReply(mainPaneId, messages);
   const { unreadCount: unreadReplyCount, clear: clearUnreadReplies } = useReplyNotification(
     latestReply?.key ?? null,
     t("{{v0}} 有新回复", { v0: assistantName }),
@@ -1272,15 +1104,6 @@ export function MessagesPage() {
     }
   };
 
-  // Auto-scroll when new chat messages arrive
-  useEffect(() => {
-    if (!findOpen && !focus && (chatMessages.length > 0 || chatStreaming)) {
-      requestAnimationFrame(() => {
-        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-      });
-    }
-  }, [chatMessages, chatStreaming]);
-
   const handleSendChat = (prompt: string) => {
     if (!resolvedSessionId) return;
     continueExistingChatInPane(
@@ -1293,11 +1116,11 @@ export function MessagesPage() {
   };
 
   const handleSubmitAnswers = useCallback(async (answers: string) => {
-    if (!resolvedSessionId || !chatProjectPath) return;
+    if (!resolvedSessionId || !chatProjectPath || archivedReason !== null) return;
     await sendAfterCancel(() => {
       void continueExistingChatInPane(mainPaneId, resolvedSessionId, chatProjectPath, answers, chatModel);
     });
-  }, [sendAfterCancel, chatModel, chatProjectPath, continueExistingChatInPane, mainPaneId, resolvedSessionId]);
+  }, [archivedReason, sendAfterCancel, chatModel, chatProjectPath, continueExistingChatInPane, mainPaneId, resolvedSessionId]);
 
   const availableSplitSessions = sessions.filter(
     (item) => item.filePath !== filePath && !splitFilePaths.includes(item.filePath)
@@ -1343,6 +1166,7 @@ export function MessagesPage() {
       viewportRef={containerRef}
       priorityMessageId={scrollToMessageId}
       find={find}
+      forkBlocked={archivedReason}
       messageOffset={displayedWindow.offset}
     />
   );
@@ -1449,18 +1273,19 @@ export function MessagesPage() {
             {sourceSupportsStats(source) && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
             {resolvedSessionId && <button onClick={() => setEditingSession(true)}><Tag className="h-4 w-4" />{t("编辑标签和别名")}</button>}
             {source === "claude" && filePath && <button onClick={() => setRepairOpen(true)}><Wrench className="h-4 w-4" />{t("修复 thinking 块")}</button>}
-            {supportsResume && <button onClick={handleCopyCommand}><Copy className="h-4 w-4" />{copied ? t("已复制") : t("复制续聊命令")}</button>}
-            {supportsResume && USE_TAURI_TRANSPORT && <button onClick={handleResume}><Play className="h-4 w-4" />{t("在终端打开")}</button>}
+            {supportsResume && <button disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={handleCopyCommand}><Copy className="h-4 w-4" />{copied ? t("已复制") : t("复制续聊命令")}</button>}
+            {supportsResume && USE_TAURI_TRANSPORT && <button disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={handleResume}><Play className="h-4 w-4" />{t("在终端打开")}</button>}
           </ActionMenu>
           {resolvedSessionId && cliAvailable ? (
-            <button className="toolbar-primary" onClick={() => { setViewMode("messages"); requestAnimationFrame(() => chatInputRef.current?.focus()); }}><MessageSquare className="h-3.5 w-3.5" />{t("继续对话")}</button>
+            <button className="toolbar-primary disabled:cursor-not-allowed disabled:opacity-60" disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={() => { setViewMode("messages"); requestAnimationFrame(() => chatInputRef.current?.focus()); }}><MessageSquare className="h-3.5 w-3.5" />{t("继续对话")}</button>
           ) : supportsResume && resolvedSessionId ? (
             <button
-              className="toolbar-primary"
+              className="toolbar-primary disabled:cursor-not-allowed disabled:opacity-60"
               onClick={handleResume}
-              title={source === "antigravity" && antigravityGeminiDir(filePath)
+              disabled={archivedReason !== null}
+              title={archivedReason ?? (source === "antigravity" && antigravityGeminiDir(filePath)
                 ? t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY")
-                : undefined}
+                : undefined)}
             >{USE_TAURI_TRANSPORT ? <Play className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{USE_TAURI_TRANSPORT ? t("终端续聊") : copied ? t("已复制") : t("复制续聊命令")}</button>
           ) : ideSession ? (
             <button
@@ -1526,6 +1351,12 @@ export function MessagesPage() {
         <div role="alert" className="mx-4 mt-2 flex items-center gap-2 text-sm text-destructive">
           {t("更新的消息加载失败")}
           <button onClick={requestNewerMessages} disabled={messagesLoading} className="shrink-0 text-primary underline">{t("重试")}</button>
+        </div>
+      )}
+      {questionIndexError && questionIndex.length === 0 && (
+        <div role="alert" title={questionIndexError} className="mx-4 mt-2 flex items-center gap-2 text-sm text-destructive">
+          {t("提问目录加载失败")}
+          <button onClick={reloadQuestionIndex} className="shrink-0 text-primary underline">{t("重试")}</button>
         </div>
       )}
       {matchedOnly && scrollToMessageId && (
@@ -1595,7 +1426,7 @@ export function MessagesPage() {
           <button
             onClick={() => {
               clearUnreadReplies();
-              scrollToBottom();
+              goToEnd();
             }}
             className="ml-auto rounded px-2 py-0.5 text-xs text-primary hover:bg-primary/15 transition-colors"
           >
@@ -1621,6 +1452,8 @@ export function MessagesPage() {
                 onSelect={(id) => { handleQuestionSelect(id); if (window.matchMedia("(max-width: 1279px)").matches) handleToggleToc(true); }}
                 collapsed={tocCollapsed}
                 onToggleCollapsed={handleToggleToc}
+                error={questionIndexError}
+                onRetry={reloadQuestionIndex}
               />
             </div>
             </>
@@ -1725,6 +1558,7 @@ export function MessagesPage() {
                     onSelect={handleQuestionSelect}
                     filePath={filePath}
                     projectPath={chatProjectPath}
+                    forkBlocked={archivedReason}
                   />
                 ) : messagesLoading && messages.length === 0 ? (
                   <LoadingState label={t("加载消息中...")} />
@@ -1737,7 +1571,7 @@ export function MessagesPage() {
                       setTargetRetry((value) => value + 1);
                     }}
                   />
-                ) : !messagesLoading && messages.length === 0 && messagesTotal === 0 && chatMessages.length === 0 ? (
+                ) : !messagesLoading && messages.length === 0 && messagesTotal === 0 && !hasLive ? (
                   <EmptyState
                     icon={<MessageSquare className="h-8 w-8" />}
                     title={t("此会话没有可显示的消息")}
@@ -1745,50 +1579,24 @@ export function MessagesPage() {
                 ) : (
                   measuredMessageThread
                 )}
-                {viewMode === "messages" && messagesHasNewer && !matchedOnly && (
+                {viewMode === "messages" && historyBehind && !matchedOnly && (
                   <div className="py-3 text-center">
                     <button className="toolbar-button" disabled={messagesLoading} onClick={requestNewerMessages}>
                       {t("加载更新的消息")}
                     </button>
                   </div>
                 )}
-                {viewMode === "messages" && !messagesHasNewer && !messagesLoading && messages.length > 0 && chatMessages.length === 0 && !chatStreaming && (
+                {viewMode === "messages" && !messagesHasNewer && !messagesLoading && messages.length > 0 && !hasLive && (
                   <div className="text-center py-4 text-xs text-muted-foreground">
                     {t("— 会话结束 —")}</div>
                 )}
 
-                {viewMode === "messages" && chatMessages.length > 0 && (
-                  <ChatMessagesBlock
-                    messages={chatMessages}
-                    source={source}
-                    onSubmitAnswers={handleSubmitAnswers}
-                  />
+                {viewMode === "messages" && (
+                  <LiveMessages paneId={mainPaneId} source={source} onSubmitAnswers={handleSubmitAnswers} />
                 )}
-                {viewMode === "messages" && chatStreaming && (
-                  <div className="max-w-4xl mx-auto px-6">
-                    <div className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
-                      <div className="flex gap-1">
-                        <div className="w-1.5 h-1.5 bg-muted-foreground rounded-full animate-bounce [animation-delay:-0.3s]" />
-                        <div className="w-1.5 h-1.5 bg-muted-foreground rounded-full animate-bounce [animation-delay:-0.15s]" />
-                        <div className="w-1.5 h-1.5 bg-muted-foreground rounded-full animate-bounce" />
-                      </div>
-                    </div>
-                  </div>
-                )}
-                {viewMode === "messages" && mainChatPane?.completion === "cancelled" && (
-                  <p role="status" className="px-6 py-2 text-sm text-muted-foreground">{t("已取消，输入和已收到的回复已保留。")}</p>
-                )}
-                {viewMode === "messages" && chatError && (
-                  <div className="max-w-4xl mx-auto px-6">
-                    <div className="flex items-center gap-2 py-2 text-sm text-destructive">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      {chatError}
-                    </div>
-                  </div>
-                )}
-                <div ref={bottomRef} />
                 </ScrollArea>
               )}
+              {detached && viewMode === "messages" && <BackToBottomButton onClick={goToEnd} />}
             </div>
 
             {splitFilePaths.map((splitPath) => (
@@ -1823,7 +1631,8 @@ export function MessagesPage() {
               onSend={handleSendChat}
               onCancel={() => cancelPane(mainPaneId)}
               isStreaming={chatStreaming}
-              disabled={!chatProjectPath}
+              disabled={!chatProjectPath || archivedReason !== null}
+              disabledReason={archivedReason ?? undefined}
             />
           </div>
         </div>
@@ -1833,7 +1642,7 @@ export function MessagesPage() {
       {resolvedSessionId && cliAvailable && viewMode === "messages" && (
         <SelectionReplyButton
           scopeRef={containerRef}
-          disabled={chatStreaming || focus}
+          disabled={chatStreaming || focus || archivedReason !== null}
           onReply={(text) => { requestAnimationFrame(() => chatInputRef.current?.insertQuote(text)); }}
         />
       )}
@@ -1847,6 +1656,8 @@ export function MessagesPage() {
           markers={railMarkers}
           activeMarkerId={activeUserMsgId}
           onMarkerClick={handleQuestionSelect}
+          find={findOpen ? find : null}
+          total={messagesTotal}
         />
       )}
 
@@ -1871,9 +1682,9 @@ export function MessagesPage() {
             <ArrowUp className="w-4 h-4" />
           </button>
         )}
-        {(showScrollDown || (viewMode === "messages" && messagesHasNewer && !matchedOnly)) && (
+        {!(detached && viewMode === "messages") && (showScrollDown || (viewMode === "messages" && historyBehind && !matchedOnly)) && (
           <button
-            onClick={messagesHasNewer && !matchedOnly ? () => handleJumpToPercent(100) : scrollToBottom}
+            onClick={goToEnd}
             className="p-2.5 rounded-full bg-primary text-primary-foreground shadow-lg hover:bg-primary/90 transition-all hover:scale-105"
             title={t("跳转到底部")}
           >
@@ -1902,371 +1713,3 @@ export function MessagesPage() {
     </div>
   );
 }
-
-function SplitSessionPane({
-  mode,
-  source,
-  filePath,
-  showTimestamp,
-  showModel,
-  session,
-  cliAvailable,
-  fallbackProjectPath,
-  splitDirection,
-  onClose,
-}: {
-  mode: ReadingMode;
-  source: SessionSource;
-  filePath: string;
-  showTimestamp: boolean;
-  showModel: boolean;
-  session: SessionIndexEntry | null;
-  cliAvailable: boolean;
-  fallbackProjectPath: string;
-  splitDirection: SplitDirection;
-  onClose: () => void;
-}) {
-  const { t } = useTranslation();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const initialScrollDoneRef = useRef(false);
-  const requestVersionRef = useRef(0);
-  const prevScrollHeightRef = useRef(0);
-  const isLoadingOlderRef = useRef(false);
-  const [messages, setMessages] = useState<DisplayMessage[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [page, setPage] = useState(0);
-  const [hasMore, setHasMore] = useState(false);
-  const [total, setTotal] = useState(0);
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const paneId = useMemo(() => getMessagesPaneId(filePath), [filePath]);
-  const sendAfterCancel = useChatPageLifecycle(paneId, `${source}:${filePath}`);
-  const {
-    continueExistingChatInPane,
-    cancelPane,
-    setPaneProjectPath,
-    setPaneModel,
-    setPaneSource,
-    setActivePane,
-  } = useChatStore(
-    useShallow((state) => ({ continueExistingChatInPane: state.continueExistingChatInPane, cancelPane: state.cancelPane, setPaneProjectPath: state.setPaneProjectPath, setPaneModel: state.setPaneModel, setPaneSource: state.setPaneSource, setActivePane: state.setActivePane })),
-  );
-  const paneState = useChatStore(useCallback((state) => state.panes[paneId], [paneId]));
-  const activePaneId = useChatStore((state) => state.activePaneId);
-  const isActivePane = activePaneId === paneId;
-
-  const sessionTitle =
-    session?.alias ||
-    session?.threadName ||
-    session?.firstPrompt ||
-    session?.sessionId ||
-    filePath;
-  const resolvedSessionId = session?.sessionId || null;
-  const chatProjectPath = session?.projectPath || session?.cwd || fallbackProjectPath || "";
-  const chatMessages = paneState?.messages ?? [];
-  const chatStreaming = paneState?.isStreaming ?? false;
-  const chatError = paneState?.error ?? null;
-  const sessionModel = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "assistant" && messages[i].model) {
-        return messages[i].model!;
-      }
-    }
-    return null;
-  }, [messages]);
-  const chatModel = paneState?.model ?? sessionModel ?? "";
-
-  usePaneChatStream(paneId, resolvedSessionId);
-
-  const loadMessages = useCallback(
-    async (nextPage: number, mode: "replace" | "prepend") => {
-      const requestVersion = ++requestVersionRef.current;
-      setLoading(true);
-      if (mode === "replace") {
-        setError(null);
-      }
-
-      try {
-        const result = await api.getMessages(source, filePath, nextPage, SPLIT_PANE_MESSAGES_PAGE_SIZE, true);
-        if (requestVersionRef.current !== requestVersion) return;
-
-        setMessages((prev) =>
-          mode === "prepend" ? [...result.messages, ...prev] : result.messages
-        );
-        setPage(nextPage);
-        setHasMore(result.hasMore);
-        setTotal(result.total);
-      } catch (err) {
-        if (requestVersionRef.current !== requestVersion) return;
-        setError(typeof err === "string" ? err : String(err));
-      } finally {
-        if (requestVersionRef.current === requestVersion) {
-          setLoading(false);
-        }
-      }
-    },
-    [filePath, source]
-  );
-
-  useEffect(() => {
-    initialScrollDoneRef.current = false;
-    isLoadingOlderRef.current = false;
-    setMessages([]);
-    setPage(0);
-    setHasMore(false);
-    setTotal(0);
-    setError(null);
-    void loadMessages(0, "replace");
-
-    return () => {
-      requestVersionRef.current += 1;
-    };
-  }, [loadMessages]);
-
-  useEffect(() => {
-    if (sourceSupportsInlineChat(source)) {
-      setPaneSource(paneId, source);
-    }
-  }, [paneId, setPaneSource, source]);
-
-  useEffect(() => {
-    setPaneProjectPath(paneId, chatProjectPath);
-  }, [chatProjectPath, paneId, setPaneProjectPath]);
-
-  const modelInitRef = useRef("");
-  useEffect(() => {
-    const modelInitKey = `${source}:${filePath}`;
-    if (!sessionModel || modelInitRef.current === modelInitKey) return;
-    modelInitRef.current = modelInitKey;
-    setPaneModel(paneId, sessionModel);
-  }, [filePath, paneId, sessionModel, setPaneModel, source]);
-
-  useEffect(() => {
-    if (!initialScrollDoneRef.current && messages.length > 0 && !loading) {
-      requestAnimationFrame(() => {
-        if (containerRef.current) {
-          containerRef.current.scrollTop = containerRef.current.scrollHeight;
-        }
-        initialScrollDoneRef.current = true;
-      });
-    }
-  }, [loading, messages]);
-
-  useEffect(() => {
-    if (isLoadingOlderRef.current && !loading && containerRef.current) {
-      const newScrollHeight = containerRef.current.scrollHeight;
-      containerRef.current.scrollTop += newScrollHeight - prevScrollHeightRef.current;
-      isLoadingOlderRef.current = false;
-    }
-  }, [loading, messages]);
-
-  const requestOlderMessages = useCallback(() => {
-    if (!containerRef.current || loading || !hasMore) return;
-    isLoadingOlderRef.current = true;
-    prevScrollHeightRef.current = containerRef.current.scrollHeight;
-    void loadMessages(page + 1, "prepend");
-  }, [hasMore, loadMessages, loading, page]);
-
-  useEffect(() => {
-    if (chatMessages.length > 0 || chatStreaming) {
-      requestAnimationFrame(() => {
-        bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-      });
-    }
-  }, [chatMessages, chatStreaming]);
-
-  const handleScroll = useCallback(() => {
-    if (!containerRef.current || loading || !hasMore) return;
-    const { scrollTop, scrollHeight, clientHeight } = containerRef.current;
-    if (scrollHeight > clientHeight + 24 && scrollTop < 200) {
-      requestOlderMessages();
-    }
-  }, [hasMore, loading, requestOlderMessages]);
-
-  const handleSendChat = useCallback((prompt: string) => {
-    if (!resolvedSessionId || !chatProjectPath) return;
-    void continueExistingChatInPane(paneId, resolvedSessionId, chatProjectPath, prompt, chatModel);
-  }, [chatModel, chatProjectPath, continueExistingChatInPane, paneId, resolvedSessionId]);
-
-  const handleSubmitAnswers = useCallback(async (answers: string) => {
-    if (!resolvedSessionId || !chatProjectPath) return;
-    await sendAfterCancel(() => {
-      void continueExistingChatInPane(paneId, resolvedSessionId, chatProjectPath, answers, chatModel);
-    });
-  }, [sendAfterCancel, chatModel, chatProjectPath, continueExistingChatInPane, paneId, resolvedSessionId]);
-
-  return (
-    <div
-      onMouseDownCapture={() => {
-        if (!isActivePane) setActivePane(paneId);
-      }}
-      className={`flex shrink-0 flex-col rounded-lg border bg-card transition-colors ${
-        isActivePane
-          ? "border-primary ring-1 ring-primary/40 shadow-[0_0_0_1px_hsl(var(--primary)/0.4)]"
-          : "border-border"
-      } ${
-        splitDirection === "horizontal"
-          ? "w-[24rem] min-w-[22rem] max-w-[30rem]"
-          : "min-h-[24rem] max-h-[56vh] min-w-0"
-      }`}
-    >
-      <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium">{sessionTitle}</p>
-          <p className="text-xs text-muted-foreground">
-            {t("分屏续聊")}{total > 0 && ` · ${messages.length < total ? t("已加载 {{v0}} / {{v1}}", { v0: messages.length, v1: total }) : t("{{v0}} 条消息", { v0: total })}`}
-          </p>
-        </div>
-        <button
-          onClick={onClose}
-          className="rounded p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          title={t("关闭分屏")}
-        >
-          <X className="h-4 w-4" />
-        </button>
-      </div>
-
-      <ScrollArea
-        className="flex-1 min-h-0"
-        viewportRef={containerRef}
-        onViewportScroll={handleScroll}
-        viewportClassName="h-full"
-      >
-        {hasMore && messages.length > 0 && (
-          <div className="flex justify-center px-4 pt-4">
-            <button
-              onClick={requestOlderMessages}
-              disabled={loading}
-              className="inline-flex items-center gap-2 rounded-full border border-border bg-background px-4 py-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-70"
-            >
-              {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              {loading ? t("加载更早的消息...") : t("加载更早的消息")}
-            </button>
-          </div>
-        )}
-
-        {!hasMore && messages.length > 0 && (
-          <div className="py-4 text-center text-xs text-muted-foreground">
-            {t("— 会话开始 —")}</div>
-        )}
-
-        {loading && messages.length === 0 ? (
-          <div className="flex h-32 items-center justify-center text-muted-foreground">
-            <Loader2 className="mr-2 h-5 w-5 animate-spin" />
-            {t("加载消息中...")}</div>
-        ) : error ? (
-          <div className="px-4 py-6 text-sm text-destructive">{error}</div>
-        ) : (
-          <MessageThread
-            mode={mode}
-            messages={messages}
-            source={source}
-            showTimestamp={showTimestamp}
-            showModel={showModel}
-            viewportRef={containerRef}
-          />
-        )}
-
-        {!loading && !error && messages.length > 0 && chatMessages.length === 0 && !chatStreaming && (
-          <div className="py-4 text-center text-xs text-muted-foreground">
-            {t("— 会话结束 —")}</div>
-        )}
-
-        {chatMessages.length > 0 && (
-          <ChatMessagesBlock
-            messages={chatMessages}
-            source={source}
-            onSubmitAnswers={handleSubmitAnswers}
-          />
-        )}
-        {chatStreaming && (
-          <div className="px-6">
-            <div className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
-              <div className="flex gap-1">
-                <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground [animation-delay:-0.3s]" />
-                <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground [animation-delay:-0.15s]" />
-                <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground" />
-              </div>
-            </div>
-          </div>
-        )}
-        {paneState?.completion === "cancelled" && (
-          <p role="status" className="px-6 py-2 text-sm text-muted-foreground">{t("已取消，输入和已收到的回复已保留。")}</p>
-        )}
-        {chatError && (
-          <div className="px-6">
-            <div className="flex items-center gap-2 py-2 text-sm text-destructive">
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              {chatError}
-            </div>
-          </div>
-        )}
-        <div ref={bottomRef} />
-      </ScrollArea>
-
-      {resolvedSessionId && cliAvailable && (
-        <div className="reading-composer shrink-0 border-t border-border">
-          <ChatInput
-            paneId={paneId}
-            onSend={handleSendChat}
-            onCancel={() => cancelPane(paneId)}
-            isStreaming={chatStreaming}
-            disabled={!chatProjectPath}
-          />
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ── Helper: Chat messages with tool linking ── */
-const ChatMessagesBlock = memo(function ChatMessagesBlock({
-  messages,
-  source,
-  onSubmitAnswers,
-}: {
-  messages: ChatMessage[];
-  source: SessionSource;
-  onSubmitAnswers: (answers: string) => void;
-}) {
-  useTranslation();
-  const { toolResultMap, linkedToolUseIds } = useMemo(() => {
-    const resultMap = new Map<string, { content: string; isError: boolean }>();
-    for (const msg of messages) {
-      for (const block of msg.content) {
-        if (block.type === "tool_result") {
-          resultMap.set(block.toolUseId, { content: block.content, isError: block.isError });
-        }
-      }
-    }
-
-    const linkedIds = new Set<string>();
-    for (const msg of messages) {
-      for (const toolUseId of getLinkedToolUseIds(msg, resultMap)) {
-        linkedIds.add(toolUseId);
-      }
-    }
-
-    return { toolResultMap: resultMap, linkedToolUseIds: linkedIds };
-  }, [messages]);
-
-  return (
-    <div className="max-w-4xl mx-auto px-6 py-2 space-y-1 border-t border-dashed border-border mt-2">
-      {messages.map((msg) => (
-        <StreamingMessage
-          key={msg.id}
-          message={msg}
-          source={source}
-          toolResultMap={toolResultMap}
-          linkedToolUseIds={linkedToolUseIds}
-          onSubmitAnswers={onSubmitAnswers}
-          interactiveQuestions
-        />
-      ))}
-      </div>
-    );
-}, (prevProps, nextProps) => (
-  prevProps.messages === nextProps.messages &&
-  prevProps.source === nextProps.source &&
-  prevProps.onSubmitAnswers === nextProps.onSubmitAnswers
-));

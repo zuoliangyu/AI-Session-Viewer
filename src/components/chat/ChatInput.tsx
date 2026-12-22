@@ -7,6 +7,8 @@ import { useAppStore } from "../../stores/appStore";
 import { ModelSelector } from "./ModelSelector";
 import { api } from "../../services/api";
 import { SourceAssistantIcon } from "../common/SourceAvatar";
+import { isImeKey } from "../../utils/keyboard";
+
 export interface ChatInputHandle {
   /** Insert the given text as a markdown blockquote at the current cursor position, focusing the textarea. */
   insertQuote: (text: string) => void;
@@ -19,6 +21,8 @@ interface Props {
   onCancel: () => void;
   isStreaming: boolean;
   disabled: boolean;
+  /** Shown instead of the default hint while `disabled`. */
+  disabledReason?: string;
 }
 
 /** Derive a short display name from a full model ID. */
@@ -34,12 +38,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   onCancel,
   isStreaming,
   disabled,
+  disabledReason,
 }, ref) {
   const { t } = useTranslation();
   const [text, setText] = useState("");
   const [modelSelectorOpen, setModelSelectorOpen] = useState(false);
   const [hint, setHint] = useState<{ kind: "info" | "error"; text: string } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const model = useChatStore((state) => state.getPaneState(paneId).model);
@@ -88,8 +94,11 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   }), [paneId, setActivePane]);
 
   useEffect(() => {
-    if (!isStreaming && textareaRef.current) {
-      textareaRef.current.focus();
+    // Never take the focus from another input, e.g. a second split pane. The
+    // send button keeps it after a click, which still counts as this input.
+    const focused = document.activeElement;
+    if (!isStreaming && (!focused || focused === document.body || rootRef.current?.contains(focused))) {
+      textareaRef.current?.focus();
     }
   }, [isStreaming]);
 
@@ -150,6 +159,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // This Enter picks a candidate of the input method; it must not send.
+    if (isImeKey(e.nativeEvent)) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openModelSelector();
@@ -174,7 +185,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   return (
     <>
-      <div className="chat-entry border-t border-border bg-card px-4 py-3">
+      <div ref={rootRef} className="chat-entry border-t border-border bg-card px-4 py-3">
         {/* Model selector row */}
         <div className="chat-entry-model flex items-center gap-2 mb-2">
           <button
@@ -214,9 +225,10 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
               isStreaming
                 ? t("等待响应中...")
                 : disabled
-                  ? t("请先选择工作目录")
+                  ? disabledReason ?? t("请先选择工作目录")
                   : t("输入消息... (Enter 发送, Shift+Enter 换行)")
             }
+            title={disabled ? disabledReason : undefined}
             disabled={isStreaming || disabled}
             rows={1}
             className="flex-1 bg-muted border border-border rounded-lg px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground resize-none focus:outline-none focus:ring-1 focus:ring-primary disabled:opacity-50"

@@ -27,11 +27,21 @@ ASV_HOST=0.0.0.0 ASV_PORT=8080 ASV_TOKEN=my-secret ./session-web
 | `--port` | `ASV_PORT` | `3000` | 监听端口 |
 | `--token` | `ASV_TOKEN` | *(无)* | Bearer Token 认证；监听非本机地址时**必须设置** |
 | `--allow-no-auth` | `ASV_ALLOW_NO_AUTH` | 关闭 | 允许非本机地址免认证启动（不安全，仅限可信内网） |
-| `--allowed-origins` | `ASV_ALLOWED_ORIGINS` | *(无)* | 额外允许跨域访问 / 建立 WebSocket 的来源，逗号分隔（如反向代理域名） |
+| `--allowed-origins` | `ASV_ALLOWED_ORIGINS` | *(无)* | 额外信任的网页来源，逗号分隔，如 `https://asv.example.com`；无令牌时也作为允许的访问地址 |
 | `--allow-skip-permissions` | `ASV_ALLOW_SKIP_PERMISSIONS` | 关闭 | 允许续聊客户端请求跳过权限（`--dangerously-skip-permissions`） |
 | `--allow-client-credentials` | `ASV_ALLOW_CLIENT_CREDENTIALS` | 关闭 | 允许续聊客户端传入自定义 API Key / Base URL |
 
 Web/远程节点查询模型列表时，自定义 Base URL 必须同时提供非空 API Key；使用服务器 CLI 配置时请将两者留空。服务器不会把本机自动发现的密钥发送到客户端指定的地址。桌面本机模式仍可自动发现本机凭据。
+
+### 访问限制
+
+服务器会拒绝其他网站借用你的浏览器发来的请求（返回 403，并说明原因）：
+
+- **没有设置令牌时**，只响应发往以下地址的请求：`localhost` / `127.0.0.0/8` / `[::1]`（任意端口）、`--host` 指定的具体地址，以及 `--allowed-origins` 中的地址。使用 `--host 0.0.0.0 --allow-no-auth` 并通过局域网 IP 或域名访问时，需要把该地址加入 `--allowed-origins`，例如 `--allowed-origins http://192.168.1.5:3000`。
+- **写操作与 WebSocket** 若来自网页，该网页必须与服务器同源，或来自本机页面、桌面应用、`--allowed-origins`。
+- curl、脚本等命令行客户端不带来源信息，不受来源限制。
+
+设置了令牌的反向代理通常无需额外配置：代理原样转发 `Host`，或通过 HTTPS 用现代浏览器访问，都能识别为同源。若写操作仍返回 403，把对外的地址加入 `--allowed-origins`。
 
 **直接运行 vs Docker：**
 
@@ -55,13 +65,17 @@ docker compose up -d     # 后台
 ASV_TOKEN=my-secret docker compose up -d
 ```
 
-Compose 默认固定到已发布的 `3.2.0` 镜像及其 manifest digest，不会随 `latest` 自动变化；它不包含本地尚未发布的修复。升级时先核实新版本及 digest，再设置 `ASV_IMAGE=ghcr.io/zuoliangyu/ai-session-viewer-web:<版本>@sha256:<digest>`，执行 `docker compose pull` 和 `docker compose up -d`。若要部署当前源码，可先运行 `docker build -t asv-web:local .`，再运行 `ASV_IMAGE=asv-web:local ASV_TOKEN=my-secret docker compose up -d`。
+默认挂载 Claude Code 与 Codex CLI 的数据目录；Grok CLI、Oh My Pi、Gemini CLI / Antigravity 的挂载已写在文件中，按需取消注释。
+
+收藏、标签、回收站和用量记录等应用数据保存在命名卷 `asv-data`（容器内 `/root/.config/ai-session-viewer`），重建或升级容器后仍会保留；`docker compose down -v` 会删除它。使用 `docker run` 时请自行加上 `-v asv-data:/root/.config/ai-session-viewer`。
+
+Compose 默认固定到已发布的 `3.8.1` 镜像及其 manifest digest，不会随 `latest` 自动变化；它不包含本地尚未发布的修复。升级时先核实新版本及 digest，再设置 `ASV_IMAGE=ghcr.io/zuoliangyu/ai-session-viewer-web:<版本>@sha256:<digest>`，执行 `docker compose pull` 和 `docker compose up -d`。若要部署当前源码，可先运行 `docker build -t asv-web:local .`，再运行 `ASV_IMAGE=asv-web:local ASV_TOKEN=my-secret docker compose up -d`。
 
 Dockerfile 的 Node、Rust、Alpine 基础镜像也固定版本与 digest，由维护者手动升级并在合并前审核与验证。依赖安全检查通过普通 CI、发布前检查及每日定时任务执行，不会自动发布镜像。
 
 > ⚠️ **安全警告**
 >
-> 应用会读取服务器上的 `~/.claude/projects/`、`~/.codex/sessions/` 和 `~/.grok/sessions/`，包含**完整会话记录（可能含 API Key、代码、隐私对话）**。务必按部署场景采取措施：
+> 应用会读取服务器上各 CLI 的会话目录（如 `~/.claude/projects/`、`~/.codex/sessions/`、`~/.grok/sessions/`、`~/.omp/`、`~/.gemini/`），包含**完整会话记录（可能含 API Key、代码、隐私对话）**。务必按部署场景采取措施：
 >
 > | 场景 | 建议措施 |
 > |------|---------|
@@ -85,7 +99,7 @@ Dockerfile 的 Node、Rust、Alpine 基础镜像也固定版本与 digest，由�
 
 ## 多机节点
 
-侧边栏顶部可注册多个 `session-web` 地址、保存各节点独立的 Bearer Token，并显示当前节点连接状态。切换机器后，项目、会话、搜索、统计、文件监听和 CLI 对话会统一访问所选节点；桌面端的“本机”节点仍使用 Tauri IPC。
+在左侧窄栏底部的机器选择中可注册多个 `session-web` 地址、保存各节点独立的 Bearer Token，并显示当前节点连接状态。切换机器后，项目、会话、搜索、统计、文件监听和 CLI 对话会统一访问所选节点；桌面端的“本机”节点仍使用 Tauri IPC。
 
 - 远程节点必须填写 `http://` 或 `https://` 根地址，不接受 URL 内嵌账号密码
 - 桌面端连接远程节点时，文件夹选择和终端恢复按 Web 模式处理，避免误操作本机路径

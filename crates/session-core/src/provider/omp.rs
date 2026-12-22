@@ -508,6 +508,7 @@ fn session_entry(path: &Path) -> Option<SessionIndexEntry> {
         alias: None,
         tags: None,
         status: status_for(messages.len() as u32),
+        ..Default::default()
     })
 }
 
@@ -515,7 +516,7 @@ fn reconcile_cache(cache: &mut OmpDiskCache, files: Vec<PathBuf>) -> bool {
     cache.reconcile(DISK_CACHE_VERSION, files, FileSignature::of, session_entry)
 }
 
-fn load_all_sessions() -> Vec<SessionIndexEntry> {
+pub(crate) fn load_all_sessions() -> Vec<SessionIndexEntry> {
     let mut state = sessions_cache().lock();
     let mut cache = state.take().unwrap_or_else(read_disk_cache);
     if reconcile_cache(&mut cache, session_files()) {
@@ -673,10 +674,25 @@ pub(crate) fn usage_session_for_file(path: &Path) -> Option<crate::transcript_st
 }
 
 pub(crate) fn usage_sessions() -> Vec<crate::transcript_stats::SessionRef> {
-    session_files()
+    // Oldest first: a fork copies its parent's entries, and the shared
+    // accounting bills a repeated entry to the first session that has it.
+    let mut sessions: Vec<(Option<String>, crate::transcript_stats::SessionRef)> = session_files()
         .iter()
-        .filter_map(|path| usage_session_for_file(path))
-        .collect()
+        .filter_map(|path| {
+            let started = parse_session_header(path)?.timestamp;
+            Some((started, usage_session_for_file(path)?))
+        })
+        .collect();
+    sort_oldest_first(&mut sessions);
+    sessions.into_iter().map(|(_, session)| session).collect()
+}
+
+/// Sessions without a start time come last; the path breaks ties, so the
+/// order never depends on the directory listing.
+fn sort_oldest_first(sessions: &mut [(Option<String>, crate::transcript_stats::SessionRef)]) {
+    sessions.sort_by(|(a_time, a), (b_time, b)| {
+        (a_time.is_none(), a_time, &a.file_path).cmp(&(b_time.is_none(), b_time, &b.file_path))
+    });
 }
 
 /// Requests of one Oh My Pi transcript. Usage rides on assistant and
@@ -684,7 +700,8 @@ pub(crate) fn usage_sessions() -> Vec<crate::transcript_stats::SessionRef> {
 /// and top-level `model_usage` entries (auto-thinking judges, job widgets).
 /// `input` excludes cache reads/writes; the logged `cost` (its `total`, or the
 /// sum of its parts) is preferred over local pricing. An entry repeated with
-/// the same id and timestamp is billed once.
+/// the same id and timestamp is billed once, also across files: forking
+/// copies the parent's entries with both unchanged.
 pub(crate) fn transcript_usage(
     path: &Path,
 ) -> Result<Vec<crate::transcript_stats::TranscriptUsage>, String> {
@@ -754,6 +771,9 @@ pub(crate) fn transcript_usage(
         if !id.is_empty() && !seen.insert((kind.to_string(), id.clone(), timestamp.clone())) {
             continue;
         }
+        // Without a timestamp the short ids alone could collide.
+        let dedup_key =
+            (!id.is_empty() && !timestamp.is_empty()).then(|| format!("{kind}\n{id}\n{timestamp}"));
 
         let text = |value: Option<&Value>| {
             value
@@ -781,6 +801,7 @@ pub(crate) fn transcript_usage(
             reported_cost_usd: (reported > 0.0).then_some(reported),
             reported_cost_partial: false,
             duration_ms,
+            dedup_key,
         });
     }
     Ok(usage)
@@ -988,6 +1009,30 @@ mod tests {
         assert_eq!(usage[1].model, "deepseek-v4.1-flash");
         assert_eq!(usage[2].model, "unknown");
         assert_eq!(usage[2].reported_cost_usd, None);
+
+        // A fork copies entries unchanged: same key, billed to the older session.
+        let fork = root.join("fork.jsonl");
+        fs::write(&fork, fs::read_to_string(&path).unwrap()).unwrap();
+        let copied = transcript_usage(&fork).unwrap();
+        let keys = |usage: &[crate::transcript_stats::TranscriptUsage]| -> Vec<Option<String>> {
+            usage.iter().map(|entry| entry.dedup_key.clone()).collect()
+        };
+        assert!(usage.iter().all(|entry| entry.dedup_key.is_some()));
+        assert_eq!(keys(&copied), keys(&usage));
+        let reference = |name: &str| crate::transcript_stats::SessionRef {
+            project_id: "/w".to_string(),
+            session_id: name.to_string(),
+            file_path: name.to_string(),
+            usage_paths: Vec::new(),
+        };
+        let mut sessions = vec![
+            (None, reference("undated")),
+            (Some("2026-10-30T00:00:00+00:00".to_string()), reference("fork")),
+            (Some("2026-10-29T00:00:00+00:00".to_string()), reference("parent")),
+        ];
+        sort_oldest_first(&mut sessions);
+        let order: Vec<&str> = sessions.iter().map(|(_, session)| session.session_id.as_str()).collect();
+        assert_eq!(order, ["parent", "fork", "undated"]);
 
         let session = usage_session_for_file(&path).unwrap();
         assert_eq!(session.project_id, "/w");

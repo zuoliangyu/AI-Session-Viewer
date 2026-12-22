@@ -1,6 +1,6 @@
 import { t } from "../../i18n/index.js";
 import { useTranslation } from "react-i18next";
-import { useState, useCallback, useRef, useEffect, useMemo } from "react";
+import { Fragment, useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
 import {
@@ -15,14 +15,69 @@ import {
 } from "lucide-react";
 import { formatDateOnly } from "../../utils/dateTime";
 import { useShallow } from "zustand/react/shallow";
+import { api } from "../../services/api";
 import { buildSessionMessageUrl } from "../../services/messageNavigation";
 import { EmptyState, ErrorState } from "../common/StateViews";
 import { TagLoadError } from "../common/TagLoadError";
 import { getAssistantName } from "../../utils/sources";
 import { useKeyedCopyFeedback } from "../../hooks/useCopyFeedback";
+import { parseSearchTerms, splitMatches } from "../../services/searchQuery";
+import { copyTextToClipboard } from "../message/utils";
+
+/** Shown while the search index is being built in the background. */
+function IndexBuildingHint() {
+  const { t } = useTranslation();
+  const [progress, setProgress] = useState<{ indexed: number; total: number } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = async () => {
+      try {
+        const status = await api.getSearchIndexStatus();
+        if (!active) return;
+        setProgress(status.building ? { indexed: status.indexedSessions, total: status.totalSessions } : null);
+        if (status.building) timer = setTimeout(() => void check(), 5000);
+      } catch {
+        // Searching works without the index, so its status is not worth an error.
+        if (active) setProgress(null);
+      }
+    };
+    void check();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  if (!progress) return null;
+  return (
+    <p role="status" className="mb-3 text-xs text-muted-foreground">
+      {t("正在建立搜索索引（{{indexed}} / {{total}}），完成前搜索会慢一些，结果不受影响", progress)}
+    </p>
+  );
+}
 
 type SearchMode = "messages" | "sessions";
 type SearchScope = "all" | "content" | "session" | "tags";
+
+const sameTags = (left: string[], right: string[]) =>
+  left.length === right.length && left.every((tag) => right.includes(tag));
+
+/** Props that make a result card a link for mouse and keyboard. Keys pressed
+ *  on the buttons inside the card are left to those buttons. */
+function openOnKeyboard(open: () => void) {
+  return {
+    role: "link",
+    tabIndex: 0,
+    onClick: open,
+    onKeyDown: (event: React.KeyboardEvent) => {
+      if (event.target !== event.currentTarget || (event.key !== "Enter" && event.key !== " ")) return;
+      event.preventDefault();
+      open();
+    },
+  };
+}
 
 const SEARCH_SCOPE_OPTIONS: Array<{ key: SearchScope; label: string }> = [
   { key: "all", get label() { return t("所有"); } },
@@ -39,6 +94,7 @@ export function SearchPage() {
     searchQuery,
     searchError,
     searchResults,
+    searchTruncated,
     searchLoading,
     search,
     searchScope,
@@ -54,6 +110,7 @@ export function SearchPage() {
       searchQuery: state.searchQuery,
       searchError: state.searchError,
       searchResults: state.searchResults,
+      searchTruncated: state.searchTruncated,
       searchLoading: state.searchLoading,
       search: state.search,
       searchScope: state.searchScope,
@@ -70,12 +127,14 @@ export function SearchPage() {
   const [searchMode, setSearchMode] = useState<SearchMode>("messages");
   const debounceRef = useRef<ReturnType<typeof setTimeout>>(null);
   const { copiedKey: copiedFilePath, markCopied: markFilePathCopied } = useKeyedCopyFeedback<string>(2000);
+  const [copyError, setCopyError] = useState(false);
 
-  const handleCopySessionName = (e: React.MouseEvent, filePath: string, name: string) => {
+  const handleCopySessionName = async (e: React.MouseEvent, filePath: string, name: string) => {
     e.preventDefault();
     e.stopPropagation();
-    navigator.clipboard.writeText(name);
-    markFilePathCopied(filePath);
+    const copied = await copyTextToClipboard(name);
+    setCopyError(!copied);
+    if (copied) markFilePathCopied(filePath);
   };
 
   useEffect(() => {
@@ -88,6 +147,15 @@ export function SearchPage() {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
   }, [source]);
+
+  // The tag filter is applied by the backend, and the projects page can
+  // change it too: search again whenever the results used another filter.
+  useEffect(() => {
+    const state = useAppStore.getState();
+    if (state.searchQuery.trim() && !sameTags(state.searchTags, globalTagFilter)) {
+      void state.search(state.searchQuery);
+    }
+  }, [globalTagFilter]);
 
   const handleSearch = useCallback(
     (value: string) => {
@@ -104,20 +172,12 @@ export function SearchPage() {
     [search]
   );
 
-  const highlightMatch = (text: string, q: string) => {
-    if (!q) return text;
-    const idx = text.toLowerCase().indexOf(q.toLowerCase());
-    if (idx === -1) return text;
-    return (
-      <>
-        {text.slice(0, idx)}
-        <mark className="bg-warning/30 text-foreground rounded px-0.5">
-          {text.slice(idx, idx + q.length)}
-        </mark>
-        {text.slice(idx + q.length)}
-      </>
-    );
-  };
+  const terms = useMemo(() => parseSearchTerms(searchQuery), [searchQuery]);
+  const highlightMatch = (text: string) => splitMatches(text, terms).map((part, i) => (
+    part.match
+      ? <mark key={i} className="bg-warning/30 text-foreground rounded px-0.5">{part.text}</mark>
+      : <Fragment key={i}>{part.text}</Fragment>
+  ));
 
   const buildSessionLink = (
     projectId: string,
@@ -143,14 +203,14 @@ export function SearchPage() {
   };
 
   const allGlobalTags = useMemo(() => {
-    const tagSet = new Set<string>();
+    const tagSet = new Set<string>(globalTagFilter); // a selected tag may be gone; it must stay removable
     for (const tags of Object.values(crossProjectTags)) {
       for (const tag of tags) {
         tagSet.add(tag);
       }
     }
     return Array.from(tagSet).sort();
-  }, [crossProjectTags]);
+  }, [crossProjectTags, globalTagFilter]);
 
   const toggleGlobalTag = useCallback((tag: string) => {
     if (globalTagFilter.includes(tag)) {
@@ -159,13 +219,6 @@ export function SearchPage() {
       setGlobalTagFilter([...globalTagFilter, tag]);
     }
   }, [globalTagFilter, setGlobalTagFilter]);
-
-  const filteredResults =
-    globalTagFilter.length > 0
-      ? searchResults.filter((r) =>
-          globalTagFilter.every((t) => r.tags?.includes(t))
-        )
-      : searchResults;
 
   const groupedSessions = useMemo(() => {
     if (searchMode !== "sessions") return [];
@@ -184,7 +237,7 @@ export function SearchPage() {
       firstMatchedMessageId: string | null;
     }>();
 
-    for (const r of filteredResults) {
+    for (const r of searchResults) {
       const existing = groups.get(r.filePath);
       if (existing) {
         existing.matchCount++;
@@ -215,10 +268,9 @@ export function SearchPage() {
       }
     }
 
-    return Array.from(groups.values()).sort(
-      (a, b) => b.latestTimestamp.localeCompare(a.latestTimestamp)
-    );
-  }, [filteredResults, searchMode]);
+    // Keep the backend's order: newest session first.
+    return Array.from(groups.values());
+  }, [searchResults, searchMode]);
 
   return (
     <div className="workspace-page">
@@ -231,7 +283,7 @@ export function SearchPage() {
           aria-label={t("搜索会话")}
           value={query}
           onChange={(e) => handleSearch(e.target.value)}
-          placeholder={t("搜索所有会话内容...")}
+          placeholder={t("搜索会话，多个词需同时出现，用双引号搜索整句")}
           className="w-full pl-10 pr-4 py-2.5 bg-card border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-ring placeholder:text-muted-foreground"
           autoFocus
         />
@@ -287,6 +339,7 @@ export function SearchPage() {
         </div>
       </div>
 
+      <IndexBuildingHint />
       <TagLoadError />
       {allGlobalTags.length > 0 && (
         <details className="workspace-filter"><summary>{t("标签筛选")}{globalTagFilter.length > 0 ? t(" · 已选 ") + globalTagFilter.length : ""}</summary>
@@ -315,23 +368,31 @@ export function SearchPage() {
         </div></details>
       )}
 
+      {copyError && (
+        <p role="alert" className="mb-3 text-xs text-destructive">{t("复制失败，请手动选择文本复制")}</p>
+      )}
+
       {searchPending ? null : searchError !== null ? (
         <ErrorState title={t("搜索失败")} message={searchError} onRetry={() => void search(query)} />
-      ) : filteredResults.length > 0 ? (
-        searchMode === "messages" ? (
+      ) : searchResults.length > 0 ? (
+        <>
+        {searchTruncated && (
+          <p role="status" className="mb-3 rounded-md border border-warning/40 bg-warning/5 px-3 py-2 text-xs text-warning">
+            {t("结果已截断：只显示最近会话中的前 {{n}} 条，可增加关键词或用标签缩小范围", { n: searchResults.length })}
+          </p>
+        )}
+        {searchMode === "messages" ? (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              {t("找到{{v0}} 条结果", { v0: filteredResults.length })}{globalTagFilter.length > 0 && searchResults.length !== filteredResults.length && (
-                <span>{t("（共{{v0}} 条，已按标签筛选）", { v0: searchResults.length })}</span>
-              )}
+              {t("找到{{v0}} 条结果", { v0: searchResults.length })}
             </p>
-            {filteredResults.map((result, i) => {
+            {searchResults.map((result, i) => {
               const sessionTitle = result.alias || result.threadName || result.firstPrompt || t("（无标题）");
               return (
                 <div
-                  key={`${result.filePath}-${result.matchedMessageId || i}`}
-                  onClick={() => handleResultClick(result)}
-                  className="bg-card border border-border rounded-lg p-3 hover:border-primary/50 hover:bg-accent/30 transition-all cursor-pointer"
+                  key={`${result.filePath}-${result.role}-${result.matchedMessageId || i}`}
+                  {...openOnKeyboard(() => handleResultClick(result))}
+                  className="bg-card border border-border rounded-lg p-3 hover:border-primary/50 hover:bg-accent/30 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <div className="flex items-center gap-2 mb-2 flex-wrap">
                     <span className="text-xs px-2 py-0.5 bg-muted rounded font-medium">
@@ -394,7 +455,7 @@ export function SearchPage() {
                   )}
 
                   <p className="text-sm font-mono whitespace-pre-wrap break-all">
-                    {highlightMatch(result.matchedText, query)}
+                    {highlightMatch(result.matchedText)}
                   </p>
                 </div>
               );
@@ -403,16 +464,14 @@ export function SearchPage() {
         ) : (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              {t("找到{{v0}} 个会话（共{{v1}} 条匹配）", { v0: groupedSessions.length, v1: filteredResults.length })}{globalTagFilter.length > 0 && searchResults.length !== filteredResults.length && (
-                <span>{t("（已按标签筛选）")}</span>
-              )}
+              {t("找到{{v0}} 个会话（共{{v1}} 条匹配）", { v0: groupedSessions.length, v1: searchResults.length })}
             </p>
             {groupedSessions.map((session) => {
               const title = session.alias || session.threadName || session.firstPrompt || t("（无标题）");
               return (
                 <div
                   key={session.filePath}
-                  onClick={() => {
+                  {...openOnKeyboard(() => {
                     navigate(
                       buildSessionLink(
                         session.projectId,
@@ -420,8 +479,8 @@ export function SearchPage() {
                         session.firstMatchedMessageId
                       )
                     );
-                  }}
-                  className="bg-card border border-border rounded-lg p-3 hover:border-primary/50 hover:bg-accent/30 transition-all cursor-pointer"
+                  })}
+                  className="bg-card border border-border rounded-lg p-3 hover:border-primary/50 hover:bg-accent/30 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <div className="flex items-center gap-2 mb-2 flex-wrap">
                     <span className="text-xs px-2 py-0.5 bg-muted rounded font-medium">
@@ -485,7 +544,7 @@ export function SearchPage() {
                   <div className="space-y-1">
                     {session.matchedTexts.map((text, i) => (
                       <p key={i} className="text-xs font-mono text-muted-foreground whitespace-pre-wrap break-all line-clamp-1">
-                        {highlightMatch(text, query)}
+                        {highlightMatch(text)}
                       </p>
                     ))}
                     {session.matchCount > 3 && (
@@ -497,11 +556,12 @@ export function SearchPage() {
               );
             })}
           </div>
-        )
+        )}
+        </>
       ) : query.trim() ? (
         <EmptyState
           title={
-            globalTagFilter.length > 0 && searchResults.length > 0
+            globalTagFilter.length > 0
               ? t("没有匹配标签筛选条件的搜索结果")
               : t("未找到匹配的结果")
           }

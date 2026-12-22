@@ -1,6 +1,6 @@
 [package]
 name = "ai-session-viewer"
-version = "3.8.1"
+version = "3.9.0"
 description = "A desktop app to browse Claude, Codex, and Grok session histories"
 authors = ["zuolan"]
 edition = "2021"
@@ -17,7 +17,6 @@ tauri-build = { version = "2", features = [] }
 session-core = { path = "../crates/session-core" }
 tauri = { version = "2.12.5", features = [] }
 tauri-plugin-shell = "2"
-tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

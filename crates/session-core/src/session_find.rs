@@ -60,6 +60,7 @@ fn scan(messages: &[DisplayMessage], query: &str, include_details: bool) -> Vec<
                 } => count(name) + count(arguments),
                 Block::ToolResult { content, .. } => count(content),
                 Block::FunctionCallOutput { output, .. } => count(output),
+                Block::Image { .. } => 0,
             };
             if occurrences > 0 {
                 hits.push(BlockMatch {

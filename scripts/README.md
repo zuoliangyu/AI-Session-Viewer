@@ -30,11 +30,27 @@
 - 轻量检查会验证节点 URL、时区格式化，以及聊天/OMP 的提示词、CLI 检测、profile/XDG 路径和环境继承契约；还会检查四来源 Fork 的桌面/Web 调用流程与终端失败后保留新会话的行为。它不替代 Rust/TypeScript 编译检查。
 - 可单独运行 `node scripts/check-session-fork.mjs` 检查分叉调用流程。会话文件的 Rust 回归用例位于 `crates/session-core/src/fork/tests.rs`，覆盖工具轮次、OMP 祖先链与附件、Grok 原始历史、分叉失败清理、分页定位及 Codex 回退；这些用例需要人工运行 `cargo test -p session-core fork::tests`。
 - `node scripts/check-i18n.mjs` 检查中英文词典、占位符、默认中文、语言持久化与相对时间，并用解析器检查前端源码的语法及漏抽取的中文文案；不执行类型检查或构建。维护规则见 [src/i18n/README.md](../src/i18n/README.md)。
-- `node scripts/check-updates.mjs`（Node.js 24+）用模拟桌面 API 运行真实更新状态逻辑，检查自动/手动详情展示、忽略版本、下载进度、失败重试和便携版跳转；不访问网络、不安装更新、不编译。该专项检查单独运行，不改变通用轻量检查的 Node.js 版本要求。
+- `node scripts/check-updates.mjs`（Node.js 24+）用模拟桌面 API 运行真实更新状态逻辑，检查自动/手动详情展示、忽略版本、下载进度、失败重试和便携版跳转；不访问网络、不安装更新、不编译。
 - `node scripts/check-sync-version.mjs` 在临时目录测试版本同步、只读检查、重复运行和锁文件异常，覆盖同名第三方包与 CRLF 换行；已纳入 `npm run check:scripts`。
 - `node scripts/check-appimage.mjs` 检查 Tauri CLI 的版本锁定，避免重新引入绝对 `.DirIcon` 符号链接的上游缺陷；两项检查均已纳入 `npm run check:scripts`。
 
-以下 9 项定向回归可用 `npm run check:regressions` 一次运行（Node.js 24+），CI 使用独立任务运行并纳入发布门禁。每项在独立进程中执行，避免模拟环境互相影响；`npm run check:scripts` 仍兼容 Node.js 22。此入口不执行构建或类型检查。
+以下 21 项定向回归可用 `npm run check:regressions` 一次运行（Node.js 24+），CI 使用独立任务运行并纳入发布门禁。每项在独立进程中并行执行，避免模拟环境互相影响；输出按脚本分组，任何一项失败都会使整体失败，并在最后列出失败的脚本。`npm run check:scripts` 仍兼容 Node.js 22。此入口不执行构建或类型检查。
+
+`check-sync-preview`、`check-cross-project-tags`、`check-question-depths`、`check-request-isolation`、`check-request-log-pagination`、`check-chat-lifecycle`、`check-message-navigation`、`check-markdown-links`、`check-chat-page-lifecycle`、`check-chat-stream`、`check-chat-history`、`check-chat-render`、`check-updates`、`check-reading`、`check-node-isolation`、`check-line-diff`、`check-store-refresh`、`check-tool-calls`、`check-workspace-tools`、`check-project-groups`、`check-release-assets`
+
+新增的检查若不依赖构建产物，请登记到 `scripts/check-regressions.mjs` 并更新这里的清单。`check-dependency-audit` 与 `check-vendored-patches` 由依赖审计工作流运行，`check-markdown-bundle` 在 CI 的前端构建之后运行。
+
+发布产物的定向回归：`node scripts/check-release-assets.mjs`（Node.js 24+）。以 v3.8.1 实际发布的文件为准，检查发布前的产物清单、`latest.json` 平台键与下载地址，以及标签格式；不访问网络。
+
+Store 刷新的定向回归：`node scripts/check-store-refresh.mjs`（Node.js 24+）。运行真实 store，检查后台刷新、分页大小与失败状态。
+
+工具调用的定向回归：`node scripts/check-tool-calls.mjs`（Node.js 24+）。检查各来源工具名到查看器的映射、活动摘要与搜索词解析。
+
+工作区工具的定向回归：`node scripts/check-workspace-tools.mjs`（Node.js 24+）。检查用量 CSV 导出、活动图、快速切换与键盘处理。
+
+项目归组的定向回归：`node scripts/check-project-groups.mjs`（Node.js 24+）。检查 Git 工作树的归组、排序、筛选、列表分行与整组选择。
+
+页面冒烟测试：`node scripts/demo/smoke.mjs`，用虚构数据打开已构建的 Web 版并检查各页面，需要构建产物与浏览器，由 CI 的 `smoke-web` 任务运行。用法见 [scripts/demo/README.md](demo/README.md)。
 
 阅读体验定向回归使用 `node scripts/check-reading.mjs`（Node.js 24+），覆盖消息分组、工具错误、阅读设置、位置恢复和 Markdown 搜索高亮。使用 `node scripts/check-request-isolation.mjs` 检查从会话中间向前后加载全部消息、取消与错误恢复。
 
@@ -64,7 +80,7 @@ Markdown 分包回归：在带 `--manifest` 的 Vite 构建后执行 `node scrip
 
 ## 依赖安全审计
 
-`node scripts/audit-dependencies.mjs` 读取根锁文件，执行 npm 审计、查询 OSV 的 Rust 公告，并校验 GLib 官方回补的完整文件摘要。需要 Node.js 24/npm 和网络，不安装依赖、不编译。漏洞、未知来源、网络失败、补丁不一致或过期例外均返回失败；停维提示保持可见。CI 每日及普通检查/发布前运行，详见 [依赖安全维护](../docs/dependency-security.md)。
+`node scripts/audit-dependencies.mjs` 读取根目录、`website/`、`scripts/demo/` 三个 npm 锁文件和 `Cargo.lock`，执行 npm 审计、查询 OSV 的 Rust 公告，并校验 GLib 官方回补的完整文件摘要。需要 Node.js 24/npm 和网络，不安装依赖、不编译。漏洞、未知来源、网络失败、补丁不一致或过期例外均返回失败；停维提示保持可见。CI 每日及普通检查/发布前运行，详见 [依赖安全维护](../docs/dependency-security.md)。
 
 `node scripts/check-dependency-audit.mjs` 和 `node scripts/check-vendored-patches.mjs` 分别验证异常响应/分页/精确例外规则，以及源码篡改/新增文件/补丁失配/配置遗漏；两者均不联网或编译。
 

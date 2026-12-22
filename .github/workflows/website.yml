@@ -26,11 +26,12 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
-      NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
-      NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
+      # 只暴露是否已配置，令牌本身仅在部署步骤可见
+      DEPLOY_NETLIFY: ${{ secrets.NETLIFY_AUTH_TOKEN != '' && secrets.NETLIFY_SITE_ID != '' }}
     defaults:
       run:
         working-directory: website
@@ -63,19 +64,28 @@ jobs:
 
       # Netlify 挂在根路径，单独构建一次；未配置 secrets 时跳过
       - name: Build for Netlify
-        if: env.NETLIFY_AUTH_TOKEN != '' && env.NETLIFY_SITE_ID != ''
+        if: env.DEPLOY_NETLIFY == 'true'
         run: npm run build
         env:
           SITE_URL: ${{ vars.NETLIFY_URL || 'https://ai-session-viewer.netlify.app' }}
           BASE_PATH: /
 
+      # 单独安装，依赖的安装脚本运行时拿不到令牌
+      - name: Install Netlify CLI
+        if: env.DEPLOY_NETLIFY == 'true'
+        run: npm install --global netlify-cli@26.2.0
+
       - name: Deploy to Netlify
-        if: env.NETLIFY_AUTH_TOKEN != '' && env.NETLIFY_SITE_ID != ''
-        run: npx --yes netlify-cli@26 deploy --prod --no-build --dir=.vitepress/dist --message "${{ github.sha }}"
+        if: env.DEPLOY_NETLIFY == 'true'
+        run: netlify deploy --prod --no-build --dir=.vitepress/dist --message "$GITHUB_SHA"
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ secrets.NETLIFY_SITE_ID }}
 
   deploy:
     needs: build
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write

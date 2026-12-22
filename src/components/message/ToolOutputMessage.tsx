@@ -5,6 +5,7 @@ import type { DisplayMessage } from "../../types";
 import { Terminal, ChevronDown, ChevronRight, Code, FileText, Copy, Check } from "lucide-react";
 import { formatTime, stripAnsi } from "./utils";
 import { MarkdownContent } from "./MarkdownContent";
+import { ImageBlock } from "./ImageBlock";
 import { useFindRow } from "./FindHighlight";
 import { useExpandAllControl } from "../common/ExpandAllContext";
 import { useAppStore } from "../../stores/appStore";
@@ -13,7 +14,6 @@ import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 interface Props {
   message: DisplayMessage;
   showTimestamp: boolean;
-  layout?: "default" | "thread";
 }
 
 const COLLAPSE_THRESHOLD = 400;
@@ -23,11 +23,9 @@ const COLLAPSE_THRESHOLD = 400;
 function OutputBlock({
   content,
   isError = false,
-  compact = false,
 }: {
   content: string;
   isError?: boolean;
-  compact?: boolean;
 }) {
   const { t } = useTranslation();
   const isLong = content.length > COLLAPSE_THRESHOLD;
@@ -56,7 +54,7 @@ function OutputBlock({
       isError ? "border-destructive/30" : "border-border"
     }`}>
       {/* 标题栏 */}
-      <div className={`flex items-center gap-1 ${compact ? "px-1.5" : "px-2"} py-1 text-xs ${
+      <div className={`flex items-center gap-1 px-2 py-1 text-xs ${
         isError ? "bg-destructive/5" : "bg-muted/30"
       }`}>
         {/* 折叠/展开主区域 */}
@@ -125,12 +123,12 @@ function OutputBlock({
       {expanded && (
         <div className="border-t border-border">
           {viewMode === "md" ? (
-            <div className={`max-h-80 overflow-y-auto ${compact ? "px-2 py-2" : ""}`}>
+            <div className="max-h-80 overflow-y-auto">
               <MarkdownContent content={markdownContent} />
             </div>
           ) : (
             <pre
-              className={`${compact ? "px-2" : "px-3"} py-2 text-xs font-mono whitespace-pre-wrap break-all
+              className={`px-3 py-2 text-xs font-mono whitespace-pre-wrap break-all
                 max-h-80 overflow-y-auto ${
                 isError
                   ? "text-destructive bg-destructive/5"
@@ -150,26 +148,23 @@ function OutputBlock({
 
 const MemoizedOutputBlock = memo(OutputBlock, (prevProps, nextProps) => (
   prevProps.content === nextProps.content &&
-  prevProps.isError === nextProps.isError &&
-  prevProps.compact === nextProps.compact
+  prevProps.isError === nextProps.isError
 ));
 
 export const ToolOutputMessage = memo(function ToolOutputMessage({
   message,
   showTimestamp,
-  layout = "default",
 }: Props) {
   useTranslation();
   const timeZone = useAppStore((state) => state.timeZone);
   const highlight = useFindRow();
-  const isThreadLayout = layout === "thread";
 
   return (
-    <div className={isThreadLayout ? "w-full" : "flex ml-10 gap-3"}>
+    <div className="flex ml-10 gap-3">
       <div className="flex-1 min-w-0">
         {/* 标题行 */}
-        <div className={`mb-1 flex items-center ${isThreadLayout ? "gap-1.5" : "gap-2"}`}>
-          {!isThreadLayout && <Terminal className="w-3 h-3 text-muted-foreground" />}
+        <div className="mb-1 flex items-center gap-2">
+          <Terminal className="w-3 h-3 text-muted-foreground" />
           <span className="text-xs font-medium text-muted-foreground">{t("工具输出")}</span>
           {showTimestamp && message.timestamp && (
             <span className="text-xs text-muted-foreground">
@@ -184,11 +179,14 @@ export const ToolOutputMessage = memo(function ToolOutputMessage({
           if (match) return match;
           if (block.type === "function_call_output") {
             const output = stripAnsi(block.output);
-            return <MemoizedOutputBlock key={i} content={output} compact={isThreadLayout} />;
+            return <MemoizedOutputBlock key={i} content={output} />;
           }
           if (block.type === "tool_result") {
             const cleaned = stripAnsi(block.content);
-            return <MemoizedOutputBlock key={i} content={cleaned} isError={block.is_error} compact={isThreadLayout} />;
+            return <MemoizedOutputBlock key={i} content={cleaned} isError={block.is_error} />;
+          }
+          if (block.type === "image") {
+            return <ImageBlock key={`${i}-${block.image_ref}`} block={block} />;
           }
           return null;
         })}
@@ -197,6 +195,5 @@ export const ToolOutputMessage = memo(function ToolOutputMessage({
   );
 }, (prevProps, nextProps) => (
   prevProps.message === nextProps.message &&
-  prevProps.showTimestamp === nextProps.showTimestamp &&
-  prevProps.layout === nextProps.layout
+  prevProps.showTimestamp === nextProps.showTimestamp
 ));

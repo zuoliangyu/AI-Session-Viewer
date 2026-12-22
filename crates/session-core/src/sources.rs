@@ -2,15 +2,17 @@
 //! commands and web routes both call these, so the two front doors cannot
 //! drift apart (validation, cache invalidation, metadata merging).
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use crate::metadata;
-use crate::models::message::{DisplayMessage, PaginatedMessages, RangeMessages};
+use crate::models::message::{DisplayMessage, MessageImage, PaginatedMessages, RangeMessages};
 use crate::models::project::ProjectEntry;
 use crate::models::session::SessionIndexEntry;
 use crate::paths::{resolve_claude_project_dir, validate_session_file, SessionSourceKind};
 use crate::provider::claude::{DeleteLevel, DeleteResult};
 use crate::provider::{antigravity, claude, codex, gemini, grok, omp};
+use crate::state::FileSignature;
 
 /// A supported session source.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,38 +113,52 @@ pub fn source_locations() -> Vec<SourceLocation> {
 // ── Projects ──
 
 pub fn get_projects(source: &str) -> Result<Vec<ProjectEntry>, String> {
-    match Source::parse(source)? {
+    let projects = match Source::parse(source)? {
         Source::Claude => claude::get_projects(),
         Source::Codex => codex::get_projects(),
         Source::Grok => grok::get_projects(),
         Source::Omp => omp::get_projects(),
         Source::Gemini => gemini::get_projects(),
         Source::Antigravity => antigravity::get_projects(),
-    }
+    };
+    with_worktrees(projects, false)
+}
+
+/// Providers cache their lists without worktree information; it is added to
+/// every list handed out here, so it can change independently.
+fn with_worktrees(
+    projects: Result<Vec<ProjectEntry>, String>,
+    refresh: bool,
+) -> Result<Vec<ProjectEntry>, String> {
+    let mut projects = projects?;
+    crate::worktree::annotate(&mut projects, refresh);
+    Ok(projects)
 }
 
 /// Pick up changes on disk (cheap; Codex's index is already reconciled on read).
 pub fn refresh_projects(source: &str) -> Result<Vec<ProjectEntry>, String> {
-    match Source::parse(source)? {
+    let projects = match Source::parse(source)? {
         Source::Claude => claude::refresh_projects_cache(),
         Source::Codex => codex::get_projects(),
         Source::Grok => grok::refresh_projects_cache(),
         Source::Omp => omp::refresh_projects_cache(),
         Source::Gemini => gemini::refresh_projects_cache(),
         Source::Antigravity => antigravity::refresh_projects_cache(),
-    }
+    };
+    with_worktrees(projects, false)
 }
 
 /// Discard caches and rescan everything.
 pub fn rebuild_projects(source: &str) -> Result<Vec<ProjectEntry>, String> {
-    match Source::parse(source)? {
+    let projects = match Source::parse(source)? {
         Source::Claude => claude::refresh_projects_cache(),
         Source::Codex => codex::rebuild_projects_cache(),
         Source::Grok => grok::rebuild_projects_cache(),
         Source::Omp => omp::rebuild_projects_cache(),
         Source::Gemini => gemini::rebuild_projects_cache(),
         Source::Antigravity => antigravity::rebuild_projects_cache(),
-    }
+    };
+    with_worktrees(projects, true)
 }
 
 /// `level` only applies to Claude (whether to also clean its config).
@@ -293,11 +309,14 @@ pub fn validate_session_target(
 /// Move a session to the recycle bin and drop its metadata. A file that is
 /// already gone (archived or deleted by the tool itself) only has its stale
 /// metadata purged, so the ghost entry can leave the list.
+/// `only_if_empty` is for bulk cleanup of empty sessions: the file is read
+/// again right before the deletion, and refused if it has any message by now.
 pub fn delete_session(
     source: &str,
     file_path: &str,
     project_id: Option<&str>,
     session_id: Option<&str>,
+    only_if_empty: bool,
 ) -> Result<(), String> {
     Source::parse(source)?;
     if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
@@ -306,6 +325,7 @@ pub fn delete_session(
     match validate_session_file(source, file_path) {
         Ok(path) => {
             validate_session_target(source, &path, project_id, session_id)?;
+            check_deletable(source, &path, only_if_empty)?;
             crate::recyclebin::recycle_session(
                 source,
                 &path,
@@ -313,7 +333,7 @@ pub fn delete_session(
                 project_id.filter(|id| !id.is_empty()).and(session_id),
             )?;
             if source != "antigravity" {
-                invalidate_all(source);
+                invalidate_session(source, Path::new(file_path));
                 return Ok(());
             }
         }
@@ -323,7 +343,66 @@ pub fn delete_session(
     if let (Some(project_id), Some(session_id)) = (project_id, session_id) {
         let _ = metadata::remove_session_meta(source, project_id, session_id);
     }
-    invalidate_all(source);
+    invalidate_session(source, Path::new(file_path));
+    Ok(())
+}
+
+/// The last check before a deletion; `only_if_empty` demands an empty session.
+fn check_deletable(source: &str, path: &Path, only_if_empty: bool) -> Result<(), String> {
+    if only_if_empty {
+        // Hidden copies of the session are deleted with it.
+        crate::recyclebin::session_copies(source, path)
+            .iter()
+            .try_for_each(|copy| ensure_empty(source, copy))
+    } else {
+        Ok(())
+    }
+}
+
+/// Read the file itself (never a cache) and refuse unless it certainly holds
+/// no message. The transcript parsers skip damaged lines and stop quietly at a
+/// read error, which would make an unreadable session look empty, so every
+/// line has to be read and parsed here first.
+fn ensure_empty(source: &str, path: &Path) -> Result<(), String> {
+    let kind = Source::parse(source)?;
+    if kind == Source::Codex {
+        return codex::ensure_rollout_is_empty(path);
+    }
+    let unreadable = |error: String| format!("无法确认会话为空，未删除：{error}");
+    let before = FileSignature::of(path).ok_or_else(|| unreadable("读取文件失败".to_string()))?;
+    // Gemini's older `.json` sessions are one document, which its parser
+    // already reads strictly.
+    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        ensure_every_line_is_json(path).map_err(unreadable)?;
+    }
+    let messages = match kind {
+        Source::Claude => crate::parser::jsonl::parse_all_messages_uncached(path),
+        // These parse the file on every call.
+        _ => parse_all(source, path),
+    }
+    .map_err(unreadable)?;
+    // Claude lists a session as empty when it has no user or assistant record
+    // at all, which is stricter than having nothing to display.
+    let has_records = kind == Source::Claude
+        && crate::parser::jsonl::scan_session_file_once(path).is_none_or(|scan| scan.has_messages);
+    if has_records || !messages.is_empty() {
+        return Err("会话已有消息，未删除".to_string());
+    }
+    if FileSignature::of(path) != Some(before) {
+        return Err(unreadable("文件正在变化".to_string()));
+    }
+    Ok(())
+}
+
+fn ensure_every_line_is_json(path: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|error| error.to_string())?;
+        if !line.trim().is_empty() {
+            serde_json::from_str::<serde::de::IgnoredAny>(line.trim())
+                .map_err(|error| format!("第 {} 行解析失败：{error}", index + 1))?;
+        }
+    }
     Ok(())
 }
 
@@ -339,20 +418,21 @@ pub fn update_session_meta(
 ) -> Result<(), String> {
     let kind = Source::parse(source)?;
     metadata::validate_session_id(session_id)?;
-    let result = if kind == Source::Claude {
-        resolve_claude_project_dir(project_id)?;
-        if let Some(file_path) = file_path {
-            // Only append to a file that really is this Claude session.
-            let path = validate_session_file(source, file_path)?;
-            validate_session_target(source, &path, Some(project_id), Some(session_id))?;
-            crate::parser::jsonl::append_custom_title(&path, session_id, alias.as_deref())?;
-        }
-        metadata::update_session_meta(source, project_id, session_id, None, tags)
-    } else {
-        metadata::update_session_meta(source, project_id, session_id, alias, tags)
-    };
-    invalidate_all(source);
-    result
+    if kind != Source::Claude {
+        // The session lists don't contain aliases or tags; they are merged in
+        // when a list is read, so no cache goes stale.
+        return metadata::update_session_meta(source, project_id, session_id, alias, tags);
+    }
+    resolve_claude_project_dir(project_id)?;
+    if let Some(file_path) = file_path {
+        // Only append to a file that really is this Claude session.
+        let path = validate_session_file(source, file_path)?;
+        validate_session_target(source, &path, Some(project_id), Some(session_id))?;
+        crate::parser::jsonl::append_custom_title(&path, session_id, alias.as_deref())?;
+        // The title is part of the transcript, so this one file changed.
+        invalidate_session(source, Path::new(file_path));
+    }
+    metadata::update_session_meta(source, project_id, session_id, None, tags)
 }
 
 /// Rename a session started from the in-app chat.
@@ -362,13 +442,28 @@ pub fn rename_chat_session(
     session_id: &str,
     alias: Option<&str>,
 ) -> Result<(), String> {
-    Source::parse(source)?;
-    metadata::rename_chat_session(source, project_path, session_id, alias)?;
-    invalidate_all(source);
+    let kind = Source::parse(source)?;
+    let project_id = metadata::rename_chat_session(source, project_path, session_id, alias)?;
+    if kind == Source::Claude {
+        if let Some(projects_dir) = crate::parser::path_encoder::get_projects_dir() {
+            let path = projects_dir.join(project_id).join(format!("{session_id}.jsonl"));
+            invalidate_session(source, &path);
+        }
+    }
     Ok(())
 }
 
 // ── Messages ──
+
+/// Fetch one image of a validated session file. `image_ref` comes from a
+/// `DisplayContentBlock::Image` of the same file.
+pub fn load_message_image(source: &str, path: &Path, image_ref: &str) -> Result<MessageImage, String> {
+    match Source::parse(source)? {
+        Source::Claude => crate::parser::jsonl::load_image(path, image_ref),
+        Source::Codex => codex::load_image(path, image_ref),
+        other => Err(format!("{} 会话不支持加载图片", other.label())),
+    }
+}
 
 /// Every message of a validated session file.
 pub fn parse_all(source: &str, path: &Path) -> Result<Vec<DisplayMessage>, String> {
@@ -437,6 +532,30 @@ pub fn parse_range(source: &str, path: &Path, start: usize, end: usize) -> Resul
 }
 
 // ── Caches and CLI ──
+
+/// Update the caches after one session file changed or was removed, keeping
+/// every other session's cached entry. `path` is the path the lists show
+/// (under the source's root, not canonicalized), or a canonical one.
+pub fn invalidate_session(source: &str, path: &Path) {
+    let Ok(kind) = Source::parse(source) else {
+        return;
+    };
+    // Validated paths are canonical (`\\?\C:\...` on Windows), while caches
+    // are keyed by the path as listed.
+    crate::state::clear_message_cache_for_path(path);
+    if let Ok(canonical) = path.canonicalize() {
+        crate::state::clear_message_cache_for_path(&canonical);
+    }
+    let listed = [path.to_path_buf()];
+    match kind {
+        Source::Claude => claude::invalidate_paths(&listed),
+        Source::Codex => codex::invalidate_paths(&listed),
+        Source::Grok => grok::invalidate_paths(&listed),
+        Source::Omp => omp::invalidate_paths(&listed),
+        Source::Gemini => gemini::invalidate_paths(&listed),
+        Source::Antigravity => antigravity::invalidate_paths(&listed),
+    }
+}
 
 /// Drop a source's in-memory session caches after its files changed.
 pub fn invalidate_all(source: &str) {
@@ -516,6 +635,88 @@ pub fn resume_command_for_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn new(extension: &str, content: &[u8]) -> Self {
+            let name = format!("asv-sources-{}.{extension}", uuid::Uuid::new_v4());
+            let path = std::env::temp_dir().join(name);
+            std::fs::write(&path, content).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            crate::state::clear_message_cache_for_path(&self.0);
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    const CLAUDE_MESSAGE: &str =
+        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n";
+    const CLAUDE_EMPTY: &str = "{\"type\":\"summary\",\"summary\":\"none\"}\n\n";
+
+    #[test]
+    fn cleanup_deletes_only_sessions_that_are_certainly_empty() {
+        for (source, extension, empty) in [
+            ("claude", "jsonl", CLAUDE_EMPTY),
+            ("claude", "jsonl", ""),
+            ("grok", "jsonl", "{\"type\":\"system\",\"content\":\"x\"}\n"),
+            ("omp", "jsonl", "{\"type\":\"session\",\"id\":\"x\"}\n"),
+            ("gemini", "jsonl", "{\"sessionId\":\"x\"}\n"),
+            ("gemini", "json", "{\"sessionId\":\"x\",\"messages\":[]}"),
+        ] {
+            let file = TempFile::new(extension, empty.as_bytes());
+            assert_eq!(check_deletable(source, &file.0, true), Ok(()), "{source}: {empty}");
+        }
+        for (source, extension, used) in [
+            ("claude", "jsonl", CLAUDE_MESSAGE),
+            // Listed as a used session although nothing of it is displayed.
+            ("claude", "jsonl", "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"\"}}\n"),
+            ("grok", "jsonl", "{\"type\":\"assistant\",\"content\":\"hello\"}\n"),
+            ("omp", "jsonl", "{\"type\":\"message\",\"id\":\"1\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n"),
+        ] {
+            let file = TempFile::new(extension, used.as_bytes());
+            let error = check_deletable(source, &file.0, true).unwrap_err();
+            assert!(error.contains("已有消息"), "{source}: {error}");
+        }
+    }
+
+    #[test]
+    fn cleanup_refuses_sessions_it_cannot_read() {
+        let missing = std::env::temp_dir().join(format!("asv-missing-{}.jsonl", uuid::Uuid::new_v4()));
+        for source in ["claude", "grok", "omp", "gemini"] {
+            assert!(check_deletable(source, &missing, true).is_err(), "{source}");
+            // Not UTF-8, then a line cut off while it was written.
+            for damaged in [&b"{\"type\":\"summary\"}\n\xff\xfe\n"[..], &b"{\"type\":\"user\",\"mess"[..]] {
+                let file = TempFile::new("jsonl", damaged);
+                assert!(check_deletable(source, &file.0, true).is_err(), "{source}");
+            }
+        }
+        let broken = TempFile::new("json", b"{\"sessionId\":");
+        assert!(check_deletable("gemini", &broken.0, true).is_err());
+        assert!(check_deletable("unknown", &broken.0, true).is_err());
+    }
+
+    #[test]
+    fn cleanup_ignores_a_cached_empty_parse() {
+        let file = TempFile::new("jsonl", CLAUDE_MESSAGE.as_bytes());
+        let signature = FileSignature::of(&file.0).unwrap();
+        crate::state::store_full_messages_at(&file.0, signature, &[]);
+        assert!(crate::state::get_cached_full_messages(&file.0).unwrap().is_some());
+        assert!(check_deletable("claude", &file.0, true).is_err());
+    }
+
+    #[test]
+    fn ordinary_deletion_does_not_look_at_the_content() {
+        let used = TempFile::new("jsonl", CLAUDE_MESSAGE.as_bytes());
+        let damaged = TempFile::new("jsonl", b"{\"type\":\"user\",\"mess");
+        for path in [&used.0, &damaged.0] {
+            assert_eq!(check_deletable("claude", path, false), Ok(()));
+        }
+    }
 
     #[test]
     fn source_ids_round_trip_and_unknown_is_rejected() {

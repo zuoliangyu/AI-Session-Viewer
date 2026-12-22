@@ -6,7 +6,24 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::parser::path_encoder;
+use crate::persistence::replace_file_preserving;
+use crate::provider::codex;
+
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Claude Code's global configuration (`~/.claude.json` or its equivalent
+/// under `CLAUDE_CONFIG_DIR`).
+fn claude_config_path() -> Result<PathBuf, String> {
+    path_encoder::get_claude_config_json_path().ok_or_else(|| "无法定位用户目录".to_string())
+}
+
+/// `$CODEX_HOME/config.toml`.
+fn codex_config_path() -> Result<PathBuf, String> {
+    codex::get_codex_home()
+        .map(|home| home.join("config.toml"))
+        .ok_or_else(|| "无法定位用户目录".to_string())
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,26 +63,35 @@ pub struct ApplyMcpRequest {
     pub overwrite: bool,
 }
 
-fn home_dir() -> Result<PathBuf, String> {
-    dirs::home_dir().ok_or_else(|| "无法定位用户目录".to_string())
+/// The text of a configuration file; a missing file reads as empty.
+fn read_text(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(format!("读取 {} 失败: {}", path.display(), error)),
+    }
+}
+
+fn parse_json(content: &str) -> Result<Value, String> {
+    if content.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    serde_json::from_str(content).map_err(|e| format!("JSON 格式无效: {}", e))
 }
 
 fn read_json(path: &Path) -> Result<Value, String> {
-    if !path.exists() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
-    serde_json::from_str(&content).map_err(|e| format!("解析 {} 失败: {}", path.display(), e))
+    parse_json(&read_text(path)?).map_err(|e| format!("解析 {} 失败: {}", path.display(), e))
+}
+
+fn parse_toml(content: &str) -> Result<toml::Value, String> {
+    content
+        .parse::<toml::Table>()
+        .map(toml::Value::Table)
+        .map_err(|e| format!("TOML 格式无效: {}", e))
 }
 
 fn read_toml(path: &Path) -> Result<toml::Value, String> {
-    if !path.exists() {
-        return Ok(toml::Value::Table(Default::default()));
-    }
-    let content =
-        fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {}", path.display(), e))?;
-    toml::from_str(&content).map_err(|e| format!("解析 {} 失败: {}", path.display(), e))
+    parse_toml(&read_text(path)?).map_err(|e| format!("解析 {} 失败: {}", path.display(), e))
 }
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -258,8 +284,8 @@ fn codex_mcp_entries(path: &Path) -> Result<Vec<McpServerManifest>, String> {
         .collect()
 }
 
-fn read_claude_plugins(home: &Path) -> Result<Vec<PluginManifestItem>, String> {
-    let plugin_dir = home.join(".claude").join("plugins");
+fn read_claude_plugins(claude_home: &Path) -> Result<Vec<PluginManifestItem>, String> {
+    let plugin_dir = claude_home.join("plugins");
     let installed = read_json(&plugin_dir.join("installed_plugins.json"))?;
     let marketplaces = read_json(&plugin_dir.join("known_marketplaces.json"))?;
     let mut result = Vec::new();
@@ -353,14 +379,14 @@ fn portable_marketplace_source(value: &toml::Value) -> Option<String> {
 }
 
 pub fn read_config_sync_manifest() -> Result<ConfigSyncManifest, String> {
-    let home = home_dir()?;
-    let claude_path = home.join(".claude.json");
-    let codex_path = home.join(".codex").join("config.toml");
-    let mut mcp_servers = claude_mcp_entries(&claude_path)?;
+    let codex_path = codex_config_path()?;
+    let mut mcp_servers = claude_mcp_entries(&claude_config_path()?)?;
     mcp_servers.extend(codex_mcp_entries(&codex_path)?);
     mcp_servers.sort_by(|a, b| (&a.client, &a.name).cmp(&(&b.client, &b.name)));
 
-    let mut plugins = read_claude_plugins(&home)?;
+    let claude_home =
+        path_encoder::get_claude_home().ok_or_else(|| "无法定位用户目录".to_string())?;
+    let mut plugins = read_claude_plugins(&claude_home)?;
     plugins.extend(read_codex_plugins(&codex_path)?);
     plugins.sort_by(|a, b| (&a.client, &a.kind, &a.name).cmp(&(&b.client, &b.kind, &b.name)));
     Ok(ConfigSyncManifest {
@@ -369,14 +395,15 @@ pub fn read_config_sync_manifest() -> Result<ConfigSyncManifest, String> {
     })
 }
 
-fn raw_mcp_config(client: &str, name: &str, home: &Path) -> Result<Option<Value>, String> {
+/// One MCP server in the text of a client's configuration file.
+fn raw_mcp_config(client: &str, name: &str, content: &str) -> Result<Option<Value>, String> {
     match client {
-        "claude" => Ok(read_json(&home.join(".claude.json"))?
+        "claude" => Ok(parse_json(content)?
             .get("mcpServers")
             .and_then(Value::as_object)
             .and_then(|servers| servers.get(name))
             .cloned()),
-        "codex" => read_toml(&home.join(".codex").join("config.toml"))?
+        "codex" => parse_toml(content)?
             .get("mcp_servers")
             .and_then(toml::Value::as_table)
             .and_then(|servers| servers.get(name))
@@ -386,10 +413,7 @@ fn raw_mcp_config(client: &str, name: &str, home: &Path) -> Result<Option<Value>
     }
 }
 
-fn persist_backup(path: &Path, label: &str) -> Result<Option<PathBuf>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
+fn persist_backup(content: &str, label: &str) -> Result<(), String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -399,30 +423,14 @@ fn persist_backup(path: &Path, label: &str) -> Result<Option<PathBuf>, String> {
         .join("config-backups")
         .join(stamp.to_string());
     fs::create_dir_all(&dir).map_err(|e| format!("创建配置备份目录失败: {}", e))?;
-    let backup = dir.join(label);
-    fs::copy(path, &backup).map_err(|e| format!("备份配置失败: {}", e))?;
-    Ok(Some(backup))
+    // These files can hold credentials: go through the private-file writer.
+    replace_file_preserving(&dir.join(label), b"", content.as_bytes())
+        .map_err(|e| format!("备份配置失败: {}", e))
 }
 
-fn write_text(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
-    }
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("config");
-    let temp = path.with_extension(format!("{}.asv.tmp", extension));
-    fs::write(&temp, content).map_err(|e| format!("写入临时配置失败: {}", e))?;
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("替换配置失败: {}", error));
-    }
-    Ok(())
-}
-
-fn write_claude_mcp(path: &Path, name: &str, config: Value) -> Result<(), String> {
-    let mut root = read_json(path)?;
+/// The Claude configuration `content` with one MCP server set.
+fn with_claude_mcp(content: &str, name: &str, config: Value) -> Result<String, String> {
+    let mut root = parse_json(content)?;
     let root = root
         .as_object_mut()
         .ok_or_else(|| "Claude 配置根节点必须是对象".to_string())?;
@@ -435,15 +443,11 @@ fn write_claude_mcp(path: &Path, name: &str, config: Value) -> Result<(), String
     let mut content = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("序列化 Claude 配置失败: {}", e))?;
     content.push('\n');
-    write_text(path, &content)
+    Ok(content)
 }
 
-fn write_codex_mcp(path: &Path, name: &str, config: Value) -> Result<(), String> {
-    let content = if path.exists() {
-        fs::read_to_string(path).map_err(|e| format!("读取 Codex 配置失败: {}", e))?
-    } else {
-        String::new()
-    };
+/// The Codex configuration `content` with one MCP server set.
+fn with_codex_mcp(content: &str, name: &str, config: Value) -> Result<String, String> {
     let mut document = content
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| format!("解析 Codex 配置失败: {}", e))?;
@@ -459,19 +463,13 @@ fn write_codex_mcp(path: &Path, name: &str, config: Value) -> Result<(), String>
         .map_err(|e| format!("生成 MCP TOML 失败: {}", e))?
         .into_item();
     servers.insert(name, item);
-    write_text(path, &document.to_string())
-}
-
-fn restore_config(path: &Path, backup: Option<&Path>) -> Result<(), String> {
-    if let Some(backup) = backup {
-        fs::copy(backup, path)
-            .map(|_| ())
-            .map_err(|e| format!("恢复配置备份失败: {}", e))
-    } else if path.exists() {
-        fs::remove_file(path).map_err(|e| format!("清理新配置失败: {}", e))
+    let next = document.to_string();
+    // toml_edit always writes LF; keep a CRLF file's line endings.
+    Ok(if content.contains("\r\n") {
+        next.replace("\r\n", "\n").replace('\n', "\r\n")
     } else {
-        Ok(())
-    }
+        next
+    })
 }
 
 fn valid_name(name: &str) -> bool {
@@ -490,8 +488,15 @@ pub fn apply_mcp_server(request: ApplyMcpRequest) -> Result<(), String> {
         return Err("MCP 同步数据仍包含敏感字段".to_string());
     }
 
-    let home = home_dir()?;
-    let current = raw_mcp_config(&request.client, &request.name, &home)?;
+    let (path, label) = match request.client.as_str() {
+        "claude" => (claude_config_path()?, "claude.json"),
+        "codex" => (codex_config_path()?, "codex.toml"),
+        other => return Err(format!("不支持的 MCP 客户端: {}", other)),
+    };
+    // Everything below works on this one read; the final write is refused if
+    // the running CLI saved the file in the meantime.
+    let original = read_text(&path)?;
+    let current = raw_mcp_config(&request.client, &request.name, &original)?;
     if config_hash(current.as_ref()) != request.expected_hash {
         return Err("目标 MCP 配置在预览后已变化，请刷新预览".to_string());
     }
@@ -503,35 +508,24 @@ pub fn apply_mcp_server(request: ApplyMcpRequest) -> Result<(), String> {
     if let Some(current) = &current {
         preserve_target_secrets(&mut config, current);
     }
-    let (path, label) = match request.client.as_str() {
-        "claude" => (home.join(".claude.json"), "claude.json"),
-        "codex" => (home.join(".codex").join("config.toml"), "codex.toml"),
-        other => return Err(format!("不支持的 MCP 客户端: {}", other)),
+    let next = if request.client == "claude" {
+        with_claude_mcp(&original, &request.name, config)?
+    } else {
+        with_codex_mcp(&original, &request.name, config)?
     };
-    let backup = persist_backup(&path, label)?;
-    let write_result = match request.client.as_str() {
-        "claude" => write_claude_mcp(&path, &request.name, config),
-        "codex" => write_codex_mcp(&path, &request.name, config),
-        _ => unreachable!(),
-    };
-    if let Err(error) = write_result {
-        restore_config(&path, backup.as_deref())?;
-        return Err(error);
+    let verified = raw_mcp_config(&request.client, &request.name, &next)?
+        .is_some_and(|value| sanitize_config(&value).0 == request.config);
+    if !verified {
+        return Err("生成的 MCP 配置校验失败，未写入".to_string());
     }
 
-    let verified = match raw_mcp_config(&request.client, &request.name, &home) {
-        Ok(Some(value)) => sanitize_config(&value).0 == request.config,
-        Ok(None) => false,
-        Err(error) => {
-            restore_config(&path, backup.as_deref())?;
-            return Err(format!("写入后读取配置失败: {}", error));
-        }
-    };
-    if !verified {
-        restore_config(&path, backup.as_deref())?;
-        return Err("MCP 配置写入后校验失败，已恢复备份".to_string());
+    if !original.is_empty() {
+        persist_backup(&original, label)?;
     }
-    Ok(())
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {}", e))?;
+    }
+    replace_file_preserving(&path, original.as_bytes(), next.as_bytes())
 }
 
 #[cfg(test)]
@@ -565,5 +559,31 @@ mod tests {
             .0
             .get("command")
             .is_none());
+    }
+
+    #[test]
+    fn mcp_edits_keep_the_rest_of_each_configuration() {
+        let config = serde_json::json!({"command": "npx", "args": ["server"]});
+
+        let claude = with_claude_mcp(
+            r#"{"numStartups": 3, "mcpServers": {"kept": {"command": "a"}}}"#,
+            "new",
+            config.clone(),
+        )
+        .unwrap();
+        let parsed = parse_json(&claude).unwrap();
+        assert_eq!(parsed["numStartups"], 3);
+        assert_eq!(parsed["mcpServers"]["kept"]["command"], "a");
+        assert_eq!(raw_mcp_config("claude", "new", &claude).unwrap(), Some(config.clone()));
+
+        let original = "# note\r\nmodel = \"x\"\r\n";
+        let codex = with_codex_mcp(original, "new", config.clone()).unwrap();
+        assert!(codex.starts_with(original));
+        assert_eq!(raw_mcp_config("codex", "new", &codex).unwrap(), Some(config.clone()));
+        assert!(raw_mcp_config("codex", "new", "").unwrap().is_none());
+
+        // Damaged files are an error, never an empty configuration.
+        assert!(with_claude_mcp("{broken", "new", config.clone()).is_err());
+        assert!(with_codex_mcp("[broken", "new", config).is_err());
     }
 }

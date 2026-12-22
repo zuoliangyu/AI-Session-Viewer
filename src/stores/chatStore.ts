@@ -7,8 +7,20 @@ import type {
   ChatMessage,
   ChatContentBlock,
   ChatSource,
+  TokenUsage,
 } from "../types/chat";
 import { api } from "../services/api";
+import {
+  applyStreamDeltas,
+  applyStreamUsage,
+  closeStreamMessage,
+  mergeAssistantMessage,
+  openStreamMessage,
+  queueDelta,
+  settleStream,
+  startStreamBlock,
+  type StreamDelta,
+} from "../services/chatStream";
 import { generateUUID } from "../utils/id";
 
 export const DEFAULT_CHAT_PANE_ID = "default";
@@ -16,6 +28,34 @@ export const DEFAULT_CHAT_PANE_ID = "default";
 // startup promise from overwriting a later turn in the same pane.
 const paneChatRequests = new Map<string, symbol>();
 let nextChatTurnId = 0;
+
+/** Text deltas waiting for the next frame, so a fast stream renders once per frame. */
+const queuedDeltas = new Map<string, StreamDelta[]>();
+/** Browsers pause animation frames in hidden windows; replies must still arrive there. */
+const HIDDEN_FRAME_MS = 250;
+let cancelScheduledFlush: (() => void) | null = null;
+
+function scheduleFlush(flush: () => void) {
+  if (cancelScheduledFlush) return;
+  let done = false;
+  const run = () => {
+    if (done) return;
+    cancelScheduledFlush?.();
+    flush();
+  };
+  const timer = setTimeout(run, HIDDEN_FRAME_MS);
+  cancelScheduledFlush = () => {
+    done = true;
+    cancelScheduledFlush = null;
+    clearTimeout(timer);
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+}
+
+function userText(message: ChatMessage | undefined): string {
+  if (message?.role !== "user") return "";
+  return message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n").trim();
+}
 
 interface ChatPaneModelListState {
   modelList: ModelInfo[];
@@ -27,7 +67,8 @@ export interface ChatPaneState {
   /** Distinguishes consecutive turns even when they share a session ID. */
   turnId: number;
   turnPromptId: string | null;
-  completion: "success" | "cancelled" | "error" | null;
+  /** `cancelled`: stopped here. `interrupted`: Codex reported the turn as interrupted. */
+  completion: "success" | "cancelled" | "interrupted" | "error" | null;
   isActive: boolean;
   /**
    * The session id displayed to the user (URL, resume, etc). Updated mid-stream
@@ -48,6 +89,8 @@ export interface ChatPaneState {
   pendingCodexUsage: CodexUsage | null;
   isStreaming: boolean;
   error: string | null;
+  /** Error Codex is retrying right now; gone as soon as the turn goes on. */
+  retryNotice: string | null;
 }
 
 type ChatPaneStateMap = Record<string, ChatPaneState>;
@@ -129,7 +172,11 @@ interface ChatState {
     prompt: string,
     model: string
   ) => Promise<void>;
-  addStreamLineToPane: (paneId: string, line: string) => void;
+  /** `historyShown`: the page already lists the session's earlier turns, so
+   *  the ones Codex replays on resume must not be added to the pane. */
+  addStreamLineToPane: (paneId: string, line: string, options?: { historyShown?: boolean }) => void;
+  /** Apply queued text deltas now, for one pane or for all of them. */
+  flushStreamDeltas: (paneId?: string) => void;
   setPaneStreaming: (paneId: string, value: boolean) => void;
   setPaneSessionId: (paneId: string, id: string | null) => void;
   setPaneError: (paneId: string, error: string | null) => void;
@@ -180,6 +227,7 @@ function createChatPaneState(
     pendingCodexUsage: null,
     isStreaming: false,
     error: null,
+    retryNotice: null,
     ...overrides,
   };
 }
@@ -317,9 +365,30 @@ function getSourceOverrides(
 /** Result of parsing a single stream line */
 type ParseResult =
   | { action: "add"; message: ChatMessage }
-  | { action: "delta"; delta: string; blockIndex: number }
-  | { action: "block_start"; blockType: string; blockIndex: number }
+  /** End of a turn. `summary` replaces the text when it repeats `reply`. */
+  | { action: "result"; message: ChatMessage; reply: string; summary: string }
+  | { action: "message_start"; message: ChatMessage }
+  | { action: "message_stop" }
+  | { action: "assistant"; message: ChatMessage }
+  | { action: "usage"; usage: TokenUsage }
+  | { action: "delta"; delta: StreamDelta }
+  | { action: "block_start"; blockType: "text" | "thinking"; blockIndex: number }
   | null;
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function parseClaudeUsage(usage: any): TokenUsage | undefined {
+  if (!usage || typeof usage !== "object") return undefined;
+  return {
+    inputTokens: usage.input_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+    cacheCreationInputTokens: usage.cache_creation_input_tokens ?? 0,
+    cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
+  };
+}
+
+function readMessageId(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function parseClaudeStreamLine(line: string): ParseResult {
@@ -341,70 +410,69 @@ function parseClaudeStreamLine(line: string): ParseResult {
 
   // Stream events — incremental content updates
   if (recordType === "stream_event" && data.event) {
+    // Sub-agents run in parallel and would mix into the main message here;
+    // their complete messages still arrive as `assistant` events.
+    if (data.parent_tool_use_id) return null;
     const evt = data.event;
     if (evt.type === "content_block_start" && typeof evt.index === "number") {
+      // Tool calls appear once complete; their partial JSON is not shown.
       const blockType = evt.content_block?.type || "text";
+      if (blockType !== "text" && blockType !== "thinking") return null;
       return { action: "block_start", blockType, blockIndex: evt.index };
     }
     if (evt.type === "content_block_delta" && typeof evt.index === "number") {
       const delta = evt.delta;
       if (delta?.type === "text_delta" && delta.text) {
-        return { action: "delta", delta: delta.text, blockIndex: evt.index };
+        return { action: "delta", delta: { kind: "claude", blockType: "text", text: delta.text, blockIndex: evt.index } };
       }
       if (delta?.type === "thinking_delta" && delta.thinking) {
-        return { action: "delta", delta: delta.thinking, blockIndex: evt.index };
+        return { action: "delta", delta: { kind: "claude", blockType: "thinking", text: delta.thinking, blockIndex: evt.index } };
       }
     }
+    if (evt.type === "message_delta") {
+      const usage = parseClaudeUsage(evt.usage);
+      return usage ? { action: "usage", usage } : null;
+    }
+    if (evt.type === "message_stop") return { action: "message_stop" };
     // message_start: create a placeholder assistant message
     if (evt.type === "message_start" && evt.message) {
       const msg = evt.message;
       return {
-        action: "add",
+        action: "message_start",
         message: {
           id: generateUUID(),
+          cliMessageId: readMessageId(msg.id),
           role: "assistant",
           content: [],
           model: msg.model,
           timestamp: new Date().toISOString(),
-          usage: msg.usage
-            ? {
-                inputTokens: msg.usage.input_tokens ?? 0,
-                outputTokens: msg.usage.output_tokens ?? 0,
-                cacheCreationInputTokens: msg.usage.cache_creation_input_tokens ?? 0,
-                cacheReadInputTokens: msg.usage.cache_read_input_tokens ?? 0,
-              }
-            : undefined,
+          usage: parseClaudeUsage(msg.usage),
         },
       };
     }
     return null;
   }
 
-  // Complete assistant message (final, replaces streaming placeholder)
+  // Complete assistant content: one block of a message, or the whole message.
   if (recordType === "assistant" && data.message) {
     const msg = data.message;
     const content = parseContentValue(msg.content);
     if (content.length === 0) return null;
-
-    const usage = msg.usage || data.usage;
-    if (usage && (usage.output_tokens ?? 0) === 0) return null;
+    // Written by the CLI itself (e.g. an API error); the result line repeats it.
+    // Real replies are kept even when a relay reports no output tokens.
+    const usage = parseClaudeUsage(msg.usage || data.usage);
+    if (msg.model === "<synthetic>" && !usage?.outputTokens) return null;
 
     return {
-      action: "add",
+      action: "assistant",
       message: {
         id: generateUUID(),
+        cliMessageId: readMessageId(msg.id),
         role: "assistant",
         content,
         model: msg.model || data.model,
         timestamp: data.timestamp || new Date().toISOString(),
-        usage: usage
-          ? {
-              inputTokens: usage.input_tokens ?? 0,
-              outputTokens: usage.output_tokens ?? 0,
-              cacheCreationInputTokens: usage.cache_creation_input_tokens ?? 0,
-              cacheReadInputTokens: usage.cache_read_input_tokens ?? 0,
-            }
-          : undefined,
+        usage,
       },
     };
   }
@@ -428,10 +496,8 @@ function parseClaudeStreamLine(line: string): ParseResult {
 
   // Result message — final summary with token breakdown
   if (recordType === "result") {
-    const text =
-      data.result ||
-      data.error ||
-      (data.is_error ? "Error" : "Done");
+    const failed = Boolean(data.is_error || data.error);
+    const text = String(data.result || data.error || "").trim();
     const durationInfo = data.duration_ms
       ? ` (${(data.duration_ms / 1000).toFixed(1)}s)`
       : "";
@@ -447,12 +513,15 @@ function parseClaudeStreamLine(line: string): ParseResult {
       if (parts.length > 0) tokenInfo = ` [${parts.join(" · ")}]`;
     }
 
+    const label = failed ? t("出错") : t("完成");
     return {
-      action: "add",
+      action: "result",
+      reply: text,
+      summary: `${label}${durationInfo}${tokenInfo}`,
       message: {
         id: generateUUID(),
         role: "system",
-        content: [{ type: "text", text: `${text}${durationInfo}${tokenInfo}` }],
+        content: [{ type: "text", text: `${text || label}${durationInfo}${tokenInfo}` }],
         timestamp: new Date().toISOString(),
       },
     };
@@ -530,7 +599,8 @@ function parseContentValue(content: any): ChatContentBlock[] {
  * Supported app-server notification methods (translated):
  *   thread/started, thread/tokenUsage/updated,
  *   item/agentMessage/delta, item/completed, item/started,
- *   turn/started, turn/completed, turn/failed, error.
+ *   turn/started, turn/completed, turn/failed, error, and
+ *   viewer/requestDeclined (added by our backend).
  */
 interface CodexUsage {
   inputTokens: number;
@@ -545,6 +615,10 @@ type CodexParseResult =
   | { action: "delta"; itemId: string; delta: string }
   | { action: "token_usage"; usage: CodexUsage }
   | { action: "done" }
+  | { action: "interrupted" }
+  | { action: "retrying"; message: string }
+  /** The turn goes on; only clears a retry notice. */
+  | { action: "progress" }
   | { action: "error"; message: string }
   | null;
 
@@ -668,6 +742,16 @@ function turnsToMessages(turns: any[]): ChatMessage[] {
   return out;
 }
 
+/** Same order as `failure_message` in codex_app_server.rs. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function codexErrorMessage(params: any): string {
+  for (const source of [params?.turn?.error, params?.error, params]) {
+    if (typeof source?.message === "string" && source.message) return source.message;
+  }
+  return t("Codex 未能完成这一轮对话");
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 function parseCodexStreamLine(line: string): CodexParseResult {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let data: any;
@@ -727,21 +811,37 @@ function parseCodexStreamLine(line: string): CodexParseResult {
   }
 
   if (method === "turn/completed") {
-    return { action: "done" };
+    // Releases without `status` only sent this on success.
+    const status = params?.turn?.status ?? "completed";
+    if (status === "completed") return { action: "done" };
+    if (status === "interrupted") return { action: "interrupted" };
+    return { action: "error", message: codexErrorMessage(params) };
   }
 
   if (method === "turn/failed") {
-    const err =
-      params?.turn?.error?.message ||
-      params?.error?.message ||
-      "Codex turn failed";
-    return { action: "error", message: typeof err === "string" ? err : "Codex turn failed" };
+    return { action: "error", message: codexErrorMessage(params) };
   }
 
   if (method === "error") {
-    const msg = typeof params?.message === "string" ? params.message : "Codex error";
-    return { action: "error", message: msg };
+    return { action: params?.willRetry === true ? "retrying" : "error", message: codexErrorMessage(params) };
   }
+
+  // Our backend turned down a request nobody could answer; the turn goes on.
+  if (method === "viewer/requestDeclined") {
+    const text = typeof params?.message === "string" ? params.message.trim() : "";
+    if (!text) return null;
+    return {
+      action: "add",
+      message: {
+        id: generateUUID(),
+        role: "system",
+        content: [{ type: "text", text }],
+        timestamp: new Date().toISOString(),
+      },
+    };
+  }
+
+  if (method.startsWith("item/")) return { action: "progress" };
 
   // Quietly ignore other notifications (mcpServer status, thread/tokenUsage,
   // hook/*, turn/diff, turn/plan, account/*, fs/*, model/rerouted, etc.).
@@ -860,8 +960,20 @@ export const useChatStore = create<ChatState>((set, get) => {
     set((state) => applyPaneStateUpdate(state, paneId, updater));
   },
 
+  flushStreamDeltas: (paneId) => {
+    const targets = paneId === undefined ? Array.from(queuedDeltas.keys()) : [paneId];
+    for (const target of targets) {
+      const deltas = queuedDeltas.get(target);
+      if (!deltas) continue;
+      queuedDeltas.delete(target);
+      get().setPaneState(target, (pane) => ({ ...pane, messages: applyStreamDeltas(pane.messages, deltas) }));
+    }
+    if (queuedDeltas.size === 0) cancelScheduledFlush?.();
+  },
+
   clearPane: (paneId) => {
     paneChatRequests.delete(paneId);
+    queuedDeltas.delete(paneId);
     set((state) => {
       const currentPane = getOrCreatePaneState(
         state.panes,
@@ -882,7 +994,10 @@ export const useChatStore = create<ChatState>((set, get) => {
     const pane = get().getPaneState(paneId);
     if (!pane.streamId || pane.completion !== null) return;
     paneChatRequests.delete(paneId);
-    get().setPaneState(paneId, { isStreaming: false, completion: "cancelled" });
+    get().flushStreamDeltas(paneId);
+    get().setPaneState(paneId, (current) => ({
+      ...current, isStreaming: false, completion: "cancelled", retryNotice: null, messages: settleStream(current.messages),
+    }));
     // Cancel by streamId — the routing key the backend uses for this turn.
     // Falls back to sessionId only if streamId hasn't been set yet (e.g. very
     // early failure before the start handshake).
@@ -899,11 +1014,15 @@ export const useChatStore = create<ChatState>((set, get) => {
   completePane: (paneId, streamId, turnId, success) => {
     const pane = get().getPaneState(paneId);
     if (pane.streamId !== streamId || pane.turnId !== turnId || pane.completion !== null) return;
-    get().setPaneState(paneId, {
+    get().flushStreamDeltas(paneId);
+    get().setPaneState(paneId, (current) => ({
+      ...current,
       isStreaming: false,
       completion: success && !pane.error ? "success" : "error",
       error: !success && !pane.error ? t("聊天未成功完成，请重试。") : pane.error,
-    });
+      retryNotice: null,
+      messages: settleStream(current.messages),
+    }));
   },
 
   fetchModelList: async (paneId) => {
@@ -1040,6 +1159,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     const isCurrentRequest = () => paneChatRequests.get(paneId) === request
       && get().getPaneState(paneId).streamId === pendingSessionId;
     localStorage.setItem("chat_lastUsedModel", model);
+    queuedDeltas.delete(paneId);
     // streamId is the stable routing key for this turn — listeners subscribe
     // by streamId, not sessionId, so the mid-stream sessionId swap (Claude
     // system init / Codex thread/start) never reroutes the live stream.
@@ -1054,6 +1174,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       projectPath,
       model,
       error: null,
+      retryNotice: null,
       messages: [
         {
           id: promptId,
@@ -1103,6 +1224,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     prompt,
     model
   ) => {
+    get().flushStreamDeltas(paneId);
     const state = get();
     const pane = state.getPaneState(paneId);
     const overrides = getSourceOverrides(state, pane.source);
@@ -1123,8 +1245,9 @@ export const useChatStore = create<ChatState>((set, get) => {
       projectPath,
       model,
       error: null,
+      retryNotice: null,
       messages: [
-        ...pane.messages,
+        ...settleStream(pane.messages),
         {
           id: promptId,
           role: "user",
@@ -1307,15 +1430,33 @@ export const useChatStore = create<ChatState>((set, get) => {
     });
   },
 
-  addStreamLineToPane: (paneId, line) => {
-    const pane = get().getPaneState(paneId);
+  addStreamLineToPane: (paneId, line, options) => {
+    const enqueue = (delta: StreamDelta) => {
+      const queue = queuedDeltas.get(paneId) ?? [];
+      queueDelta(queue, delta);
+      queuedDeltas.set(paneId, queue);
+      scheduleFlush(() => get().flushStreamDeltas());
+    };
 
-    if (pane.source === "codex") {
+    if (get().getPaneState(paneId).source === "codex") {
       const parsed = parseCodexStreamLine(line);
       if (!parsed) return;
+      if (get().getPaneState(paneId).retryNotice !== null &&
+        ["delta", "add", "progress", "done"].includes(parsed.action)) {
+        get().setPaneState(paneId, { retryNotice: null });
+      }
+      if (parsed.action === "progress") return;
+      if (parsed.action === "delta") {
+        enqueue({ kind: "codex", itemId: parsed.itemId, text: parsed.delta });
+        return;
+      }
+      // Everything else must see the text that arrived before it.
+      get().flushStreamDeltas(paneId);
+      const pane = get().getPaneState(paneId);
       if (parsed.action === "session_id") {
         get().setPaneSessionId(paneId, parsed.id);
       } else if (parsed.action === "replace_messages") {
+        if (options?.historyShown) return;
         // Resume: prepend history before the user's pending prompt (which
         // was optimistically pushed by continueExistingChatInPane and is
         // always the last message in the pane at this point).
@@ -1330,38 +1471,12 @@ export const useChatStore = create<ChatState>((set, get) => {
             messages: pending ? [...parsed.messages, pending] : parsed.messages,
           };
         });
-      } else if (parsed.action === "delta") {
-        get().setPaneState(paneId, (currentPane) => {
-          const messages = [...currentPane.messages];
-          const lastIdx = messages.length - 1;
-          const last = lastIdx >= 0 ? messages[lastIdx] : null;
-          // Only fold deltas into a streaming assistant message we own.
-          if (last && last.role === "assistant" && last.id === parsed.itemId) {
-            const blocks = [...last.content];
-            const tIdx = blocks.findIndex((b) => b.type === "text");
-            if (tIdx >= 0) {
-              const block = blocks[tIdx];
-              if (block.type === "text") {
-                blocks[tIdx] = { ...block, text: block.text + parsed.delta };
-              }
-            } else {
-              blocks.push({ type: "text", text: parsed.delta });
-            }
-            messages[lastIdx] = { ...last, content: blocks };
-          } else {
-            // Start a new streaming assistant message keyed on the itemId.
-            messages.push({
-              id: parsed.itemId,
-              role: "assistant",
-              content: [{ type: "text", text: parsed.delta }],
-              timestamp: new Date().toISOString(),
-            });
-          }
-          return { ...currentPane, messages };
-        });
       } else if (parsed.action === "add") {
         get().setPaneState(paneId, (currentPane) => {
           const incoming = parsed.message;
+          // Codex echoes the prompt as an item; the pane already shows it.
+          const prompt = currentPane.messages.find((m) => m.id === currentPane.turnPromptId);
+          if (incoming.role === "user" && userText(incoming) === userText(prompt)) return currentPane;
           // If we've been streaming this message via deltas, replace the
           // placeholder with the finalized version (matched by id).
           const messages = [...currentPane.messages];
@@ -1373,10 +1488,23 @@ export const useChatStore = create<ChatState>((set, get) => {
           }
           return { ...currentPane, messages };
         });
+      } else if (parsed.action === "retrying") {
+        get().setPaneState(paneId, { retryNotice: parsed.message });
+      } else if (parsed.action === "interrupted") {
+        // Settle here: the completion frame only says "not successful".
+        get().setPaneState(paneId, (currentPane) => ({
+          ...currentPane,
+          isStreaming: false,
+          completion: "interrupted",
+          retryNotice: null,
+          pendingCodexUsage: null,
+          messages: settleStream(currentPane.messages),
+        }));
       } else if (parsed.action === "error") {
         get().setPaneState(paneId, (currentPane) => ({
           ...currentPane,
           isStreaming: false,
+          retryNotice: null,
           error: parsed.message,
         }));
       } else if (parsed.action === "token_usage") {
@@ -1413,6 +1541,11 @@ export const useChatStore = create<ChatState>((set, get) => {
     }
 
     const parsed = parseClaudeStreamLine(line);
+    if (parsed?.action === "delta") {
+      enqueue(parsed.delta);
+      return;
+    }
+    get().flushStreamDeltas(paneId);
 
     try {
       const data = JSON.parse(line);
@@ -1422,7 +1555,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       if (data.type === "result") {
         const extras: Partial<ChatPaneState> = { isStreaming: false };
         if (data.is_error || data.error) {
-          extras.error = data.error || data.result || "Unknown error";
+          extras.error = data.error || data.result || t("聊天未成功完成，请重试。");
         }
         get().setPaneState(paneId, extras);
       }
@@ -1433,53 +1566,26 @@ export const useChatStore = create<ChatState>((set, get) => {
     if (!parsed) return;
 
     get().setPaneState(paneId, (currentPane) => {
-      let newMessages = currentPane.messages;
-
-      if (parsed.action === "add") {
-        const lastIdx = newMessages.length - 1;
-        if (
-          parsed.message.role === "assistant" &&
-          lastIdx >= 0 &&
-          newMessages[lastIdx].role === "assistant"
-        ) {
-          newMessages = [...newMessages.slice(0, lastIdx), parsed.message];
-        } else {
-          newMessages = [...newMessages, parsed.message];
-        }
-      } else if (parsed.action === "block_start") {
-        const lastIdx = newMessages.length - 1;
-        if (lastIdx >= 0 && newMessages[lastIdx].role === "assistant") {
-          const lastMsg = newMessages[lastIdx];
-          const newBlock: ChatContentBlock =
-            parsed.blockType === "thinking"
-              ? { type: "thinking", text: "" }
-              : { type: "text", text: "" };
-          const updated = {
-            ...lastMsg,
-            content: [...lastMsg.content, newBlock],
-          };
-          newMessages = [...newMessages.slice(0, lastIdx), updated];
-        }
-      } else if (parsed.action === "delta") {
-        const lastIdx = newMessages.length - 1;
-        if (lastIdx >= 0 && newMessages[lastIdx].role === "assistant") {
-          const lastMsg = newMessages[lastIdx];
-          const blocks = [...lastMsg.content];
-          const bi = parsed.blockIndex;
-          if (bi < blocks.length) {
-            const block = blocks[bi];
-            if (block.type === "text" || block.type === "thinking") {
-              blocks[bi] = { ...block, text: block.text + parsed.delta };
-            }
+      const { messages } = currentPane;
+      const apply = (): ChatMessage[] => {
+        switch (parsed.action) {
+          case "add": return [...messages, parsed.message];
+          case "result": {
+            // The CLI repeats the last reply here; show it once.
+            const shown = parsed.reply !== "" && messages.some((message) => message.role === "assistant" &&
+              message.content.some((block) => block.type === "text" && block.text.trim() === parsed.reply));
+            return [...messages, shown
+              ? { ...parsed.message, content: [{ type: "text", text: parsed.summary }] }
+              : parsed.message];
           }
-          newMessages = [
-            ...newMessages.slice(0, lastIdx),
-            { ...lastMsg, content: blocks },
-          ];
+          case "message_start": return openStreamMessage(messages, parsed.message);
+          case "message_stop": return closeStreamMessage(messages);
+          case "block_start": return startStreamBlock(messages, parsed.blockIndex, parsed.blockType);
+          case "usage": return applyStreamUsage(messages, parsed.usage);
+          case "assistant": return mergeAssistantMessage(messages, parsed.message);
         }
-      }
-
-      return { ...currentPane, messages: newMessages };
+      };
+      return { ...currentPane, messages: apply() };
     });
   },
 
@@ -1518,6 +1624,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     if (pane.streamId && pane.completion === null) {
       void get().cancelPane(paneId);
     }
+    queuedDeltas.delete(paneId);
     // Reset the chat history along with the source change. Previous messages
     // were produced by the old CLI and don't belong to the new one's view.
     set((state) => {

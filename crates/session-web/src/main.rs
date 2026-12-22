@@ -1,5 +1,6 @@
 mod chat_ws;
 mod config;
+mod request_guard;
 mod routes;
 mod static_files;
 mod ws;
@@ -14,6 +15,7 @@ use axum::{
 };
 use clap::Parser;
 use config::Config;
+use request_guard::{is_loopback_host, RequestPolicy};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -22,72 +24,6 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 #[derive(Clone)]
 pub(crate) struct AppToken(pub(crate) Option<String>);
-
-/// Extra browser origins (beyond same-origin, loopback and the desktop app)
-/// allowed to call the API cross-origin and open WebSockets.
-#[derive(Clone)]
-pub(crate) struct AllowedOrigins(pub(crate) Arc<Vec<String>>);
-
-/// `scheme://host[:port]` → `host[:port]`.
-fn origin_authority(origin: &str) -> Option<&str> {
-    let (_, rest) = origin.split_once("://")?;
-    Some(rest.split('/').next().unwrap_or(rest))
-}
-
-fn authority_host(authority: &str) -> &str {
-    if let Some(rest) = authority.strip_prefix('[') {
-        // IPv6 literal: "[::1]:3000"
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    authority.rsplit_once(':').map_or(authority, |(host, _)| host)
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// Origins trusted regardless of the request's Host: loopback pages (dev
-/// servers), the Tauri desktop app (remote-node mode) and configured extras.
-fn is_trusted_origin(origin: &str, extra: &[String]) -> bool {
-    let origin = origin.trim_end_matches('/');
-    if extra
-        .iter()
-        .any(|allowed| allowed.trim_end_matches('/').eq_ignore_ascii_case(origin))
-    {
-        return true;
-    }
-    let Some(authority) = origin_authority(origin) else {
-        return false;
-    };
-    let host = authority_host(authority);
-    is_loopback_host(host) || host.eq_ignore_ascii_case("tauri.localhost")
-}
-
-/// Reject cross-site WebSocket upgrades. Browsers don't apply CORS to
-/// WebSockets, so without this any page the user visits could open
-/// `/ws/chat` against a reachable server. Non-browser clients send no Origin.
-pub(crate) fn check_ws_origin(
-    headers: &HeaderMap,
-    allowed: &AllowedOrigins,
-) -> Result<(), StatusCode> {
-    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
-        return Ok(());
-    };
-    let same_origin = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .zip(origin_authority(origin))
-        .is_some_and(|(host, authority)| host.eq_ignore_ascii_case(authority));
-    if same_origin || is_trusted_origin(origin, &allowed.0) {
-        Ok(())
-    } else {
-        tracing::warn!("Rejected WebSocket upgrade from origin {origin}");
-        Err(StatusCode::FORBIDDEN)
-    }
-}
 
 /// Time-to-live for a freshly minted WebSocket auth ticket. Long enough for
 /// a slow client to redeem, short enough that a leaked log line stops being
@@ -233,12 +169,10 @@ async fn chat_ws_auth_handler(
     ws: axum::extract::ws::WebSocketUpgrade,
     axum::extract::Extension(app_token): axum::extract::Extension<AppToken>,
     axum::extract::Extension(tickets): axum::extract::Extension<WsTicketStore>,
-    axum::extract::Extension(allowed_origins): axum::extract::Extension<AllowedOrigins>,
     axum::extract::Extension(policy): axum::extract::Extension<chat_ws::ChatPolicy>,
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<WsAuthQuery>,
 ) -> Result<Response, StatusCode> {
-    check_ws_origin(&headers, &allowed_origins)?;
     require_ws_auth(&headers, query.ticket.as_deref(), &app_token, &tickets)?;
     Ok(chat_ws::chat_ws_handler(ws, policy).await)
 }
@@ -278,12 +212,12 @@ async fn list_models_handler(
 /// Same-origin requests need no CORS; only trusted cross-origin callers
 /// (desktop app in remote-node mode, loopback dev servers, configured extras)
 /// may read API responses.
-fn cors_layer(extra: Arc<Vec<String>>) -> CorsLayer {
+fn cors_layer(policy: Arc<RequestPolicy>) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
             origin
                 .to_str()
-                .is_ok_and(|origin| is_trusted_origin(origin, &extra))
+                .is_ok_and(|origin| policy.is_trusted_origin(origin))
         }))
         .allow_methods(Any)
         .allow_headers(Any)
@@ -319,6 +253,12 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
     // Start file watcher
     let fs_tx = ws::start_file_watcher();
 
+    // Opt-in as well: the thread idles while the search index is off.
+    session_core::search_index::start();
+
+    // Keeps the usage of sessions that a CLI cleans up later.
+    session_core::usage_ledger::start_background_recording();
+
     // Online price updates are opt-in; both calls are no-ops while off.
     tokio::spawn(async {
         let _ = tokio::task::spawn_blocking(session_core::pricing_sync::init).await;
@@ -326,7 +266,11 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
     });
 
     let app_token = AppToken(config.token.clone());
-    let allowed_origins = AllowedOrigins(Arc::new(config.allowed_origins.clone()));
+    let request_policy = Arc::new(RequestPolicy::new(
+        config.token.is_some(),
+        &config.host,
+        &config.allowed_origins,
+    ));
     let chat_policy = chat_ws::ChatPolicy {
         allow_skip_permissions: config.allow_skip_permissions,
         allow_client_credentials: config.allow_client_credentials,
@@ -380,6 +324,7 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
             "/api/messages/location",
             get(routes::messages::get_message_location),
         )
+        .route("/api/message-image", get(routes::messages::get_message_image))
         .route("/api/trajectory", get(routes::trajectory::get_trajectory))
         .route("/api/export", get(routes::export::export_session))
         .route(
@@ -387,6 +332,16 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
             get(routes::progress::get_scan_progress),
         )
         .route("/api/search", get(routes::search::global_search))
+        .route(
+            "/api/search-index",
+            get(routes::search_index::get_search_index_status)
+                .put(routes::search_index::set_search_index_enabled)
+                .delete(routes::search_index::clear_search_index),
+        )
+        .route(
+            "/api/search-index/rebuild",
+            post(routes::search_index::rebuild_search_index),
+        )
         .route("/api/skills", get(routes::skills::list_skills))
         .route("/api/skills", delete(routes::skills::delete_skill))
         .route(
@@ -411,6 +366,15 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
         .route("/api/stats/requests", get(routes::stats::get_request_log))
         .route("/api/stats/projects", get(routes::stats::get_project_costs))
         .route("/api/stats/session", get(routes::stats::get_session_cost))
+        .route("/api/usage-ledger", get(routes::usage_ledger::get_status))
+        .route(
+            "/api/usage-ledger/delete-with-session",
+            put(routes::usage_ledger::set_delete_with_session),
+        )
+        .route(
+            "/api/usage-ledger/clear-deleted",
+            post(routes::usage_ledger::clear_deleted),
+        )
         .route("/api/pricing", get(routes::pricing::get_status))
         .route("/api/pricing/auto-update", put(routes::pricing::set_auto_update))
         .route("/api/pricing/refresh", post(routes::pricing::refresh))
@@ -461,6 +425,10 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
         .route(
             "/api/provider-sync/prune",
             post(routes::provider_sync::prune_backups),
+        )
+        .route(
+            "/api/transfer/export/preview",
+            post(routes::transfer::export_preview),
         )
         .route("/api/transfer/export", post(routes::transfer::start_export))
         .route("/api/transfer/jobs/{id}", get(routes::transfer::job_status))
@@ -532,9 +500,13 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
         .merge(chat_ws_routes)
         .merge(download_routes)
         .merge(static_routes)
-        .layer(cors_layer(Arc::clone(&allowed_origins.0)))
+        // Inside the CORS layer, so a trusted page can read why it was refused.
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&request_policy),
+            request_guard::enforce,
+        ))
+        .layer(cors_layer(request_policy))
         .layer(axum::Extension(app_token))
-        .layer(axum::Extension(allowed_origins))
         .layer(axum::Extension(chat_policy))
         .layer(axum::Extension(ws_tickets));
 
@@ -550,6 +522,9 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
         tracing::info!("No authentication (loopback only; set --token or ASV_TOKEN to enable)");
     } else {
         tracing::warn!("No authentication on a network-reachable address (--allow-no-auth)");
+        tracing::warn!(
+            "Without a token, requests must use localhost, the --host address, or an address listed in --allowed-origins"
+        );
     }
     if config.allow_skip_permissions {
         tracing::warn!("Chat clients may request --dangerously-skip-permissions");
@@ -577,52 +552,6 @@ mod tests {
                 let error = result.expect_err("endpoint overrides must not inherit server keys");
                 assert_eq!(error.0, StatusCode::BAD_REQUEST);
             }
-        }
-    }
-
-    fn headers(origin: Option<&str>, host: &str) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert("host", host.parse().unwrap());
-        if let Some(origin) = origin {
-            headers.insert("origin", origin.parse().unwrap());
-        }
-        headers
-    }
-
-    #[test]
-    fn ws_origin_allows_same_origin_trusted_and_originless() {
-        let allowed = AllowedOrigins(Arc::new(vec!["https://asv.example.com/".to_string()]));
-        for origin in [
-            None,
-            Some("http://192.168.1.5:3000"),
-            Some("http://localhost:1420"),
-            Some("http://127.0.0.1:5173"),
-            Some("http://[::1]:3000"),
-            Some("tauri://localhost"),
-            Some("http://tauri.localhost"),
-            Some("https://asv.example.com"),
-        ] {
-            assert!(
-                check_ws_origin(&headers(origin, "192.168.1.5:3000"), &allowed).is_ok(),
-                "{origin:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn ws_origin_rejects_cross_site_pages() {
-        let allowed = AllowedOrigins(Arc::new(Vec::new()));
-        for origin in [
-            "https://evil.example",
-            "http://localhost.evil.example",
-            "http://192.168.1.6:3000",
-            "null",
-        ] {
-            assert_eq!(
-                check_ws_origin(&headers(Some(origin), "192.168.1.5:3000"), &allowed),
-                Err(StatusCode::FORBIDDEN),
-                "{origin}"
-            );
         }
     }
 }

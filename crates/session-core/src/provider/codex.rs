@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 mod usage_cache;
@@ -15,15 +16,21 @@ use serde_json::Value;
 
 use super::common::{system_time_rfc3339, truncate_ellipsis};
 use crate::parser::path_encoder::short_name_from_path;
+use crate::usage_ledger::{
+    self, DeletedFile, DeletedView, FileUsage, LedgerRequest, LiveFile, UsageLedger,
+};
 
-use crate::models::message::{DisplayContentBlock, DisplayMessage, PaginatedMessages};
+use crate::models::message::{
+    base64_decoded_len, split_image_data_url, DisplayContentBlock, DisplayMessage, MessageImage,
+    PaginatedMessages,
+};
 use crate::models::project::ProjectEntry;
 use crate::models::session::{SessionIndexEntry, SessionStatus};
 use crate::models::stats::TokenUsageSummary;
 use crate::state::{
-    clear_message_cache, clear_message_cache_for_path, file_modified_key, get_cached_full_messages,
-    get_cached_page, paginate_from_range, store_full_messages, store_partial_messages,
-    tail_window_len,
+    clear_message_cache, clear_message_cache_for_path, get_cached_full_messages, get_cached_page,
+    paginate_from_range, store_full_messages_at, store_partial_messages_at, tail_window_len,
+    FileSignature,
 };
 
 // Bumped to 3 in v2.12.1 to invalidate stale caches built by v2.12.0 and
@@ -52,11 +59,10 @@ use crate::state::{
 // Bumped to 9: each indexed interactive rollout also stores its visibility
 // summary, so project counts and session lists reuse the same mtime-validated
 // scan instead of reopening unchanged files.
-const DISK_CACHE_VERSION: u32 = 9;
-// Session entries before v1 marked every existing rollout as valid. Keep this
-// separate from the file-index version so upgrading only drops derived session
-// lists instead of forcing an expensive full metadata re-index.
-const SESSION_CACHE_VERSION: u32 = 1;
+// Bumped to 10: the index also covers `.jsonl.zst` and `archived_sessions/`,
+// is validated by the full file signature, and marks compressed rollouts whose
+// messages are still to be counted.
+const DISK_CACHE_VERSION: u32 = 10;
 
 /// Sentinel prefix for project IDs synthesized from sessions with no cwd.
 /// Format: `<codex-unrooted>/YYYY-MM-DD`. The angle brackets are invalid in
@@ -126,27 +132,30 @@ fn direct_chat_date_for_cwd(cwd: &str, originator: Option<&str>) -> Option<Strin
 #[serde(rename_all = "camelCase")]
 struct CodexDiskCache {
     version: u32,
-    #[serde(default)]
-    session_cache_version: u32,
-    #[serde(default)]
-    projects: Option<CachedProjects>,
-    #[serde(default)]
-    sessions_by_project: HashMap<String, CachedSessions>,
+    /// Derived from `file_index` in memory, never stored.
+    #[serde(skip)]
+    projects: Option<Vec<ProjectEntry>>,
+    #[serde(skip)]
+    sessions_by_project: HashMap<String, Vec<SessionIndexEntry>>,
     /// One entry per rollout file (session metadata, visibility summary and
     /// file timestamps), built once via a parallel scan and reused by the
     /// project list, session list and invalid-session scans.
     #[serde(default)]
     file_index: Option<Vec<CodexFileMeta>>,
+    /// Entries of a dropped or stored index. The next build keeps those whose
+    /// file is unchanged, so counts are not lost by a refresh or restart.
+    #[serde(skip)]
+    reusable: Vec<CodexFileMeta>,
 }
 
-/// Persistent per-file record. The mtime key validates both the session metadata
-/// and visibility summary, so unchanged rollouts never need to be reopened.
+/// Persistent per-file record. The signature validates both the session
+/// metadata and visibility summary, so unchanged rollouts never need to be
+/// reopened.
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct CodexFileMeta {
     path: String,
-    #[serde(default)]
-    modified_key: u64,
+    signature: FileSignature,
     id: String,
     cwd: String,
     cli_version: Option<String>,
@@ -160,48 +169,36 @@ struct CodexFileMeta {
     created: Option<String>,
     first_prompt: Option<String>,
     message_count: u32,
+    /// Only the head was read; `message_count` is a lower bound until the
+    /// background count (see `spawn_pending_counts`) fills it in. A pending
+    /// entry is always `Valid`: an uncounted session must never be offered
+    /// for clean-up as an empty one.
+    #[serde(default)]
+    count_pending: bool,
     status: SessionStatus,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct CachedProjects {
-    entries: Vec<ProjectEntry>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct CachedSessions {
-    entries: Vec<SessionIndexEntry>,
-}
-
 fn disk_cache_path() -> Option<PathBuf> {
+    // Unit tests must not touch the user's cache.
+    if cfg!(test) {
+        return None;
+    }
     crate::app_dir::cache_file("codex-list-cache.json")
 }
 
+/// The stored index is only a source of reusable entries: the first request
+/// reconciles it with the files on disk (with progress reporting) and derives
+/// the lists again.
 fn read_disk_cache() -> CodexDiskCache {
-    let Some(mut cache) = disk_cache_path()
+    let reusable = disk_cache_path()
         .and_then(|path| crate::app_dir::read_json_cache::<CodexDiskCache>(&path))
         .filter(|cache| cache.version == DISK_CACHE_VERSION)
-    else {
-        return CodexDiskCache::default();
-    };
-
-    if cache.session_cache_version != SESSION_CACHE_VERSION {
-        cache.session_cache_version = SESSION_CACHE_VERSION;
-        cache.sessions_by_project.clear();
+        .and_then(|cache| cache.file_index)
+        .unwrap_or_default();
+    CodexDiskCache {
+        reusable,
+        ..CodexDiskCache::default()
     }
-
-    if let Some(index) = cache.file_index.take() {
-        let (index, changed) = reconcile_file_index(index, scan_all_session_files());
-        cache.file_index = Some(index);
-        if changed {
-            cache.projects = None;
-            cache.sessions_by_project.clear();
-        }
-    }
-
-    cache
 }
 
 fn cache_state() -> &'static Mutex<CodexDiskCache> {
@@ -235,38 +232,26 @@ where
 }
 
 fn save_disk_cache(cache: &CodexDiskCache) {
+    // Between a reset and the next build there is nothing worth storing;
+    // writing would drop the finished counts on disk.
+    if cache.file_index.is_none() {
+        return;
+    }
     if let Some(path) = disk_cache_path() {
         let _ = crate::app_dir::write_json_cache(&path, cache);
     }
 }
 
 fn cached_projects() -> Option<Vec<ProjectEntry>> {
-    cache_state()
-        .lock()
-        .projects
-        .as_ref()
-        .map(|cached| cached.entries.clone())
+    cache_state().lock().projects.clone()
 }
 
 fn store_projects(entries: &[ProjectEntry]) {
-    let cache = {
-        let mut cache = cache_state().lock();
-        cache.version = DISK_CACHE_VERSION;
-        cache.session_cache_version = SESSION_CACHE_VERSION;
-        cache.projects = Some(CachedProjects {
-            entries: entries.to_vec(),
-        });
-        cache.clone()
-    };
-    save_disk_cache(&cache);
+    cache_state().lock().projects = Some(entries.to_vec());
 }
 
 fn cached_project_sessions(cwd: &str) -> Option<Vec<SessionIndexEntry>> {
-    cache_state()
-        .lock()
-        .sessions_by_project
-        .get(cwd)
-        .map(|cached| cached.entries.clone())
+    cache_state().lock().sessions_by_project.get(cwd).cloned()
 }
 
 fn cached_file_index() -> Option<Vec<CodexFileMeta>> {
@@ -277,7 +262,6 @@ fn store_file_index(index: &[CodexFileMeta]) {
     let cache = {
         let mut cache = cache_state().lock();
         cache.version = DISK_CACHE_VERSION;
-        cache.session_cache_version = SESSION_CACHE_VERSION;
         cache.file_index = Some(index.to_vec());
         cache.clone()
     };
@@ -285,32 +269,20 @@ fn store_file_index(index: &[CodexFileMeta]) {
 }
 
 fn store_project_sessions(cwd: &str, entries: &[SessionIndexEntry]) {
-    let cache = {
-        let mut cache = cache_state().lock();
-        cache.version = DISK_CACHE_VERSION;
-        cache.session_cache_version = SESSION_CACHE_VERSION;
-        cache.sessions_by_project.insert(
-            cwd.to_string(),
-            CachedSessions {
-                entries: entries.to_vec(),
-            },
-        );
-        cache.clone()
-    };
-    save_disk_cache(&cache);
-}
-
-fn clear_disk_cache() {
-    if let Some(path) = disk_cache_path() {
-        let _ = fs::remove_file(path);
-    }
+    cache_state()
+        .lock()
+        .sessions_by_project
+        .insert(cwd.to_string(), entries.to_vec());
 }
 
 pub fn invalidate_sessions_cache() {
     let _guard = file_index_build_lock().lock();
-    *cache_state().lock() = CodexDiskCache::default();
+    {
+        let mut cache = cache_state().lock();
+        let previous = std::mem::take(&mut *cache);
+        cache.reusable = previous.file_index.unwrap_or(previous.reusable);
+    }
     clear_message_cache();
-    clear_disk_cache();
     usage_cache::prune_missing();
 }
 
@@ -323,9 +295,10 @@ const MAX_ARGS_SIZE: usize = 10_000;
 
 // ── Directory scanning ──
 
-/// `$CODEX_HOME`, else `~/.codex`.
+/// `$CODEX_HOME` (ignored when empty), else `~/.codex`.
 pub fn get_codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
+        .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".codex")))
 }
@@ -375,57 +348,219 @@ pub fn load_thread_names() -> HashMap<String, String> {
     map
 }
 
-pub fn scan_all_session_files() -> Vec<PathBuf> {
-    let sessions_dir = match get_sessions_dir() {
-        Some(d) if d.exists() => d,
-        _ => return Vec::new(),
+pub fn get_archived_sessions_dir() -> Option<PathBuf> {
+    get_codex_home().map(|home| home.join(ARCHIVED_DIR))
+}
+
+const ARCHIVED_DIR: &str = "archived_sessions";
+
+/// `rollout-*.jsonl` or `rollout-*.jsonl.zst` (written by Codex when it
+/// compresses idle threads).
+pub(crate) fn is_rollout_name(name: &str) -> bool {
+    name.starts_with("rollout-") && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+}
+
+pub fn is_compressed_rollout(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "zst")
+}
+
+pub fn is_archived_rollout(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent.components().any(|part| part.as_os_str() == ARCHIVED_DIR))
+}
+
+/// The path without a `.zst` suffix. Codex itself records compressed threads
+/// under this name.
+pub(crate) fn plain_rollout_path(path: &Path) -> PathBuf {
+    if is_compressed_rollout(path) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Plain before compressed, then `sessions/` before `archived_sessions/`.
+fn rollout_rank(path: &Path) -> (bool, bool) {
+    (is_compressed_rollout(path), is_archived_rollout(path))
+}
+
+/// Every place the thread stored at `path` may live under `home`, best form
+/// first. Compressing replaces `x.jsonl` with `x.jsonl.zst`; archiving moves
+/// the file between the two roots under the same name.
+pub(crate) fn rollout_forms(home: Option<&Path>, path: &Path) -> Vec<PathBuf> {
+    let plain = plain_rollout_path(path);
+    let Some(name) = plain.file_name().and_then(|name| name.to_str()) else {
+        return vec![path.to_path_buf()];
     };
-
-    let mut files: Vec<PathBuf> = Vec::new();
-
-    let year_dirs = match fs::read_dir(&sessions_dir) {
-        Ok(d) => d,
-        Err(_) => return files,
-    };
-
-    for year_entry in year_dirs.flatten() {
-        let year_path = year_entry.path();
-        if !year_path.is_dir() {
-            continue;
+    let mut plain_paths = vec![plain.clone()];
+    if let Some(home) = home {
+        if let Some(date) = name.strip_prefix("rollout-").and_then(leading_date) {
+            let mut dir = home.join("sessions");
+            dir.extend(date.split('-'));
+            plain_paths.push(dir.join(name));
         }
-        let month_dirs = match fs::read_dir(&year_path) {
-            Ok(d) => d,
-            Err(_) => continue,
-        };
-        for month_entry in month_dirs.flatten() {
-            let month_path = month_entry.path();
-            if !month_path.is_dir() {
-                continue;
-            }
-            let day_dirs = match fs::read_dir(&month_path) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            for day_entry in day_dirs.flatten() {
-                let day_path = day_entry.path();
-                if !day_path.is_dir() {
-                    continue;
+        plain_paths.push(home.join(ARCHIVED_DIR).join(name));
+    }
+    let mut forms: Vec<PathBuf> = plain_paths
+        .into_iter()
+        .flat_map(|plain| {
+            let compressed = plain.with_file_name(format!("{name}.zst"));
+            [plain, compressed]
+        })
+        .collect();
+    // Stable: the directory of `path` itself wins between equal forms.
+    forms.sort_by_key(|form| rollout_rank(form));
+    forms.dedup();
+    forms
+}
+
+/// Where the thread recorded at `path` is now: `path` itself when it exists,
+/// else the same rollout in its other form (compressed, archived, …).
+pub(crate) fn resolve_rollout_path(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_rollout_name) {
+        return None;
+    }
+    rollout_forms(get_codex_home().as_deref(), path)
+        .into_iter()
+        .find(|form| form.is_file())
+}
+
+/// Every form of the thread at `path` that exists, `path` first.
+pub(crate) fn existing_forms(path: &Path) -> Vec<PathBuf> {
+    existing_forms_in(get_codex_home().as_deref(), path)
+}
+
+fn existing_forms_in(home: Option<&Path>, path: &Path) -> Vec<PathBuf> {
+    let mut files = vec![path.to_path_buf()];
+    if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_rollout_name) {
+        return files;
+    }
+    // Compared in canonical form: one file can be spelled in several ways.
+    let mut seen: HashSet<PathBuf> = path.canonicalize().into_iter().collect();
+    for form in rollout_forms(home, path) {
+        if form.is_file() && form.canonicalize().is_ok_and(|canonical| seen.insert(canonical)) {
+            files.push(form);
+        }
+    }
+    files
+}
+
+/// The spelling the index uses for a rollout: below `$CODEX_HOME` as
+/// configured, without the `\\?\` prefix that canonicalized paths carry on
+/// Windows. Without this one session would be indexed twice.
+pub(crate) fn indexed_path(path: &Path) -> PathBuf {
+    let plain = crate::paths::strip_verbatim(path);
+    let Some(home) = get_codex_home() else {
+        return plain;
+    };
+    if plain.starts_with(&home) {
+        return plain;
+    }
+    let below_home = home.canonicalize().ok().and_then(|canonical| {
+        let canonical = crate::paths::strip_verbatim(&canonical);
+        plain.strip_prefix(&canonical).ok().map(|rel| home.join(rel))
+    });
+    below_home.unwrap_or(plain)
+}
+
+/// Every rollout under `sessions/<y>/<m>/<d>/` and `archived_sessions/`,
+/// plain or compressed. A thread present in several forms is listed once:
+/// the plain file first, then the one in `sessions/`.
+pub fn scan_all_session_files() -> Vec<PathBuf> {
+    get_codex_home().map(|home| scan_rollouts(&home)).unwrap_or_default()
+}
+
+/// Whether a rollout can be opened and its beginning read (and decoded).
+pub(crate) fn probe_rollout(path: &Path) -> Result<(), String> {
+    visit_lines(path, |_, _| false).map(|_| ())
+}
+
+pub(crate) fn scan_rollouts(home: &Path) -> Vec<PathBuf> {
+    /// `dated`: only accept files exactly `depth` directories down, the
+    /// layout `paths::validate_session_file` requires below `sessions/`.
+    fn collect(dir: &Path, depth: usize, dated: bool, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // `is_dir` follows links, like the listing always did.
+            if path.is_dir() {
+                if depth > 0 {
+                    collect(&path, depth - 1, dated, out);
                 }
-                let jsonl_files = match fs::read_dir(&day_path) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-                for file_entry in jsonl_files.flatten() {
-                    let file_path = file_entry.path();
-                    if file_path.extension().map(|e| e == "jsonl").unwrap_or(false) {
-                        files.push(file_path);
-                    }
-                }
+            } else if (depth == 0 || !dated)
+                && entry.file_name().to_str().is_some_and(is_rollout_name)
+            {
+                out.push(path);
             }
         }
     }
 
+    let mut candidates = Vec::new();
+    collect(&home.join("sessions"), 3, true, &mut candidates);
+    collect(&home.join(ARCHIVED_DIR), 3, false, &mut candidates);
+
+    let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
+    let mut index_by_name: HashMap<std::ffi::OsString, usize> = HashMap::new();
+    for path in candidates {
+        let plain = plain_rollout_path(&path);
+        let Some(name) = plain.file_name() else { continue };
+        match index_by_name.get(name) {
+            Some(&index) => {
+                if rollout_rank(&path) < rollout_rank(&files[index]) {
+                    files[index] = path;
+                }
+            }
+            None => {
+                index_by_name.insert(name.to_os_string(), files.len());
+                files.push(path);
+            }
+        }
+    }
     files
+}
+
+/// A line reader over a plain or zstd-compressed rollout; compressed
+/// rollouts are decoded as they are read, never inflated as a whole.
+pub(crate) fn open_rollout(path: &Path) -> Result<Box<dyn BufRead>, String> {
+    let file = fs::File::open(path).map_err(|error| format!("打开会话失败：{error}"))?;
+    if is_compressed_rollout(path) {
+        let frames = super::common::ZstdFrames::new(BufReader::with_capacity(64 * 1024, file));
+        Ok(Box::new(BufReader::with_capacity(128 * 1024, frames)))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
+/// Feed every non-empty line and its physical line number to `visit` until
+/// it returns `false`. Lines that are not UTF-8 are skipped but numbered. A
+/// file that breaks off half-way (damaged archive) keeps what was read and
+/// yields `Ok(false)`; `Ok(true)` means the end (or `visit`'s stop) was reached.
+fn visit_lines(path: &Path, mut visit: impl FnMut(usize, &str) -> bool) -> Result<bool, String> {
+    let mut reader = open_rollout(path)?;
+    let mut buffer = Vec::new();
+    let mut index = 0usize;
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if index == 0 => return Err(format!("读取会话失败：{error}")),
+            Err(error) => {
+                eprintln!("[codex] {} 只读取到第 {index} 行：{error}", path.display());
+                return Ok(false);
+            }
+        }
+        if let Ok(line) = std::str::from_utf8(&buffer) {
+            let line = line.trim_start_matches('\u{feff}').trim();
+            if !line.is_empty() && !visit(index, line) {
+                return Ok(true);
+            }
+        }
+        index += 1;
+    }
 }
 
 /// Empty date directories younger than this may be about to receive a rollout.
@@ -593,7 +728,11 @@ pub(crate) fn extract_date_from_path(path: &Path) -> Option<String> {
             return Some(format!("{}-{:0>2}-{:0>2}", year, month, day));
         }
     }
-    None
+    // `archived_sessions/` is flat; the file name carries the same date.
+    path.file_name()?
+        .to_str()?
+        .strip_prefix("rollout-")
+        .and_then(leading_date)
 }
 
 // ── Session metadata ──
@@ -611,6 +750,9 @@ pub struct SessionMeta {
     /// Desktop's synthetic per-chat scratch workspaces (`…/Codex/<date>/<slug>`)
     /// so they can be bucketed into a "直连对话" virtual project by date.
     pub originator: Option<String>,
+    /// When the thread was started. Unlike the file's creation time it
+    /// survives compression, archiving and copying to another machine.
+    pub started_at: Option<String>,
 }
 
 /// How far into a rollout file we'll scan looking for the `session_meta`
@@ -621,101 +763,86 @@ pub struct SessionMeta {
 const SESSION_META_SCAN_LINES: usize = 50;
 
 pub fn extract_session_meta(path: &Path) -> Option<SessionMeta> {
-    let file = fs::File::open(path).ok()?;
-    let reader = BufReader::new(file);
-
-    for line in reader.lines().take(SESSION_META_SCAN_LINES) {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        // Strip a UTF-8 BOM that can sneak in if a tool re-wrote the file
-        // through a Windows text editor; serde_json would otherwise fail
-        // on the leading `\u{feff}`.
-        let trimmed = line.trim_start_matches('\u{feff}').trim();
-        if trimmed.is_empty() {
-            continue;
+    let mut meta = None;
+    visit_lines(path, |index, line| {
+        if index >= SESSION_META_SCAN_LINES {
+            return false;
         }
+        meta = session_meta_from_line(line);
+        meta.is_none()
+    })
+    .ok()?;
+    meta
+}
 
-        let row: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let row_type = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if row_type == "session_meta" {
-            if let Some(payload) = row.get("payload") {
-                let id = payload
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let cwd = payload
-                    .get("cwd")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let cli_version = payload
-                    .get("cli_version")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let model_provider = payload
-                    .get("model_provider")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let git_branch = payload
-                    .get("git")
-                    .and_then(|g| g.get("branch"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let originator = payload
-                    .get("originator")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-
-                // Use a *blocklist* rather than an allowlist for the
-                // `source` field. Anything we know is non-interactive
-                // (`exec`, `mcp`, the `subagent` object) gets hidden from
-                // the project list, but new/unknown source names default
-                // to "interactive" so the user still sees them. This
-                // matches the global-search behaviour, which always
-                // indexes the file — keeping the two views in sync.
-                let is_interactive = match payload.get("source") {
-                    Some(Value::String(s)) => {
-                        let s = s.as_str();
-                        s != "exec" && s != "mcp"
-                    }
-                    Some(Value::Object(_)) => false, // subagent object
-                    _ => true,                       // missing / unknown shape → assume interactive
-                };
-
-                return Some(SessionMeta {
-                    id,
-                    cwd,
-                    cli_version,
-                    model_provider,
-                    git_branch,
-                    is_interactive,
-                    originator,
-                });
-            }
-        }
+fn session_meta_from_line(line: &str) -> Option<SessionMeta> {
+    if !line.contains("\"session_meta\"") {
+        return None;
     }
-    None
+    let row: Value = serde_json::from_str(line).ok()?;
+    if row.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return None;
+    }
+    let payload = row.get("payload")?;
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(String::from);
+
+    // Use a *blocklist* rather than an allowlist for the `source` field.
+    // Anything we know is non-interactive (`exec`, `mcp`, the `subagent`
+    // object) gets hidden from the project list, but new/unknown source names
+    // default to "interactive" so the user still sees them.
+    let is_interactive = match payload.get("source") {
+        Some(Value::String(source)) => source != "exec" && source != "mcp",
+        Some(Value::Object(_)) => false, // subagent object
+        _ => true,                       // missing / unknown shape → assume interactive
+    };
+
+    Some(SessionMeta {
+        id: text(payload.get("id")).unwrap_or_default(),
+        cwd: text(payload.get("cwd")).unwrap_or_default(),
+        cli_version: text(payload.get("cli_version")),
+        model_provider: text(payload.get("model_provider")),
+        git_branch: text(payload.get("git").and_then(|git| git.get("branch"))),
+        is_interactive,
+        originator: text(payload.get("originator")),
+        started_at: super::common::rfc3339_from_json(
+            payload.get("timestamp").or_else(|| row.get("timestamp")),
+        ),
+    })
 }
 
 // ── Single-pass file scan ──
 
+/// How much of a rollout a list scan reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanDepth {
+    /// Only what the list needs at once: the metadata and the first prompt.
+    Head,
+    Full,
+}
+
+/// Compressed rollouts up to this size are counted right away; decoding
+/// them takes a few milliseconds.
+const FULL_SCAN_COMPRESSED_BYTES: u64 = 128 * 1024;
+/// A head scan gives up looking for the first prompt after this many bytes.
+const HEAD_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 struct SessionFileScan {
+    meta: Option<SessionMeta>,
     first_prompt: Option<String>,
     message_count: u32,
     has_visible_activity: bool,
+    /// A head scan stopped before the end of the file.
+    pending: bool,
+    /// The file broke off (damaged archive); the counts cover what was read.
+    damaged: bool,
 }
 
 impl SessionFileScan {
+    /// Only a rollout read to its very end can be called empty: "empty"
+    /// sessions are offered for bulk clean-up.
     fn status(&self) -> SessionStatus {
-        if self.has_visible_activity {
+        if self.has_visible_activity || self.pending || self.damaged {
             SessionStatus::Valid
         } else {
             SessionStatus::Empty
@@ -723,104 +850,78 @@ impl SessionFileScan {
     }
 }
 
-/// Read a session JSONL file once and extract meta + first_prompt + message count.
-fn scan_session_file(path: &Path) -> SessionFileScan {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => {
-            return SessionFileScan {
-                first_prompt: None,
-                message_count: 0,
-                has_visible_activity: false,
+/// Read a rollout once and extract meta + first_prompt + message count.
+/// `message_count` counts user/assistant messages; tool calls and reasoning
+/// only make the session visible. Non-interactive rollouts stop after their
+/// metadata, because no list shows them.
+fn scan_session_file(path: &Path, depth: ScanDepth) -> Result<SessionFileScan, String> {
+    let mut scan = SessionFileScan::default();
+    let mut bytes = 0usize;
+    let complete = visit_lines(path, |index, line| {
+        bytes += line.len();
+        if scan.meta.is_none() {
+            if index >= SESSION_META_SCAN_LINES {
+                return false;
+            }
+            scan.meta = session_meta_from_line(line);
+            if let Some(meta) = &scan.meta {
+                return meta.is_interactive;
             }
         }
-    };
-    let reader = BufReader::new(file);
-
-    let mut first_prompt: Option<String> = None;
-    let mut message_count: u32 = 0;
-    let mut has_visible_activity = false;
-    let mut meta_found = false;
-
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Fast path: count messages without JSON parsing
-        if first_prompt.is_some() && meta_found {
-            // Only need message count from here — use cheap string check
-            if (trimmed.contains("\"type\":\"response_item\"")
-                || trimmed.contains("\"type\": \"response_item\""))
-                && (trimmed.contains("\"type\":\"message\"")
-                    || trimmed.contains("\"type\": \"message\""))
-                && !trimmed.contains("\"developer\"")
-                && !trimmed.contains("\"system\"")
-            {
-                message_count += 1;
-                has_visible_activity = true;
-            }
-            continue;
-        }
-
-        // Need to parse JSON for meta or first_prompt
-        let row: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let row_type = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-        if !meta_found && row_type == "session_meta" {
-            meta_found = true;
-            continue;
-        }
-
-        if row_type == "response_item" {
-            if let Some(payload) = row.get("payload") {
-                let payload_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if payload_type == "message" {
-                    let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
-                    if role != "developer" && role != "system" {
-                        if first_prompt.is_none() && role == "user" {
-                            first_prompt = extract_first_prompt_text(payload)
+        // Quotes inside JSON strings are escaped, so these only match real
+        // values and most lines are skipped without parsing them.
+        if line.contains("\"response_item\"")
+            && (!scan.has_visible_activity || line.contains("\"message\""))
+        {
+            if let Ok(row) = serde_json::from_str::<Value>(line) {
+                if let Some(message) = display_message_from_row(&row, index) {
+                    scan.has_visible_activity = true;
+                    let payload = row.get("payload");
+                    let kind = payload.and_then(|payload| payload.get("type"));
+                    if kind.and_then(Value::as_str) == Some("message") {
+                        scan.message_count += 1;
+                        if scan.first_prompt.is_none() && message.role == "user" {
+                            scan.first_prompt = payload
+                                .and_then(extract_first_prompt_text)
                                 .map(|text| truncate_ellipsis(&text, 200));
                         }
-                        if !extract_message_content(payload).is_empty() {
-                            message_count += 1;
-                            has_visible_activity = true;
-                        }
-                    }
-                } else {
-                    let has_visible_content = match payload_type {
-                        "function_call" => payload
-                            .get("name")
-                            .and_then(|value| value.as_str())
-                            .is_some_and(|name| !name.trim().is_empty()),
-                        "function_call_output" => {
-                            payload.get("output").is_some_and(value_has_visible_content)
-                        }
-                        "reasoning" => extract_reasoning_text(payload)
-                            .is_some_and(|text| !text.trim().is_empty()),
-                        _ => false,
-                    };
-                    if has_visible_content {
-                        has_visible_activity = true;
                     }
                 }
             }
         }
-    }
+        if depth == ScanDepth::Head && (scan.first_prompt.is_some() || bytes > HEAD_SCAN_BYTES) {
+            scan.pending = true;
+            return false;
+        }
+        true
+    })?;
+    scan.damaged = !complete;
+    Ok(scan)
+}
 
-    SessionFileScan {
-        first_prompt,
-        message_count,
-        has_visible_activity,
+/// Read a rollout to its end, bypassing every cache, before a clean-up that
+/// only means to remove empty sessions. `Err` (with the reason) when it has
+/// visible messages or cannot be read completely. An explicit delete by the
+/// user never asks this.
+pub fn ensure_rollout_is_empty(path: &Path) -> Result<(), String> {
+    let before = FileSignature::of(path).ok_or("无法读取会话文件，未清理")?;
+    let mut has_messages = false;
+    let complete = visit_lines(path, |index, line| {
+        has_messages = line.contains("\"response_item\"")
+            && serde_json::from_str::<Value>(line)
+                .is_ok_and(|row| display_message_from_row(&row, index).is_some());
+        !has_messages
+    })?;
+    if has_messages {
+        return Err("该会话包含消息，不是空会话，未清理".to_string());
     }
+    if !complete {
+        return Err("会话文件无法完整读取，不能确认为空，未清理".to_string());
+    }
+    if FileSignature::of(path) != Some(before) {
+        return Err("会话文件正在变化，未清理".to_string());
+    }
+    Ok(())
 }
 
 fn extract_first_prompt_text(payload: &Value) -> Option<String> {
@@ -860,39 +961,44 @@ fn extract_reasoning_text(payload: &Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn value_has_visible_content(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::String(text) => !text.trim().is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(map) => !map.is_empty(),
-        Value::Bool(_) | Value::Number(_) => true,
-    }
+/// Read one rollout file's `session_meta` + timestamps into an index entry.
+/// `None` when the file has no `session_meta` row (or can't be read). Large
+/// compressed rollouts are only read up to their first prompt and counted
+/// later, so the first listing doesn't decode gigabytes.
+fn file_meta_for(path: &Path) -> Option<CodexFileMeta> {
+    let signature = FileSignature::of(path)?;
+    let depth = if is_compressed_rollout(path) && signature.len > FULL_SCAN_COMPRESSED_BYTES {
+        ScanDepth::Head
+    } else {
+        ScanDepth::Full
+    };
+    let scan = scan_session_file(path, depth).ok()?;
+    file_meta_from_scan(path, signature, scan)
 }
 
-
-/// Read one rollout file's `session_meta` + timestamps into an index entry.
-/// `None` when the file has no `session_meta` row (or can't be read).
-fn file_meta_for(path: &Path) -> Option<CodexFileMeta> {
-    let meta = extract_session_meta(path)?;
-    let scan = if meta.is_interactive {
-        scan_session_file(path)
-    } else {
-        SessionFileScan::default()
-    };
+/// `signature` was taken before the scan: when the file changed meanwhile,
+/// the entry no longer matches it and is read again.
+fn file_meta_from_scan(
+    path: &Path,
+    signature: FileSignature,
+    scan: SessionFileScan,
+) -> Option<CodexFileMeta> {
     let status = scan.status();
+    let meta = scan.meta?;
     let file_meta = fs::metadata(path).ok();
     let modified = file_meta
         .as_ref()
         .and_then(|m| m.modified().ok())
         .map(system_time_rfc3339);
-    let created = file_meta
-        .as_ref()
-        .and_then(|m| m.created().ok())
-        .map(system_time_rfc3339);
+    let created = meta.started_at.or_else(|| {
+        file_meta
+            .as_ref()
+            .and_then(|m| m.created().ok())
+            .map(system_time_rfc3339)
+    });
     Some(CodexFileMeta {
         path: path.to_string_lossy().to_string(),
-        modified_key: file_modified_key(path).unwrap_or_default(),
+        signature,
         id: meta.id,
         cwd: meta.cwd,
         cli_version: meta.cli_version,
@@ -905,6 +1011,7 @@ fn file_meta_for(path: &Path) -> Option<CodexFileMeta> {
         created,
         first_prompt: scan.first_prompt,
         message_count: scan.message_count,
+        count_pending: scan.pending,
         status,
     })
 }
@@ -940,82 +1047,67 @@ pub fn project_id_for_session(path: &Path) -> Option<String> {
     ))
 }
 
-/// Build the per-file index with a single parallel pass over every rollout
-/// file: one `extract_session_meta` (≤50 lines) + one `fs::metadata` per file.
-/// This is the only place that opens every file; the project/session lists are
-/// then derived from this in-memory index.
+/// Build the per-file index in parallel, reusing every stored entry whose
+/// file is unchanged. This is the only place that opens every file; the
+/// project/session lists are then derived from this in-memory index.
 fn build_file_index() -> Vec<CodexFileMeta> {
+    let cached = std::mem::take(&mut cache_state().lock().reusable);
     let files = scan_all_session_files();
     let progress =
         crate::scan_progress::begin(crate::scan_progress::Phase::Index, files.len() as u64);
-    let index = files
-        .into_par_iter()
-        .filter_map(|file_path| {
-            let meta = file_meta_for(&file_path);
-            crate::scan_progress::inc(progress);
-            meta
-        })
-        .collect();
+    let index = reconcile_file_index(cached, files, || crate::scan_progress::inc(progress));
     crate::scan_progress::finish(progress);
     index
 }
 
-/// Reconcile a persisted index with the current rollout files. Unchanged files
-/// keep their cached metadata; only new or modified files are opened again.
+/// Bring a stored index in line with the current rollout files. Entries with
+/// an unchanged signature are kept; only new or modified files are opened.
 fn reconcile_file_index(
     cached: Vec<CodexFileMeta>,
     files: Vec<PathBuf>,
-) -> (Vec<CodexFileMeta>, bool) {
-    let cached_len = cached.len();
-    let mut cached_by_path: HashMap<String, CodexFileMeta> = cached
+    on_file: impl Fn() + Sync,
+) -> Vec<CodexFileMeta> {
+    let cached: HashMap<String, CodexFileMeta> = cached
         .into_iter()
         .map(|entry| (entry.path.clone(), entry))
         .collect();
-    let mut changed = cached_by_path.len() != cached_len;
-    let mut index = Vec::with_capacity(files.len());
-
-    for path in files {
-        let path_string = path.to_string_lossy().to_string();
-        match cached_by_path.remove(&path_string) {
-            Some(entry) if entry.modified_key == file_modified_key(&path).unwrap_or_default() => {
-                index.push(entry);
-            }
-            Some(_) => {
-                changed = true;
-                if let Some(entry) = file_meta_for(&path) {
-                    index.push(entry);
-                }
-            }
-            None => {
-                if let Some(entry) = file_meta_for(&path) {
-                    changed = true;
-                    index.push(entry);
-                }
-            }
-        }
-    }
-
-    if !cached_by_path.is_empty() {
-        changed = true;
-    }
-
-    (index, changed)
+    files
+        .into_par_iter()
+        .filter_map(|path| {
+            let known = cached
+                .get(&*path.to_string_lossy())
+                .filter(|entry| FileSignature::of(&path) == Some(entry.signature));
+            let entry = match known {
+                Some(entry) => Some(entry.clone()),
+                None => file_meta_for(&path),
+            };
+            on_file();
+            entry
+        })
+        .collect()
 }
 
 /// Incrementally update the index for changed rollout files (called by the fs
 /// watcher) instead of wiping the whole Codex cache. Only the changed files are
 /// re-read; the affected projects' session lists and the project aggregate are
 /// dropped so they rebuild from the still-warm index — no full tree walk.
+///
+/// A thread is identified by its rollout name, not its path: compressing,
+/// archiving or restoring one form replaces the entry of the other.
 pub fn invalidate_paths(changed: &[PathBuf]) {
-    let jsonl: Vec<&PathBuf> = changed
-        .iter()
-        .filter(|p| p.extension().map(|e| e == "jsonl").unwrap_or(false))
-        .collect();
-    for &p in &jsonl {
-        clear_message_cache_for_path(p);
-        usage_cache::invalidate(p);
+    let mut rollouts: HashMap<std::ffi::OsString, PathBuf> = HashMap::new();
+    for path in changed {
+        if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_rollout_name) {
+            continue;
+        }
+        clear_message_cache_for_path(path);
+        usage_cache::invalidate(path);
+        let path = indexed_path(path);
+        if let Some(name) = plain_rollout_path(&path).file_name() {
+            rollouts.insert(name.to_os_string(), path);
+        }
     }
-    if jsonl.is_empty() {
+    if rollouts.is_empty() {
         return;
     }
 
@@ -1026,41 +1118,37 @@ pub fn invalidate_paths(changed: &[PathBuf]) {
 
     // No warm index → nothing to preserve; drop derived caches so they rebuild
     // lazily (a single parallel scan), and we're done.
-    if cache_state().lock().file_index.is_none() {
-        let snapshot = {
-            let mut cache = cache_state().lock();
+    {
+        let mut cache = cache_state().lock();
+        if cache.file_index.is_none() {
+            // The next build must read these files, whatever their signature.
+            cache.reusable.retain(|fm| {
+                !plain_rollout_path(Path::new(&fm.path))
+                    .file_name()
+                    .is_some_and(|name| rollouts.contains_key(name))
+            });
             cache.projects = None;
             cache.sessions_by_project.clear();
-            cache.clone()
-        };
-        save_disk_cache(&snapshot);
-        return;
+            return;
+        }
     }
 
     // Re-read changed files off-lock (file I/O), then splice under lock.
-    let updates: Vec<(String, Option<CodexFileMeta>)> = jsonl
-        .iter()
-        .map(|&p| {
-            let path_str = p.to_string_lossy().to_string();
-            let new_meta = if p.exists() { file_meta_for(p) } else { None };
-            (path_str, new_meta)
+    let home = get_codex_home();
+    let updates: HashMap<std::ffi::OsString, Option<CodexFileMeta>> = rollouts
+        .into_iter()
+        .map(|(name, path)| {
+            let current = rollout_forms(home.as_deref(), &path)
+                .into_iter()
+                .find(|form| form.is_file());
+            (name, current.and_then(|form| file_meta_for(&form)))
         })
         .collect();
 
     let snapshot = {
         let mut cache = cache_state().lock();
         let mut index = cache.file_index.take().unwrap_or_default();
-        let mut affected: HashSet<String> = HashSet::new();
-        for (path_str, new_meta) in &updates {
-            if let Some(pos) = index.iter().position(|fm| &fm.path == path_str) {
-                let old = index.remove(pos);
-                affected.insert(project_key_for(&old));
-            }
-            if let Some(fm) = new_meta {
-                affected.insert(project_key_for(fm));
-                index.push(fm.clone());
-            }
-        }
+        let affected = splice_updates(&mut index, updates);
         cache.file_index = Some(index);
         for key in &affected {
             cache.sessions_by_project.remove(key);
@@ -1069,15 +1157,190 @@ pub fn invalidate_paths(changed: &[PathBuf]) {
         cache.clone()
     };
     save_disk_cache(&snapshot);
+    spawn_pending_counts();
+}
+
+/// Replace every entry of the named rollouts; returns the affected projects.
+fn splice_updates(
+    index: &mut Vec<CodexFileMeta>,
+    updates: HashMap<std::ffi::OsString, Option<CodexFileMeta>>,
+) -> HashSet<String> {
+    let mut affected = HashSet::new();
+    index.retain(|fm| {
+        let plain = plain_rollout_path(Path::new(&fm.path));
+        let replaced = plain.file_name().is_some_and(|name| updates.contains_key(name));
+        if replaced {
+            affected.insert(project_key_for(fm));
+        }
+        !replaced
+    });
+    for fm in updates.into_values().flatten() {
+        affected.insert(project_key_for(&fm));
+        index.push(fm);
+    }
+    affected
 }
 
 fn load_or_build_file_index() -> Vec<CodexFileMeta> {
-    get_or_build_singleflight(
+    let index = get_or_build_singleflight(
         file_index_build_lock(),
         cached_file_index,
         build_file_index,
         |index| store_file_index(index),
-    )
+    );
+    if index.iter().any(|fm| fm.count_pending) {
+        spawn_pending_counts();
+    }
+    index
+}
+
+// ── Background message counts ──
+
+/// Results are published (and persisted) in batches of this many files, so a
+/// restart continues where the last run stopped.
+const COUNT_BATCH: usize = 32;
+
+/// Count the messages of compressed rollouts whose head is all that was read
+/// so far. One run at a time, on a few threads, newest sessions first.
+fn spawn_pending_counts() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    /// Cleared even when a worker panics.
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    // Unit tests never count the user's real sessions.
+    if cfg!(test) || RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let running = Running;
+    // On failure the closure, and with it `running`, is dropped.
+    let _ = std::thread::Builder::new()
+        .name("asv-codex-count".to_string())
+        .spawn(move || {
+            let _running = running;
+            count_pending_sessions();
+        });
+}
+
+fn count_pending_sessions() {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |cores| cores.get() / 4)
+        .clamp(1, 3);
+    // A file that cannot be counted is tried once per version and run.
+    let mut attempted: HashSet<(String, FileSignature)> = HashSet::new();
+    loop {
+        let mut batch: Vec<(String, FileSignature)> = {
+            let cache = cache_state().lock();
+            cache
+                .file_index
+                .iter()
+                .flatten()
+                .filter(|fm| fm.count_pending)
+                .map(|fm| (fm.path.clone(), fm.signature))
+                .filter(|key| !attempted.contains(key))
+                .collect()
+        };
+        if batch.is_empty() {
+            return;
+        }
+        batch.sort_by_key(|(_, signature)| std::cmp::Reverse(signature.modified_key));
+        batch.truncate(COUNT_BATCH);
+
+        let next = AtomicUsize::new(0);
+        let counted: Mutex<Vec<(FileSignature, CodexFileMeta)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some((path, signature)) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if let Some(entry) = count_messages(Path::new(path)) {
+                            counted.lock().push((*signature, entry));
+                        }
+                    }
+                });
+            }
+        });
+        attempted.extend(batch);
+
+        let snapshot = {
+            let mut cache = cache_state().lock();
+            let changed = publish_counts(&mut cache, counted.into_inner());
+            changed.then(|| cache.clone())
+        };
+        if let Some(snapshot) = snapshot {
+            save_disk_cache(&snapshot);
+            notify_counts_changed();
+        }
+    }
+}
+
+type CountsListener = Box<dyn Fn() + Send + Sync>;
+
+fn counts_listener() -> &'static OnceLock<CountsListener> {
+    static LISTENER: OnceLock<CountsListener> = OnceLock::new();
+    &LISTENER
+}
+
+/// Register the callback that tells the UI to reload its lists after message
+/// counts were filled in (once per batch).
+pub fn on_counts_changed(listener: impl Fn() + Send + Sync + 'static) {
+    let _ = counts_listener().set(Box::new(listener));
+}
+
+fn notify_counts_changed() {
+    if let Some(listener) = counts_listener().get() {
+        listener();
+    }
+}
+
+/// A complete entry for one rollout. A result is only used when the file did
+/// not change while it was read; otherwise it is read once more.
+fn count_messages(path: &Path) -> Option<CodexFileMeta> {
+    for _ in 0..2 {
+        let before = FileSignature::of(path)?;
+        let scan = scan_session_file(path, ScanDepth::Full).ok()?;
+        if FileSignature::of(path) == Some(before) {
+            return file_meta_from_scan(path, before, scan);
+        }
+    }
+    None
+}
+
+/// Fill counted entries in; returns whether any was used. `counted` pairs
+/// each with the signature its pending entry had, so an entry the watcher
+/// replaced meanwhile is kept.
+fn publish_counts(cache: &mut CodexDiskCache, counted: Vec<(FileSignature, CodexFileMeta)>) -> bool {
+    let mut counted: HashMap<String, (FileSignature, CodexFileMeta)> = counted
+        .into_iter()
+        .map(|(started, entry)| (entry.path.clone(), (started, entry)))
+        .collect();
+    let mut affected = HashSet::new();
+    for fm in cache
+        .file_index
+        .iter_mut()
+        .flatten()
+        .chain(cache.reusable.iter_mut())
+        .filter(|fm| fm.count_pending)
+    {
+        let Some((started, entry)) = counted.remove(&fm.path) else {
+            continue;
+        };
+        if fm.signature == started || fm.signature == entry.signature {
+            affected.insert(project_key_for(fm));
+            *fm = entry;
+            affected.insert(project_key_for(fm));
+        }
+    }
+    for key in &affected {
+        cache.sessions_by_project.remove(key);
+    }
+    if !affected.is_empty() {
+        cache.projects = None;
+    }
+    !affected.is_empty()
 }
 
 /// Whether an indexed file belongs to the given project id. Unified across all
@@ -1087,20 +1350,24 @@ fn file_matches_project(fm: &CodexFileMeta, project_id: &str) -> bool {
     fm.is_interactive && project_key_for(fm) == project_id
 }
 
-/// Indexed files belonging to one project — the only files a session/invalid
-/// scan needs to open, instead of re-walking the whole tree.
-fn project_files(cwd: &str) -> Vec<CodexFileMeta> {
-    load_or_build_file_index()
-        .into_iter()
-        .filter(|fm| file_matches_project(fm, cwd))
-        // Self-heal stale index entries: a rollout deleted out from under us
-        // (e.g. archived/removed in Codex desktop while the app was closed, or
-        // a filesystem event the watcher missed) would otherwise linger here
-        // and render as a "(无标题) · 0 条消息" ghost the user can't get rid of.
-        // Indexed paths are concrete files (no glob), so this cheap `exists`
-        // check prevents a stale cached entry from reaching the UI.
-        .filter(|fm| Path::new(&fm.path).exists())
-        .collect()
+/// Listed files that `wanted` accepts. Self-heals entries whose file was
+/// moved out from under us (deleted, archived or compressed while no watcher
+/// event arrived): they are looked up again under their other forms, so a
+/// session neither lingers as a ghost nor drops out of the list.
+fn listed_files(wanted: impl Fn(&CodexFileMeta) -> bool) -> Vec<CodexFileMeta> {
+    let current = || -> (Vec<CodexFileMeta>, Vec<CodexFileMeta>) {
+        load_or_build_file_index()
+            .into_iter()
+            .filter(|fm| fm.is_interactive && wanted(fm))
+            .partition(|fm| Path::new(&fm.path).is_file())
+    };
+    let (live, missing) = current();
+    if missing.is_empty() {
+        return live;
+    }
+    let missing: Vec<PathBuf> = missing.into_iter().map(|fm| PathBuf::from(fm.path)).collect();
+    invalidate_paths(&missing);
+    current().0
 }
 
 fn projects_from_file_index(index: &[CodexFileMeta]) -> Vec<ProjectEntry> {
@@ -1113,7 +1380,7 @@ fn projects_from_file_index(index: &[CodexFileMeta]) -> Vec<ProjectEntry> {
 
         // Drop entries whose rollout file has since vanished (archived/deleted
         // in Codex desktop, etc.) so a ghost project/session-count doesn't
-        // outlive the file. Mirrors the self-heal in `project_files`; this scan
+        // outlive the file. Mirrors the self-heal in `listed_files`; this scan
         // only runs on a cold/invalidated cache, so the extra stat is cheap.
         if !Path::new(&fm.path).exists() {
             continue;
@@ -1153,6 +1420,8 @@ fn projects_from_file_index(index: &[CodexFileMeta]) -> Vec<ProjectEntry> {
                 alias: None,
                 path_exists,
                 is_virtual,
+                worktree_of: None,
+                worktree_name: None,
             });
 
         if fm.status == SessionStatus::Valid {
@@ -1178,7 +1447,7 @@ fn projects_from_file_index(index: &[CodexFileMeta]) -> Vec<ProjectEntry> {
 }
 
 fn scan_projects_from_meta() -> Result<Vec<ProjectEntry>, String> {
-    Ok(projects_from_file_index(&load_or_build_file_index()))
+    Ok(projects_from_file_index(&listed_files(|_| true)))
 }
 
 fn build_projects_cache() -> Result<Vec<ProjectEntry>, String> {
@@ -1191,6 +1460,12 @@ fn build_projects_cache() -> Result<Vec<ProjectEntry>, String> {
 /// must keep using `get_projects` after their incremental invalidation.
 pub fn rebuild_projects_cache() -> Result<Vec<ProjectEntry>, String> {
     invalidate_sessions_cache();
+    // Read plain rollouts again even if they look unchanged. Compressed ones
+    // are never edited in place, and counting them all again takes minutes.
+    cache_state()
+        .lock()
+        .reusable
+        .retain(|fm| is_compressed_rollout(Path::new(&fm.path)));
     build_projects_cache()
 }
 
@@ -1225,51 +1500,80 @@ pub fn delete_project(project_id: &str) -> Result<super::claude::DeleteResult, S
         short_name_from_path(project_id)
     };
 
-    let existing_sessions = sessions
-        .into_iter()
-        .filter(|session| Path::new(&session.file_path).is_file())
-        .map(|session| (vec![PathBuf::from(session.file_path)], session.session_id))
-        .collect();
     let result = super::common::recycle_project_group(
-        "codex", project_id, project_name, existing_sessions,
+        "codex",
+        project_id,
+        project_name,
+        recyclable_sessions(sessions),
     );
     invalidate_sessions_cache();
     result
 }
 
-pub fn refresh_sessions_cache(cwd: &str) -> Result<Vec<SessionIndexEntry>, String> {
-    // All display fields come from the mtime-validated file index. No rollout
-    // is reopened here, including after switching away and back to Codex.
-    let thread_names = load_thread_names();
-    let mut entries: Vec<SessionIndexEntry> = project_files(cwd)
+/// The files an explicit project delete moves to the recycle bin: every
+/// session of the list, whatever its status and whether or not its messages
+/// have been counted, in every form it exists in right now.
+fn recyclable_sessions(sessions: Vec<SessionIndexEntry>) -> Vec<(Vec<PathBuf>, String)> {
+    sessions
         .into_iter()
-        .map(|fm| {
-            let thread_name = thread_names.get(&fm.id).cloned();
-            SessionIndexEntry {
-                source: "codex".to_string(),
-                session_id: fm.id,
-                file_path: fm.path,
-                first_prompt: fm.first_prompt,
-                thread_name,
-                message_count: fm.message_count,
-                created: fm.created,
-                modified: fm.modified,
-                git_branch: fm.git_branch,
-                project_path: None,
-                is_sidechain: None,
-                cwd: Some(fm.cwd),
-                model_provider: fm.model_provider,
-                cli_version: fm.cli_version,
-                alias: None,
-                tags: None,
-                status: fm.status,
-            }
+        .filter_map(|session| {
+            let path = resolve_rollout_path(Path::new(&session.file_path))?;
+            Some((existing_forms(&path), session.session_id))
         })
+        .collect()
+}
+
+pub fn refresh_sessions_cache(cwd: &str) -> Result<Vec<SessionIndexEntry>, String> {
+    // All display fields come from the signature-validated file index. No
+    // rollout is reopened here, including after switching away and back.
+    let thread_names = load_thread_names();
+    let mut entries: Vec<SessionIndexEntry> = listed_files(|fm| file_matches_project(fm, cwd))
+        .into_iter()
+        .map(|fm| session_entry(fm, &thread_names))
         .collect();
 
     entries.sort_by(|a, b| b.modified.cmp(&a.modified));
     store_project_sessions(cwd, &entries);
     Ok(entries)
+}
+
+fn session_entry(fm: CodexFileMeta, thread_names: &HashMap<String, String>) -> SessionIndexEntry {
+    let (archived, compressed) = {
+        let path = Path::new(&fm.path);
+        (is_archived_rollout(path), is_compressed_rollout(path))
+    };
+    SessionIndexEntry {
+        source: "codex".to_string(),
+        thread_name: thread_names.get(&fm.id).cloned(),
+        session_id: fm.id,
+        file_path: fm.path,
+        first_prompt: fm.first_prompt,
+        message_count: fm.message_count,
+        created: fm.created,
+        modified: fm.modified,
+        git_branch: fm.git_branch,
+        project_path: None,
+        is_sidechain: None,
+        cwd: Some(fm.cwd),
+        model_provider: fm.model_provider,
+        cli_version: fm.cli_version,
+        alias: None,
+        tags: None,
+        status: fm.status,
+        archived,
+        compressed,
+        message_count_pending: fm.count_pending,
+    }
+}
+
+/// Every listed session with its project id, in one pass over the index: the
+/// union of [`get_sessions`] over [`get_projects`].
+pub(crate) fn load_all_sessions() -> Vec<(String, SessionIndexEntry)> {
+    let thread_names = load_thread_names();
+    listed_files(|_| true)
+        .into_iter()
+        .map(|fm| (project_key_for(&fm), session_entry(fm, &thread_names)))
+        .collect()
 }
 
 pub fn get_sessions(cwd: &str) -> Result<Vec<SessionIndexEntry>, String> {
@@ -1325,8 +1629,11 @@ pub fn parse_all_messages(path: &Path) -> Result<Vec<DisplayMessage>, String> {
     if let Ok(Some(cached)) = get_cached_full_messages(path) {
         return Ok(cached);
     }
+    let before = FileSignature::of(path);
     let messages = parse_all_messages_uncached(path)?;
-    let _ = store_full_messages(path, &messages);
+    if let Some(before) = before {
+        store_full_messages_at(path, before, &messages);
+    }
     Ok(messages)
 }
 
@@ -1340,32 +1647,18 @@ pub fn parse_all_messages_for_search(path: &Path) -> Result<Vec<DisplayMessage>,
 }
 
 pub(crate) fn parse_all_messages_uncached(path: &Path) -> Result<Vec<DisplayMessage>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open file: {}", e))?;
-    let reader = BufReader::new(file);
     let mut messages: Vec<DisplayMessage> = Vec::new();
     let mut turn_starts: Vec<(String, usize)> = Vec::new();
-
-    for (line_index, line) in reader.lines().enumerate() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+    visit_lines(path, |line_index, line| {
+        if let Ok(row) = serde_json::from_str::<Value>(line) {
+            apply_history_event(&row, &mut messages, &mut turn_starts, |message| message.role == "user");
+            if let Some(mut message) = display_message_from_row(&row, line_index) {
+                message.uuid = Some(crate::fork::line_message_id(line_index, &row));
+                messages.push(message);
+            }
         }
-
-        let row: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        apply_history_event(&row, &mut messages, &mut turn_starts, |message| message.role == "user");
-        if let Some(mut message) = display_message_from_row(&row) {
-            message.uuid = Some(crate::fork::line_message_id(line_index, &row));
-            messages.push(message);
-        }
-    }
-
+        true
+    })?;
     Ok(messages)
 }
 
@@ -1374,35 +1667,32 @@ pub(crate) fn parse_navigation_messages(
 ) -> Result<Vec<crate::models::message::NavigationMessage>, String> {
     use crate::models::message::NavigationMessage;
 
-    let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut messages = Vec::new();
     let mut turn_starts = Vec::new();
-    for (line_index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|error| error.to_string())?;
-        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else { continue };
+    visit_lines(path, |line_index, line| {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { return true };
         apply_history_event(&row, &mut messages, &mut turn_starts, |message: &NavigationMessage| message.role == "user");
-        let mut message = if row.get("type").and_then(Value::as_str) == Some("response_item")
-            && matches!(row.pointer("/payload/type").and_then(Value::as_str), Some("function_call" | "function_call_output"))
-        {
-            let has_tool = row.pointer("/payload/type").and_then(Value::as_str) == Some("function_call");
+        let mut message = match tool_row_kind(&row) {
             // These rows always display, but navigation never needs to pretty
             // print potentially enormous tool arguments or result bodies.
-            NavigationMessage {
+            Some(kind) => NavigationMessage {
                 uuid: None,
                 parent_uuid: None,
-                role: if has_tool { "assistant" } else { "tool" }.to_string(),
+                role: if kind == ToolRow::Call { "assistant" } else { "tool" }.to_string(),
                 timestamp: row.get("timestamp").and_then(Value::as_str).map(str::to_string),
                 model: None,
                 preview: String::new(),
-                has_tool,
+                has_tool: kind == ToolRow::Call,
+            },
+            None => {
+                let Some(message) = display_message_from_row(&row, line_index) else { return true };
+                NavigationMessage::from_display(&message)
             }
-        } else {
-            let Some(message) = display_message_from_row(&row) else { continue };
-            NavigationMessage::from_display(&message)
         };
         message.uuid = Some(crate::fork::line_message_id(line_index, &row));
         messages.push(message);
-    }
+        true
+    })?;
     Ok(messages)
 }
 
@@ -1448,33 +1738,19 @@ fn parse_tail_messages(
     page: usize,
     page_size: usize,
 ) -> Result<PaginatedMessages, String> {
-    let file = fs::File::open(path).map_err(|e| format!("Failed to open file: {}", e))?;
-    let reader = BufReader::new(file);
+    let before = FileSignature::of(path);
     let window_len = tail_window_len(page, page_size);
-    let mut tail_messages: VecDeque<DisplayMessage> = VecDeque::with_capacity(window_len);
+    let mut tail_messages: VecDeque<DisplayMessage> = VecDeque::new();
     let mut total = 0usize;
+    let mut rolled_back = false;
 
-    for (line_index, line) in reader.lines().enumerate() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => continue,
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let row: Value = match serde_json::from_str(trimmed) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
+    visit_lines(path, |line_index, line| {
+        let Ok(row) = serde_json::from_str::<Value>(line) else { return true };
         if row.pointer("/payload/type").and_then(Value::as_str) == Some("thread_rolled_back") {
-            let messages = parse_all_messages(path)?;
-            return paginate_from_range(&messages, messages.len(), page, page_size, true, 0)
-                .ok_or_else(|| "Failed to paginate fork history".to_string());
+            rolled_back = true;
+            return false;
         }
-        if let Some(mut message) = display_message_from_row(&row) {
+        if let Some(mut message) = display_message_from_row(&row, line_index) {
             message.uuid = Some(crate::fork::line_message_id(line_index, &row));
             total += 1;
             if tail_messages.len() == window_len {
@@ -1482,11 +1758,19 @@ fn parse_tail_messages(
             }
             tail_messages.push_back(message);
         }
+        true
+    })?;
+    if rolled_back {
+        let messages = parse_all_messages(path)?;
+        return paginate_from_range(&messages, messages.len(), page, page_size, true, 0)
+            .ok_or_else(|| "Failed to paginate fork history".to_string());
     }
 
     let messages: Vec<DisplayMessage> = tail_messages.into_iter().collect();
     let range_start = total.saturating_sub(messages.len());
-    let _ = store_partial_messages(path, total, range_start, &messages);
+    if let Some(before) = before {
+        store_partial_messages_at(path, before, total, range_start, &messages);
+    }
 
     paginate_from_range(&messages, total, page, page_size, true, range_start)
         .ok_or_else(|| "Failed to paginate tail messages".to_string())
@@ -1544,135 +1828,208 @@ fn apply_history_event<T>(
     }
 }
 
-fn display_message_from_row(row: &Value) -> Option<DisplayMessage> {
-    let row_type = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if row_type != "response_item" {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolRow {
+    Call,
+    Output,
+}
+
+/// Whether a row is a tool call or a tool output. Such rows always display,
+/// so every reader (page, tail, navigation, list scan) agrees on positions.
+fn tool_row_kind(row: &Value) -> Option<ToolRow> {
+    if row.get("type").and_then(Value::as_str) != Some("response_item") {
         return None;
     }
-
-    let timestamp = row
-        .get("timestamp")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let payload = row.get("payload")?;
-    let payload_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-    match payload_type {
-        "message" => {
-            let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
-            if role == "developer" || role == "system" {
-                return None;
-            }
-            if role != "user" && role != "assistant" {
-                return None;
-            }
-
-            let content_blocks = extract_message_content(payload);
-            if content_blocks.is_empty() {
-                return None;
-            }
-
-            Some(DisplayMessage {
-                uuid: None,
-                parent_uuid: None,
-                role: role.to_string(),
-                timestamp,
-                model: None,
-                content: content_blocks,
-            })
-        }
-        "function_call" => {
-            let name = payload
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            let arguments = payload
-                .get("arguments")
-                .map(|v| {
-                    if let Some(s) = v.as_str() {
-                        if let Ok(parsed) = serde_json::from_str::<Value>(s) {
-                            serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| s.to_string())
-                        } else {
-                            s.to_string()
-                        }
-                    } else {
-                        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
-                    }
-                })
-                .unwrap_or_default();
-            let call_id = payload
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-
-            Some(DisplayMessage {
-                uuid: None,
-                parent_uuid: None,
-                role: "assistant".to_string(),
-                timestamp,
-                model: None,
-                content: vec![DisplayContentBlock::FunctionCall {
-                    name,
-                    arguments: truncate_ellipsis(&arguments, MAX_ARGS_SIZE),
-                    call_id,
-                }],
-            })
-        }
-        "function_call_output" => {
-            let call_id = payload
-                .get("call_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let output = payload
-                .get("output")
-                .map(|v| {
-                    if let Some(s) = v.as_str() {
-                        s.to_string()
-                    } else {
-                        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
-                    }
-                })
-                .unwrap_or_default();
-
-            Some(DisplayMessage {
-                uuid: None,
-                parent_uuid: None,
-                role: "tool".to_string(),
-                timestamp,
-                model: None,
-                content: vec![DisplayContentBlock::FunctionCallOutput {
-                    call_id,
-                    output: truncate_ellipsis(&output, MAX_OUTPUT_BLOCK_SIZE),
-                }],
-            })
-        }
-        "reasoning" => {
-            let text = extract_reasoning_text(payload)?;
-
-            Some(DisplayMessage {
-                uuid: None,
-                parent_uuid: None,
-                role: "assistant".to_string(),
-                timestamp,
-                model: None,
-                content: vec![DisplayContentBlock::Reasoning { text }],
-            })
+    match row.pointer("/payload/type").and_then(Value::as_str)? {
+        "function_call" | "custom_tool_call" | "local_shell_call" | "web_search_call"
+        | "tool_search_call" | "image_generation_call" => Some(ToolRow::Call),
+        "function_call_output" | "custom_tool_call_output" | "tool_search_output" => {
+            Some(ToolRow::Output)
         }
         _ => None,
     }
 }
 
-fn extract_message_content(payload: &Value) -> Vec<DisplayContentBlock> {
+/// Tool input for display: JSON (also when it is JSON in a string) is
+/// indented, anything else such as a patch or script stays as it is.
+fn tool_arguments(value: Option<&Value>) -> String {
+    let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(parsed) if parsed.is_object() || parsed.is_array() => pretty(&parsed),
+            _ => text.clone(),
+        },
+        Some(value) => pretty(value),
+    }
+}
+
+/// The text of a tool output and its images. An output is a string or a list
+/// of `input_text` / `input_image` parts; images never enter the text.
+fn tool_output(output: Option<&Value>, line_index: usize) -> (String, Vec<DisplayContentBlock>) {
+    let pretty = |value: &Value| serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
+    match output {
+        None | Some(Value::Null) => (String::new(), Vec::new()),
+        Some(Value::String(text)) => (text.clone(), Vec::new()),
+        Some(Value::Array(parts)) => {
+            let mut texts = Vec::new();
+            let mut images = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                if let Some(image) = image_block(part, line_index, "output", index) {
+                    images.push(image);
+                } else if let Some(text) = part.as_str().or_else(|| part.get("text").and_then(Value::as_str)) {
+                    texts.push(text.to_string());
+                } else {
+                    texts.push(pretty(part));
+                }
+            }
+            (texts.join("\n"), images)
+        }
+        Some(value) => (pretty(value), Vec::new()),
+    }
+}
+
+// ── Images ──
+
+/// A placeholder for an `input_image` part. The locator names the physical
+/// line and the part, `<line>:<field>:<index>`; the bytes stay in the file.
+fn image_block(part: &Value, line_index: usize, field: &str, index: usize) -> Option<DisplayContentBlock> {
+    if part.get("type").and_then(Value::as_str) != Some("input_image") {
+        return None;
+    }
+    let embedded = part.get("image_url").and_then(image_url_text).and_then(split_image_data_url);
+    Some(DisplayContentBlock::image(
+        embedded.map(|(media_type, _)| media_type.to_string()),
+        embedded.map(|(_, data)| base64_decoded_len(data)),
+        format!("{line_index}:{field}:{index}"),
+    ))
+}
+
+/// `image_url` is a string; the chat-completions shape nests it in `url`.
+fn image_url_text(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| value.get("url").and_then(Value::as_str))
+}
+
+/// Fetch the image behind the `image_ref` of an [`image_block`].
+pub fn load_image(path: &Path, image_ref: &str) -> Result<MessageImage, String> {
+    let invalid = || "图片定位信息无效".to_string();
+    let mut parts = image_ref.split(':');
+    let (Some(line), Some(field), Some(index), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid());
+    };
+    let target: usize = line.parse().map_err(|_| invalid())?;
+    let index: usize = index.parse().map_err(|_| invalid())?;
+    if !matches!(field, "content" | "output") {
+        return Err(invalid());
+    }
+
+    let mut image = None;
+    visit_lines(path, |line_index, line| {
+        if line_index < target {
+            return true;
+        }
+        if line_index == target {
+            image = serde_json::from_str::<Value>(line).ok().and_then(|row| {
+                let part = row.get("payload")?.get(field)?.get(index)?;
+                if part.get("type").and_then(Value::as_str) != Some("input_image") {
+                    return None;
+                }
+                Some(MessageImage::from_data_url(image_url_text(part.get("image_url")?)?))
+            });
+        }
+        false
+    })?;
+    image.unwrap_or_else(|| Err("找不到该图片，会话可能已更新，请刷新后重试".to_string()))
+}
+
+/// The display form of one rollout row. `line_index` is its physical line,
+/// used to locate images later.
+pub(crate) fn display_message_from_row(row: &Value, line_index: usize) -> Option<DisplayMessage> {
+    let row_type = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if row_type != "response_item" {
+        return None;
+    }
+
+    let payload = row.get("payload")?;
+    let payload_type = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let message = |role: &str, content: Vec<DisplayContentBlock>| DisplayMessage {
+        uuid: None,
+        parent_uuid: None,
+        role: role.to_string(),
+        timestamp: row.get("timestamp").and_then(Value::as_str).map(String::from),
+        model: None,
+        content,
+    };
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+
+    match tool_row_kind(row) {
+        Some(ToolRow::Call) => {
+            let (fallback, input) = match payload_type {
+                "function_call" => ("unknown", payload.get("arguments")),
+                "custom_tool_call" => ("unknown", payload.get("input")),
+                "local_shell_call" => ("local_shell", payload.get("action")),
+                "web_search_call" => ("web_search", payload.get("action")),
+                "tool_search_call" => ("tool_search", payload.get("arguments")),
+                // `result` holds the generated image itself; never inline it.
+                _ => ("image_generation", payload.get("revised_prompt")),
+            };
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(fallback)
+                .to_string();
+            return Some(message(
+                "assistant",
+                vec![DisplayContentBlock::FunctionCall {
+                    name,
+                    arguments: truncate_ellipsis(&tool_arguments(input), MAX_ARGS_SIZE),
+                    call_id: text("call_id"),
+                }],
+            ));
+        }
+        Some(ToolRow::Output) => {
+            // `tool_search_output` lists the tools it found instead.
+            let output = payload.get("output").or_else(|| payload.get("tools"));
+            let (output, images) = tool_output(output, line_index);
+            let mut content = vec![DisplayContentBlock::FunctionCallOutput {
+                call_id: text("call_id"),
+                output: truncate_ellipsis(&output, MAX_OUTPUT_BLOCK_SIZE),
+            }];
+            content.extend(images);
+            return Some(message("tool", content));
+        }
+        None => {}
+    }
+
+    match payload_type {
+        "message" => {
+            let role = payload.get("role").and_then(|v| v.as_str()).unwrap_or("");
+            if role != "user" && role != "assistant" {
+                return None;
+            }
+            let content = extract_message_content(payload, line_index);
+            (!content.is_empty()).then(|| message(role, content))
+        }
+        "reasoning" => {
+            let text = extract_reasoning_text(payload)?;
+            Some(message("assistant", vec![DisplayContentBlock::Reasoning { text }]))
+        }
+        _ => None,
+    }
+}
+
+fn extract_message_content(payload: &Value, line_index: usize) -> Vec<DisplayContentBlock> {
     let mut blocks = Vec::new();
 
     if let Some(content) = payload.get("content") {
         if let Some(arr) = content.as_array() {
-            for item in arr {
+            for (index, item) in arr.iter().enumerate() {
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 match item_type {
+                    "input_image" => blocks.extend(image_block(item, line_index, "content", index)),
                     "input_text" | "output_text" | "text" => {
                         let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
                         if !text.trim().is_empty() {
@@ -1702,77 +2059,6 @@ fn extract_message_content(payload: &Value) -> Vec<DisplayContentBlock> {
     }
 
     blocks
-}
-
-/// Every rollout that carries usage: `sessions/<y>/<m>/<d>/` and
-/// `archived_sessions/`, plain `.jsonl` or `.jsonl.zst` (written by Codex's
-/// local thread-store compression for idle threads). A thread present in
-/// several forms is read once, preferring the plain file, then `sessions/`.
-pub(crate) fn usage_session_files() -> Vec<PathBuf> {
-    fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else { return };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else { continue };
-            if file_type.is_dir() {
-                if depth > 0 {
-                    collect(&path, depth - 1, out);
-                }
-            } else if is_usage_rollout(&path) {
-                out.push(path);
-            }
-        }
-    }
-
-    let Some(sessions_dir) = get_sessions_dir() else {
-        return Vec::new();
-    };
-    let mut candidates = Vec::new();
-    collect(&sessions_dir, 3, &mut candidates);
-    if let Some(archived) = sessions_dir.parent().map(|home| home.join("archived_sessions")) {
-        collect(&archived, 3, &mut candidates);
-    }
-
-    let mut files: Vec<PathBuf> = Vec::with_capacity(candidates.len());
-    let mut index_by_name: HashMap<String, usize> = HashMap::new();
-    for path in candidates {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
-        let logical = name.trim_end_matches(".zst").to_string();
-        match index_by_name.get(&logical) {
-            Some(&index) => {
-                if is_zstd_rollout(&files[index]) && !is_zstd_rollout(&path) {
-                    files[index] = path;
-                }
-            }
-            None => {
-                index_by_name.insert(logical, files.len());
-                files.push(path);
-            }
-        }
-    }
-    files
-}
-
-fn is_usage_rollout(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
-}
-
-fn is_zstd_rollout(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "zst")
-}
-
-/// A line reader over a plain or zstd-compressed rollout; compressed
-/// rollouts are decoded as they are read.
-fn open_rollout(path: &Path) -> Result<Box<dyn BufRead>, String> {
-    let file = fs::File::open(path).map_err(|error| error.to_string())?;
-    if is_zstd_rollout(path) {
-        let frames = super::common::ZstdFrames::new(BufReader::with_capacity(256 * 1024, file));
-        Ok(Box::new(BufReader::with_capacity(256 * 1024, frames)))
-    } else {
-        Ok(Box::new(BufReader::new(file)))
-    }
 }
 
 /// Codex model ids as priced: lowercase, without a `provider/` prefix or a
@@ -1805,6 +2091,9 @@ fn normalize_model(raw: &str) -> String {
     compact_base.unwrap_or(name)
 }
 
+/// Usage whose model the rollout never names.
+const UNKNOWN_MODEL: &str = "unknown";
+
 fn model_field(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
@@ -1825,12 +2114,13 @@ fn model_field(value: Option<&Value>) -> Option<String> {
 ///   `token_usage_record`; it is billed when the next `token_count` carries
 ///   an all-zero `last` that doesn't already match it.
 /// - The model comes from `turn_context`, `thread_settings_applied`, or the
-///   snapshot's own `info.model`.
+///   snapshot's own `info.model`; the last known one stays in effect, and
+///   usage before the first known one is attributed to it.
 fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
     let reader = open_rollout(path)?;
     let mut events: Vec<TokenEvent> = Vec::new();
     let mut signatures: Vec<(String, TokenSignature)> = Vec::new();
-    let mut model = "unknown".to_string();
+    let mut model = UNKNOWN_MODEL.to_string();
     let mut high_water: Option<RawUsage> = None;
     let mut last_signature_by_source: HashMap<Option<String>, TokenSignature> = HashMap::new();
     let mut previous_signature: Option<TokenSignature> = None;
@@ -1838,7 +2128,12 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
     let mut session_meta: Option<SessionMetaFields> = None;
 
     for (line_index, line) in reader.lines().enumerate() {
-        let line = line.map_err(|error| error.to_string())?;
+        let line = match line {
+            Ok(line) => line,
+            // A damaged archive still bills what could be decoded.
+            Err(_) if line_index > 0 && is_compressed_rollout(path) => break,
+            Err(error) => return Err(error.to_string()),
+        };
         let trimmed = line.trim_start_matches('\u{feff}').trim();
         let needs_meta = line_index < SESSION_META_SCAN_LINES && session_meta.is_none();
         if trimmed.is_empty()
@@ -1870,9 +2165,11 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
             }
             Some("turn_context") => {
                 // Provider names (such as "openai") are not model identifiers.
-                // Capture each turn's model so /model changes split usage correctly.
-                model = model_field(row.get("payload").and_then(|payload| payload.get("model")))
-                    .unwrap_or_else(|| "unknown".to_string());
+                // Capture each turn's model so /model changes split usage
+                // correctly; a turn without one keeps using the previous model.
+                if let Some(next) = model_field(row.get("payload").and_then(|payload| payload.get("model"))) {
+                    model = next;
+                }
                 continue;
             }
             Some("token_usage_record") => {
@@ -1973,6 +2270,18 @@ fn parse_usage_file(path: &Path) -> Result<UsageFile, String> {
             usage,
             replay_offset: offset,
         });
+    }
+
+    // Usage before the first turn_context belongs to the model the session
+    // started with, which is only named afterwards.
+    if let Some(first) = events.iter().find(|event| event.model != UNKNOWN_MODEL).map(|event| event.model.clone()) {
+        for event in events.iter_mut().take_while(|event| event.model == UNKNOWN_MODEL) {
+            event.model.clone_from(&first);
+        }
+    } else if model != UNKNOWN_MODEL {
+        for event in &mut events {
+            event.model.clone_from(&model);
+        }
     }
 
     let has_meta = session_meta.is_some();
@@ -2267,28 +2576,210 @@ impl RawUsage {
 /// thread id so fork parents resolve without touching the filesystem.
 struct UsageSet {
     rollouts: Vec<(PathBuf, Arc<UsageFile>)>,
-    by_thread: HashMap<String, usize>,
+    /// Usage of rollouts that no longer exist, from the usage ledger. A fork
+    /// still finds its parent here, so the replayed history stays the parent's.
+    deleted: Arc<DeletedRollouts>,
+    by_thread: HashMap<String, Arc<UsageFile>>,
+}
+
+/// Last path and recorded usage of rollouts that no longer exist.
+type DeletedRollouts = Vec<(PathBuf, Arc<UsageFile>)>;
+
+fn deleted_rollouts() -> &'static Mutex<DeletedView<DeletedRollouts>> {
+    static VIEW: OnceLock<Mutex<DeletedView<DeletedRollouts>>> = OnceLock::new();
+    VIEW.get_or_init(|| Mutex::new(DeletedView::default()))
 }
 
 impl UsageSet {
     fn load(files: &[PathBuf]) -> Self {
-        let rollouts: Vec<(PathBuf, Arc<UsageFile>)> = files
-            .par_iter()
-            .filter_map(|path| Some((path.clone(), usage_cache::get(path).ok()?)))
+        let set = match usage_ledger::shared() {
+            Some(ledger) => Self::load_with(files, ledger, &mut deleted_rollouts().lock()),
+            None => Self::new(parse_rollouts(files), Arc::default()),
+        };
+        usage_cache::persist();
+        set
+    }
+
+    /// Record `files` in the ledger and add what it knows about deleted ones.
+    fn load_with(
+        files: &[PathBuf],
+        ledger: &UsageLedger,
+        view: &mut DeletedView<DeletedRollouts>,
+    ) -> Self {
+        let parsed = parse_rollouts(files);
+        let (live, usage) = ledger_files(files, &parsed);
+        let result = ledger.reconcile(
+            "codex",
+            usage_cache::DISK_VERSION,
+            &live,
+            view.known(),
+            &|file| usage.get(&file.path).map(|usage| usage.to_ledger()),
+        );
+        view.apply(result, |files| files.into_iter().map(UsageFile::from_ledger).collect());
+        Self::new(parsed, view.files.clone())
+    }
+
+    fn new(parsed: Vec<ParsedRollout>, deleted: Arc<DeletedRollouts>) -> Self {
+        let rollouts: Vec<(PathBuf, Arc<UsageFile>)> = parsed
+            .into_iter()
+            .map(|rollout| (rollout.path, rollout.usage))
             .collect();
         let mut by_thread = HashMap::with_capacity(rollouts.len());
-        for (index, (_, usage)) in rollouts.iter().enumerate() {
+        for (_, usage) in rollouts.iter().chain(deleted.iter()) {
             if !usage.session_id.is_empty() {
-                by_thread.entry(usage.session_id.clone()).or_insert(index);
+                by_thread
+                    .entry(usage.session_id.clone())
+                    .or_insert_with(|| usage.clone());
             }
         }
-        usage_cache::persist();
-        Self { rollouts, by_thread }
+        Self { rollouts, deleted, by_thread }
     }
 
     fn parent_of(&self, usage: &Arc<UsageFile>) -> Option<&Arc<UsageFile>> {
-        let parent = &self.rollouts[*self.by_thread.get(usage.parent_thread_id.as_deref()?)?].1;
+        let parent = self.by_thread.get(usage.parent_thread_id.as_deref()?)?;
         (!Arc::ptr_eq(parent, usage)).then_some(parent)
+    }
+
+    fn records(&self) -> Vec<crate::models::stats::RequestRecord> {
+        let existing = self
+            .rollouts
+            .iter()
+            .flat_map(|(path, usage)| request_records(path, usage, self.parent_of(usage)));
+        let deleted = self
+            .deleted
+            .iter()
+            .flat_map(|(path, usage)| request_records(path, usage, self.parent_of(usage)))
+            .map(|record| crate::models::stats::RequestRecord {
+                source_deleted: true,
+                ..record
+            });
+        existing.chain(deleted).collect()
+    }
+}
+
+struct ParsedRollout {
+    path: PathBuf,
+    usage: Arc<UsageFile>,
+    /// `None` when the file changed around the read.
+    signature: Option<FileSignature>,
+}
+
+fn parse_rollouts(files: &[PathBuf]) -> Vec<ParsedRollout> {
+    files
+        .par_iter()
+        .filter_map(|path| {
+            let before = FileSignature::of(path);
+            let usage = usage_cache::get(path).ok()?;
+            let signature = before.filter(|before| FileSignature::of(path) == Some(*before));
+            Some(ParsedRollout { path: path.clone(), usage, signature })
+        })
+        .collect()
+}
+
+/// `files` as the usage ledger knows them, with their usage by path. A thread
+/// keeps its rollout name (which contains the thread id) when it is
+/// compressed, archived, moved or imported. An unreadable rollout is listed as
+/// well: it exists, so its earlier record must not count as deleted.
+fn ledger_files(
+    files: &[PathBuf],
+    parsed: &[ParsedRollout],
+) -> (Vec<LiveFile>, HashMap<String, Arc<UsageFile>>) {
+    let by_path: HashMap<&Path, &ParsedRollout> = parsed
+        .iter()
+        .map(|rollout| (rollout.path.as_path(), rollout))
+        .collect();
+    let live = files
+        .iter()
+        .map(|file| {
+            let path = file.to_string_lossy().into_owned();
+            let rollout = by_path.get(file.as_path());
+            LiveFile {
+                identity: plain_rollout_path(file)
+                    .file_name()
+                    .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
+                project_id: rollout.map(|r| r.usage.project_id.clone()).unwrap_or_default(),
+                session_id: rollout.map(|r| r.usage.session_id.clone()).unwrap_or_default(),
+                session_path: path.clone(),
+                signature: rollout.and_then(|r| r.signature),
+                path,
+            }
+        })
+        .collect();
+    let usage = parsed
+        .iter()
+        .map(|rollout| {
+            let path = rollout.path.to_string_lossy().into_owned();
+            (path, rollout.usage.clone())
+        })
+        .collect();
+    (live, usage)
+}
+
+/// Record rollouts that are about to be deleted.
+pub(crate) fn record_paths(ledger: &UsageLedger, paths: &[PathBuf]) -> Result<(), String> {
+    let files: Vec<PathBuf> = paths
+        .iter()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(is_rollout_name))
+        .cloned()
+        .collect();
+    let parsed = parse_rollouts(&files);
+    let (live, usage) = ledger_files(&files, &parsed);
+    ledger.record("codex", usage_cache::DISK_VERSION, &live, &|file| {
+        usage.get(&file.path).map(|usage| usage.to_ledger())
+    })
+}
+
+impl UsageFile {
+    /// Every event with its snapshot index, plus the snapshots, so that the
+    /// replayed prefix can still be determined when either side is deleted.
+    fn to_ledger(&self) -> FileUsage {
+        FileUsage {
+            parent_session_id: self.parent_thread_id.clone(),
+            started_at: self.started_at.clone(),
+            snapshots: serde_json::to_string(&self.signatures).ok(),
+            requests: self
+                .events
+                .iter()
+                .map(|event| LedgerRequest {
+                    timestamp: event.timestamp.clone(),
+                    model: event.model.clone(),
+                    tokens: event.usage.token_counts(),
+                    position: event.replay_offset as u64,
+                    ..LedgerRequest::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn from_ledger(file: DeletedFile) -> (PathBuf, Arc<Self>) {
+        let usage = Self {
+            session_id: file.session_id,
+            project_id: file.project_id,
+            parent_thread_id: file.usage.parent_session_id,
+            started_at: file.usage.started_at,
+            signatures: file
+                .usage
+                .snapshots
+                .and_then(|text| serde_json::from_str(&text).ok())
+                .unwrap_or_default(),
+            events: file
+                .usage
+                .requests
+                .into_iter()
+                .map(|request| TokenEvent {
+                    timestamp: request.timestamp,
+                    model: request.model,
+                    usage: RawUsage {
+                        input: request.tokens.prompt_tokens(),
+                        cached_input: request.tokens.cache_read,
+                        cache_write_input: request.tokens.cache_write_5m,
+                        output: request.tokens.output,
+                    },
+                    replay_offset: request.position as usize,
+                })
+                .collect(),
+        };
+        (PathBuf::from(file.path), Arc::new(usage))
     }
 }
 
@@ -2321,6 +2812,7 @@ fn request_records(
                 is_priced: pricing::is_priced(&event.model),
                 duration_ms: None,
                 message_uuid: None,
+                source_deleted: false,
             }
         })
         .collect()
@@ -2334,15 +2826,20 @@ fn request_records_for_file(
     let usage = usage_cache::get(path)?;
     let parent = usage.parent_thread_id.as_deref().and_then(|parent_id| {
         let files = discover_files();
-        let parent_path = thread_rollout(parent_id, path, &files)?;
-        usage_cache::get(parent_path).ok()
+        match thread_rollout(parent_id, path, &files) {
+            Some(parent_path) => usage_cache::get(parent_path).ok(),
+            // Same split as in the overview when the parent was deleted.
+            None => usage_ledger::shared()?
+                .deleted_session("codex", parent_id)
+                .map(|file| UsageFile::from_ledger(file).1),
+        }
     });
     Ok(request_records(path, &usage, parent.as_ref()))
 }
 
 /// Collect request records for one validated Codex rollout.
 pub fn collect_requests_for_file(path: &Path) -> Result<Vec<crate::models::stats::RequestRecord>, String> {
-    request_records_for_file(path, usage_session_files)
+    request_records_for_file(path, scan_all_session_files)
 }
 
 /// Collect per-turn request records across all rollouts. Codex reports
@@ -2352,35 +2849,28 @@ pub fn collect_requests_for_file(path: &Path) -> Result<Vec<crate::models::stats
 /// out instead of failing the whole report.
 pub fn collect_requests() -> Result<Vec<crate::models::stats::RequestRecord>, String> {
     usage_cache::prune_missing();
-    let set = UsageSet::load(&usage_session_files());
-    Ok(set
-        .rollouts
-        .iter()
-        .flat_map(|(path, usage)| request_records(path, usage, set.parent_of(usage)))
-        .collect())
+    Ok(UsageSet::load(&scan_all_session_files()).records())
 }
 
 // ── Stats ──
 
 pub fn get_stats(time_zone: Tz) -> Result<TokenUsageSummary, String> {
     usage_cache::prune_missing();
-    let files = usage_session_files();
+    let files = scan_all_session_files();
     stats_for_files(&files, time_zone)
 }
 
 fn stats_for_files(files: &[PathBuf], time_zone: Tz) -> Result<TokenUsageSummary, String> {
-    let set = UsageSet::load(files);
-    let records: Vec<_> = set
-        .rollouts
-        .iter()
-        .flat_map(|(path, usage)| request_records(path, usage, set.parent_of(usage)))
-        .collect();
+    Ok(summarise_set(&UsageSet::load(files), files.len(), time_zone))
+}
+
+fn summarise_set(set: &UsageSet, file_count: usize, time_zone: Tz) -> TokenUsageSummary {
     // Events without a usable timestamp fall back to the rollout's date dir.
-    let mut summary = crate::stats::summarise_records(&records, time_zone, |record| {
+    let mut summary = crate::stats::summarise_records(&set.records(), time_zone, |record| {
         extract_date_from_path(Path::new(&record.file_path))
     });
-    summary.session_count = files.len() as u64;
-    Ok(summary)
+    summary.session_count = file_count as u64 + summary.deleted_usage.session_count;
+    summary
 }
 
 #[cfg(test)]
@@ -2417,7 +2907,7 @@ mod tests {
     }
 
     fn reasoning_block_text(payload: Value) -> Option<String> {
-        let message = display_message_from_row(&reasoning_row(payload))?;
+        let message = display_message_from_row(&reasoning_row(payload), 0)?;
         match message.content.as_slice() {
             [DisplayContentBlock::Reasoning { text }] => Some(text.clone()),
             other => panic!("expected one reasoning block, got {other:?}"),
@@ -2621,6 +3111,73 @@ mod tests {
     }
 
     #[test]
+    fn the_ledger_keeps_the_totals_of_deleted_forks_and_parents() {
+        let dir = crate::usage_ledger::tests::LedgerDir::new();
+        let sessions = dir.root.join("sessions/2026/11/01");
+        let archived = dir.root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let parent_id = "11111111-1111-1111-1111-111111111111";
+        let write = |name: &str, rows: &[Value]| {
+            let path = sessions.join(name);
+            fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+            path
+        };
+        let parent = write(
+            &format!("rollout-2026-11-01T00-00-00-{parent_id}.jsonl"),
+            &[
+                serde_json::json!({"type": "session_meta", "payload": {"id": parent_id, "cwd": "/p", "timestamp": "2026-11-01T00:00:00Z"}}),
+                snapshot((100, 10), Some((100, 10)), "primary"),
+                snapshot((250, 30), Some((150, 20)), "primary"),
+            ],
+        );
+        let child = write(
+            "rollout-2026-11-01T01-00-00-22222222-2222-2222-2222-222222222222.jsonl",
+            &[
+                serde_json::json!({"type": "session_meta", "payload": {
+                    "id": "22222222-2222-2222-2222-222222222222", "cwd": "/p",
+                    "forked_from_id": parent_id, "timestamp": "2026-11-02T00:00:00Z"
+                }}),
+                snapshot((100, 10), Some((100, 10)), "primary"),
+                snapshot((250, 30), Some((150, 20)), "primary"),
+                snapshot((300, 33), Some((50, 3)), "primary"),
+            ],
+        );
+        let mut view = DeletedView::default();
+        let mut summary = |files: &[&PathBuf]| {
+            let files: Vec<PathBuf> = files.iter().map(|path| path.to_path_buf()).collect();
+            let set = UsageSet::load_with(&files, &dir.ledger, &mut view);
+            let summary = summarise_set(&set, files.len(), chrono_tz::UTC);
+            (summary.message_count, summary.total_tokens, summary.session_count, summary.deleted_usage.request_count)
+        };
+
+        let both = [parent.clone(), child.clone()];
+        let plain = summarise_set(&UsageSet::new(parse_rollouts(&both), Arc::default()), 2, chrono_tz::UTC);
+        assert_eq!((plain.message_count, plain.total_tokens), (3, 333));
+        assert_eq!(summary(&[&parent, &child]), (3, 333, 2, 0));
+
+        // Archived: the same thread in another place, nothing is deleted.
+        let moved = archived.join(parent.file_name().unwrap());
+        fs::rename(&parent, &moved).unwrap();
+        assert_eq!(summary(&[&moved, &child]), (3, 333, 2, 0));
+
+        // Without its parent the child must not bill the replayed history
+        // again: the ledger still has it.
+        fs::remove_file(&moved).unwrap();
+        assert_eq!(summary(&[&child]), (3, 333, 2, 2));
+        let deleted = dir.ledger.deleted_session("codex", parent_id).unwrap();
+        let deleted_parent = UsageFile::from_ledger(deleted).1;
+        let own = request_records(&child, &usage_cache::get(&child).unwrap(), Some(&deleted_parent));
+        assert_eq!(own.len(), 1);
+
+        fs::remove_file(&child).unwrap();
+        assert_eq!(summary(&[]), (3, 333, 2, 3));
+        // Once the parent's usage is cleared, the fork's copy counts again.
+        dir.ledger.forget("codex", &[archived]).unwrap();
+        assert_eq!(summary(&[]), (3, 333, 1, 3));
+    }
+
+    #[test]
     fn model_names_lose_provider_prefix_and_snapshot_dates() {
         assert_eq!(normalize_model("OpenAI/GPT-5.4-2026-03-05"), "gpt-5.4");
         assert_eq!(normalize_model("gpt-5.4-20260305"), "gpt-5.4");
@@ -2693,29 +3250,36 @@ mod tests {
     }
 
     #[test]
-    fn missing_turn_model_stays_unpriced_instead_of_using_provider_or_previous_turn() {
+    fn usage_without_a_turn_model_uses_the_nearest_known_one_but_never_the_provider() {
+        let rollout = ModelRollout::new(&[
+            serde_json::json!({"type": "session_meta", "payload": {
+                "id": "known-model", "cwd": "/project", "model_provider": "openai"
+            }}),
+            // Before the first turn_context: back-filled.
+            model_token_event(),
+            serde_json::json!({"type": "turn_context", "payload": {"model": "gpt-4o"}}),
+            model_token_event(),
+            // A turn_context without a model keeps the previous one.
+            serde_json::json!({"type": "turn_context", "payload": {"model": " "}}),
+            model_token_event(),
+        ]);
+        let records = request_records_for_file(&rollout.0, Vec::new).unwrap();
+        assert_eq!(records.len(), 3);
+        assert!(records.iter().all(|record| record.model == "gpt-4o" && record.is_priced));
+
+        // Nothing names a model: unpriced, not guessed from the provider.
         let rollout = ModelRollout::new(&[
             serde_json::json!({"type": "session_meta", "payload": {
                 "id": "unknown-model", "cwd": "/project", "model_provider": "gpt-4o"
             }}),
             model_token_event(),
-            serde_json::json!({"type": "turn_context", "payload": {"model": "gpt-4o"}}),
-            model_token_event(),
-            serde_json::json!({"type": "turn_context", "payload": {"model": " "}}),
-            model_token_event(),
         ]);
-
         let records = request_records_for_file(&rollout.0, Vec::new).unwrap();
-        assert_eq!(records.len(), 3);
-        for index in [0, 2] {
-            assert_eq!(records[index].model, "unknown");
-            assert!(!records[index].is_priced);
-            assert_eq!(records[index].cost_usd, 0.0);
-        }
-        assert_eq!(records[1].model, "gpt-4o");
+        assert_eq!(records[0].model, "unknown");
+        assert!(!records[0].is_priced);
+        assert_eq!(records[0].cost_usd, 0.0);
         let summary = stats_for_files(std::slice::from_ref(&rollout.0), chrono_tz::UTC).unwrap();
         assert_eq!(summary.unpriced_models, vec!["unknown"]);
-        assert_eq!(summary.tokens_by_model.get("unknown"), Some(&240));
     }
 
     #[test]
@@ -2913,7 +3477,7 @@ mod tests {
         ));
         write_rollout(&path, "empty", r"C:\projects\empty");
 
-        let scan = scan_session_file(&path);
+        let scan = scan_session_file(&path, ScanDepth::Full).unwrap();
 
         assert_eq!(scan.status(), SessionStatus::Empty);
         assert_eq!(scan.message_count, 0);
@@ -2948,7 +3512,7 @@ mod tests {
         )
         .unwrap();
 
-        let scan = scan_session_file(&path);
+        let scan = scan_session_file(&path, ScanDepth::Full).unwrap();
 
         assert_eq!(scan.status(), SessionStatus::Valid);
         assert_eq!(scan.message_count, 1);
@@ -3021,9 +3585,8 @@ mod tests {
         write_rollout(&added, "added", r"C:\Users\zuolan\Desktop\CCS2KEIL");
         let added_path = added.to_string_lossy().into_owned();
 
-        let (index, changed) = reconcile_file_index(cached, vec![existing, added]);
+        let index = reconcile_file_index(cached, vec![existing, added], || {});
 
-        assert!(changed);
         assert_eq!(index.len(), 2);
         assert!(index.iter().any(|entry| {
             entry.path == added_path && entry.cwd == r"C:\Users\zuolan\Desktop\CCS2KEIL"
@@ -3082,6 +3645,354 @@ mod tests {
         assert_eq!(records[0].file_path, target.to_string_lossy().into_owned());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A temporary `CODEX_HOME`-shaped directory.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("asv-codex-home-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(path.join("sessions/2026/01/02")).unwrap();
+            fs::create_dir_all(path.join(ARCHIVED_DIR)).unwrap();
+            Self(path)
+        }
+
+        fn active(&self, id: &str) -> PathBuf {
+            self.0
+                .join("sessions/2026/01/02")
+                .join(format!("rollout-2026-01-02T03-04-05-{id}.jsonl"))
+        }
+
+        fn archived(&self, id: &str) -> PathBuf {
+            let plain = self.active(id);
+            self.0.join(ARCHIVED_DIR).join(plain.file_name().unwrap())
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn jsonl(rows: &[Value]) -> String {
+        rows.iter().map(|row| format!("{row}\n")).collect()
+    }
+
+    fn compress(text: &str) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    fn zst(plain: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.zst", plain.display()))
+    }
+
+    fn meta_row(id: &str) -> Value {
+        serde_json::json!({"type": "session_meta", "timestamp": "2026-01-02T03:04:05Z", "payload": {
+            "id": id, "cwd": "/project", "source": "cli", "timestamp": "2026-01-02T03:04:05Z"
+        }})
+    }
+
+    fn text_row(role: &str, text: &str) -> Value {
+        let kind = if role == "user" { "input_text" } else { "output_text" };
+        serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": kind, "text": text}]
+        }})
+    }
+
+    fn conversation(id: &str, turns: usize) -> Vec<Value> {
+        let mut rows = vec![meta_row(id)];
+        for turn in 0..turns {
+            rows.push(text_row("user", &format!("question {turn}")));
+            rows.push(serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call", "name": "apply_patch", "call_id": format!("c{turn}"),
+                "input": "*** Begin Patch\n*** End Patch"
+            }}));
+            rows.push(serde_json::json!({"type": "response_item", "payload": {
+                "type": "custom_tool_call_output", "call_id": format!("c{turn}"),
+                "output": [{"type": "input_text", "text": "Done"}, {"type": "input_text", "text": "ok"}]
+            }}));
+            rows.push(text_row("assistant", &format!("answer {turn}")));
+        }
+        rows
+    }
+
+    fn uuids(messages: &[DisplayMessage]) -> Vec<Option<String>> {
+        messages.iter().map(|message| message.uuid.clone()).collect()
+    }
+
+    #[test]
+    fn compressed_sessions_read_like_plain_ones() {
+        let home = Home::new();
+        let text = jsonl(&conversation("same", 6));
+        let plain = home.active("same");
+        let compressed = home.active("other");
+        fs::write(&plain, &text).unwrap();
+        fs::write(zst(&compressed), compress(&text)).unwrap();
+        let compressed = zst(&compressed);
+
+        let full = parse_all_messages_uncached(&plain).unwrap();
+        assert_eq!(full.len(), 24);
+        // The tail is requested first, so it cannot borrow a full parse.
+        for page in 0..3 {
+            let expected = parse_session_messages(&plain, page, 5, true).unwrap();
+            let actual = parse_session_messages(&compressed, page, 5, true).unwrap();
+            assert_eq!((actual.total, actual.has_more), (expected.total, expected.has_more));
+            assert_eq!(uuids(&actual.messages), uuids(&expected.messages));
+        }
+        let range = parse_messages_range(&compressed, 7, 12).unwrap();
+        assert_eq!(uuids(&range.messages), uuids(&full[7..12]));
+        let first = parse_session_messages(&compressed, 1, 5, false).unwrap();
+        assert_eq!(uuids(&first.messages), uuids(&full[5..10]));
+        let navigation = parse_navigation_messages(&compressed).unwrap();
+        let ids: Vec<_> = navigation.iter().map(|message| message.uuid.clone()).collect();
+        assert_eq!(ids, uuids(&full));
+
+        let listed = file_meta_for(&compressed).unwrap();
+        assert_eq!(listed.first_prompt.as_deref(), Some("question 0"));
+        assert_eq!(listed.message_count, 12);
+        assert_eq!(listed.created, file_meta_for(&plain).unwrap().created);
+        let entry = session_entry(listed, &HashMap::new());
+        assert!(entry.compressed && !entry.archived && !entry.message_count_pending);
+        clear_message_cache_for_path(&plain);
+        clear_message_cache_for_path(&compressed);
+    }
+
+    #[test]
+    fn each_thread_is_scanned_once_in_its_best_form() {
+        let home = Home::new();
+        fs::write(home.active("a"), "").unwrap();
+        fs::write(zst(&home.active("a")), "").unwrap();
+        fs::write(zst(&home.active("b")), "").unwrap();
+        fs::write(zst(&home.archived("b")), "").unwrap();
+        fs::write(home.archived("c"), "").unwrap();
+        fs::write(home.0.join("sessions/2026/01/02/notes.jsonl"), "").unwrap();
+        fs::write(home.0.join("sessions/rollout-misplaced.jsonl"), "").unwrap();
+        let mut found = scan_rollouts(&home.0);
+        found.sort();
+        let mut expected = vec![home.active("a"), zst(&home.active("b")), home.archived("c")];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert!(is_archived_rollout(&home.archived("c")));
+        assert!(!is_archived_rollout(&home.active("a")));
+
+        // An old path leads to the form that exists now.
+        fs::remove_file(home.active("a")).unwrap();
+        assert_eq!(resolve_rollout_path(&home.active("a")), Some(zst(&home.active("a"))));
+        let forms = rollout_forms(Some(&home.0), &home.active("c"));
+        assert_eq!(forms.iter().find(|form| form.is_file()), Some(&home.archived("c")));
+    }
+
+    #[test]
+    fn a_compressed_file_replaces_its_plain_entry_in_the_index() {
+        let home = Home::new();
+        let plain = home.active("a");
+        let text = jsonl(&conversation("a", 1));
+        fs::write(&plain, &text).unwrap();
+        let mut index = vec![file_meta_for(&plain).unwrap()];
+        fs::remove_file(&plain).unwrap();
+        fs::write(zst(&plain), compress(&text)).unwrap();
+        let updates = HashMap::from([(
+            plain.file_name().unwrap().to_os_string(),
+            file_meta_for(&zst(&plain)),
+        )]);
+        let affected = splice_updates(&mut index, updates);
+        assert_eq!(index.len(), 1);
+        assert_eq!(index[0].id, "a");
+        assert_eq!(index[0].path, zst(&plain).to_string_lossy());
+        assert!(affected.contains("/project"));
+
+        // Deleting it removes the entry.
+        let gone = HashMap::from([(plain.file_name().unwrap().to_os_string(), None)]);
+        splice_updates(&mut index, gone);
+        assert!(index.is_empty());
+    }
+
+    /// Text that zstd cannot shrink, so the file exceeds the size that is
+    /// counted right away.
+    fn noise() -> String {
+        (0..20_000).map(|_| uuid::Uuid::new_v4().to_string()).collect()
+    }
+
+    #[test]
+    fn large_compressed_sessions_are_counted_later_and_never_look_empty() {
+        let home = Home::new();
+        let path = zst(&home.active("big"));
+        let mut rows = conversation("big", 3);
+        rows.push(text_row("assistant", &noise()));
+        fs::write(&path, compress(&jsonl(&rows))).unwrap();
+
+        let pending = file_meta_for(&path).unwrap();
+        assert!(pending.count_pending);
+        assert_eq!(pending.status, SessionStatus::Valid);
+        assert_eq!(pending.first_prompt.as_deref(), Some("question 0"));
+        // Pending sessions count towards their project.
+        let projects = projects_from_file_index(std::slice::from_ref(&pending));
+        assert_eq!(projects[0].session_count, 1);
+
+        let started = pending.signature;
+        let counted = count_messages(&path).unwrap();
+        let mut cache = CodexDiskCache {
+            file_index: Some(vec![pending.clone()]),
+            projects: Some(projects),
+            ..CodexDiskCache::default()
+        };
+        assert!(publish_counts(&mut cache, vec![(started, counted.clone())]));
+        let entry = &cache.file_index.as_ref().unwrap()[0];
+        assert!(!entry.count_pending);
+        assert_eq!((entry.message_count, entry.status), (7, SessionStatus::Valid));
+        assert!(cache.projects.is_none());
+
+        // The file changed after counting started: the result is dropped.
+        let newer = CodexFileMeta {
+            signature: FileSignature { modified_key: 1, len: 1 },
+            ..pending
+        };
+        cache.file_index = Some(vec![newer]);
+        assert!(!publish_counts(&mut cache, vec![(started, counted)]));
+        assert!(cache.file_index.as_ref().unwrap()[0].count_pending);
+    }
+
+    #[test]
+    fn a_counted_session_without_messages_becomes_empty() {
+        let home = Home::new();
+        let path = zst(&home.active("silent"));
+        let rows = [
+            meta_row("silent"),
+            serde_json::json!({"type": "event_msg", "payload": {"type": "info", "message": noise()}}),
+        ];
+        fs::write(&path, compress(&jsonl(&rows))).unwrap();
+        let listed = file_meta_for(&path).unwrap();
+        // The whole file was read while looking for a prompt.
+        assert!(!listed.count_pending);
+        assert_eq!(listed.status, SessionStatus::Empty);
+        assert_eq!(count_messages(&path).unwrap().status, SessionStatus::Empty);
+        assert!(ensure_rollout_is_empty(&path).is_ok());
+    }
+
+    #[test]
+    fn unreadable_sessions_are_neither_empty_nor_cleaned_up() {
+        let home = Home::new();
+        let garbage = zst(&home.active("garbage"));
+        fs::write(&garbage, "not zstd").unwrap();
+        assert!(file_meta_for(&garbage).is_none());
+        assert!(ensure_rollout_is_empty(&garbage).is_err());
+
+        // Breaks off after the header: no message was seen, but it may have some.
+        let torn = zst(&home.active("torn"));
+        let mut bytes = compress(&jsonl(&[meta_row("torn")]));
+        let rest = compress(&jsonl(&conversation("torn", 2)[1..]));
+        bytes.extend_from_slice(&rest[..rest.len() / 2]);
+        fs::write(&torn, bytes).unwrap();
+        assert_eq!(file_meta_for(&torn).unwrap().status, SessionStatus::Valid);
+        assert!(ensure_rollout_is_empty(&torn).is_err());
+
+        // An explicit delete takes every session, counted or not.
+        let sessions = vec![SessionIndexEntry {
+            session_id: "torn".to_string(),
+            file_path: torn.to_string_lossy().into_owned(),
+            message_count_pending: true,
+            ..SessionIndexEntry::default()
+        }];
+        assert_eq!(recyclable_sessions(sessions), vec![(vec![torn], "torn".to_string())]);
+
+        // Deleting one form must not bring the hidden other one back.
+        let plain = home.active("twice");
+        fs::write(&plain, jsonl(&conversation("twice", 1))).unwrap();
+        let compressed = zst(&plain);
+        fs::write(&compressed, compress(&jsonl(&conversation("twice", 1)))).unwrap();
+        assert_eq!(
+            existing_forms_in(Some(&home.0), &plain),
+            vec![plain.clone(), compressed.clone()]
+        );
+        assert_eq!(existing_forms_in(Some(&home.0), &compressed), vec![compressed, plain]);
+
+        let valid = home.active("valid");
+        fs::write(&valid, jsonl(&conversation("valid", 1))).unwrap();
+        assert!(ensure_rollout_is_empty(&valid).unwrap_err().contains("包含消息"));
+    }
+
+    #[test]
+    fn tool_rows_agree_across_every_reader() {
+        let item = |payload: Value| serde_json::json!({"type": "response_item", "payload": payload});
+        let patch = "*** Begin Patch\n*** Add File: a.txt\n*** End Patch";
+        let rows = [
+            meta_row("tools"),
+            text_row("user", "go"),
+            item(serde_json::json!({"type": "custom_tool_call", "name": "apply_patch", "call_id": "1", "input": patch})),
+            item(serde_json::json!({"type": "custom_tool_call_output", "call_id": "1", "output": "Success"})),
+            item(serde_json::json!({"type": "local_shell_call", "call_id": "2", "action": {"type": "exec", "command": ["ls"]}})),
+            item(serde_json::json!({"type": "web_search_call", "status": "completed", "action": {"type": "search", "query": "rust"}})),
+            item(serde_json::json!({"type": "image_generation_call", "revised_prompt": "a cat", "result": "AAAA"})),
+            item(serde_json::json!({"type": "additional_tools", "tools": []})),
+        ];
+        let home = Home::new();
+        let path = home.active("tools");
+        fs::write(&path, jsonl(&rows)).unwrap();
+
+        let full = parse_all_messages_uncached(&path).unwrap();
+        let blocks: Vec<&DisplayContentBlock> = full.iter().map(|message| &message.content[0]).collect();
+        assert_eq!(full.len(), 6);
+        assert!(matches!(blocks[1], DisplayContentBlock::FunctionCall { name, arguments, call_id }
+            if name == "apply_patch" && arguments == patch && call_id == "1"));
+        assert!(matches!(blocks[2], DisplayContentBlock::FunctionCallOutput { output, .. } if output == "Success"));
+        assert!(matches!(blocks[3], DisplayContentBlock::FunctionCall { name, .. } if name == "local_shell"));
+        assert!(matches!(blocks[4], DisplayContentBlock::FunctionCall { name, arguments, .. }
+            if name == "web_search" && arguments.contains("rust")));
+        assert!(matches!(blocks[5], DisplayContentBlock::FunctionCall { arguments, .. } if arguments == "a cat"));
+
+        let tail = parse_session_messages(&path, 0, 2, true).unwrap();
+        assert_eq!(tail.total, full.len());
+        assert_eq!(uuids(&tail.messages), uuids(&full[4..]));
+        let navigation = parse_navigation_messages(&path).unwrap();
+        assert_eq!(navigation.len(), full.len());
+        for (short, long) in navigation.iter().zip(&full) {
+            assert_eq!((&short.uuid, &short.role), (&long.uuid, &long.role));
+        }
+
+        // A session that only ran custom tools is not empty.
+        fs::write(&path, jsonl(&[rows[0].clone(), rows[2].clone()])).unwrap();
+        let scan = scan_session_file(&path, ScanDepth::Full).unwrap();
+        assert_eq!((scan.status(), scan.message_count), (SessionStatus::Valid, 0));
+        clear_message_cache_for_path(&path);
+    }
+
+    #[test]
+    fn images_are_placeholders_until_they_are_requested() {
+        let url = "data:image/png;base64,QUJD";
+        let rows = [
+            meta_row("images"),
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": url},
+                {"type": "input_image", "image_url": "https://example.com/a.png"}
+            ]}}),
+            serde_json::json!({"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "1",
+                "output": [{"type": "input_text", "text": "shot"}, {"type": "input_image", "image_url": url}]}}),
+        ];
+        let home = Home::new();
+        let path = zst(&home.active("images"));
+        fs::write(&path, compress(&jsonl(&rows))).unwrap();
+        let messages = parse_all_messages_uncached(&path).unwrap();
+        let image_ref = |block: &DisplayContentBlock| match block {
+            DisplayContentBlock::Image { image_ref, .. } => image_ref.clone(),
+            other => panic!("expected an image, got {other:?}"),
+        };
+        let user = &messages[0].content;
+        assert_eq!(user.len(), 3);
+        let loaded = load_image(&path, &image_ref(&user[1]).unwrap()).unwrap();
+        assert_eq!((loaded.media_type.as_str(), loaded.data_base64.as_str()), ("image/png", "QUJD"));
+        // Remote images are never fetched.
+        assert_eq!(image_ref(&user[2]), None);
+
+        let tool = &messages[1].content;
+        assert!(matches!(&tool[0], DisplayContentBlock::FunctionCallOutput { output, .. } if output == "shot"));
+        assert!(load_image(&path, &image_ref(&tool[1]).unwrap()).is_ok());
+
+        for bad in ["", "1", "1:content", "1:content:9", "0:content:0", "1:cwd:0", "1:content:1:2", "99:output:0"] {
+            assert!(load_image(&path, bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

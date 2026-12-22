@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -13,9 +13,12 @@ use crate::models::session::{
 };
 use crate::parser::jsonl as claude_parser;
 use crate::parser::path_encoder::{
-    decode_project_path_validated, get_projects_dir, short_name_from_path,
+    decode_project_path_validated, encode_project_path, get_claude_config_json_path,
+    get_projects_dir, short_name_from_path,
 };
-use crate::scan_progress::{self, Phase};
+use crate::paths::resolve_claude_project_dir;
+use crate::persistence::{self, StateLock};
+use crate::scan_progress::{self, Phase, ScanToken};
 use crate::state::{clear_message_cache, clear_message_cache_for_path, FileSignature};
 
 use super::common::system_time_rfc3339;
@@ -35,6 +38,8 @@ pub struct DeleteResult {
     pub sessions_deleted: usize,
     pub config_cleaned: bool,
     pub bookmarks_removed: usize,
+    /// Extra clean-up steps that failed although the project was deleted.
+    pub cleanup_warnings: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -45,7 +50,9 @@ struct ProjectMeta {
 
 // v4: persist a cheap file signature for every project. Startup stats the
 // tree and only drops projects changed while the viewer was not running.
-const CACHE_VERSION: u32 = 4;
+// v5: activity times come from the session files, and subagent transcripts
+// are never listed as sessions.
+const CACHE_VERSION: u32 = 5;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
@@ -79,6 +86,90 @@ struct ProjectSignature {
     project_meta: Option<FileSignature>,
 }
 
+impl ProjectSignature {
+    /// Whether a session list built from `other` is still current. The
+    /// project alias is not part of that list.
+    fn same_sessions(&self, other: &Self) -> bool {
+        self.jsonl_files == other.jsonl_files && self.sessions_index == other.sessions_index
+    }
+
+    /// Modification time of the most recently written session file.
+    fn latest_session_time(&self) -> Option<String> {
+        let latest = self.jsonl_files.values().map(|file| file.modified_key).max()?;
+        chrono::DateTime::from_timestamp((latest / 1_000_000_000) as i64, 0)
+            .map(|time| time.to_rfc3339())
+    }
+}
+
+/// The caches plus what is needed to discard scans that an invalidation
+/// overtook: a scan notes `revision` when it starts, and its result for a
+/// project is dropped when that project was invalidated in the meantime.
+#[derive(Default)]
+struct CacheState {
+    file: ClaudeCacheFile,
+    revision: u64,
+    all_changed_at: u64,
+    project_changed_at: HashMap<String, u64>,
+}
+
+impl CacheState {
+    /// Forget everything.
+    fn reset(&mut self) {
+        self.revision += 1;
+        self.all_changed_at = self.revision;
+        self.project_changed_at.clear();
+        self.file = ClaudeCacheFile::default();
+    }
+
+    /// Reject running scans of this project and drop the project list. The
+    /// project's session list stays until it is replaced or removed.
+    fn mark_project_changed(&mut self, project_id: &str) {
+        self.revision += 1;
+        self.project_changed_at
+            .insert(project_id.to_string(), self.revision);
+        self.file.projects = None;
+    }
+
+    /// Drop only the project list (e.g. an alias changed).
+    fn mark_project_list_changed(&mut self) {
+        self.revision += 1;
+        self.file.projects = None;
+    }
+
+    fn unchanged_since(&self, project_id: &str, revision: u64) -> bool {
+        self.all_changed_at <= revision
+            && self
+                .project_changed_at
+                .get(project_id)
+                .is_none_or(|changed_at| *changed_at <= revision)
+    }
+
+    fn store_sessions(&mut self, project_id: &str, revision: u64, sessions: CachedSessions) {
+        if self.unchanged_since(project_id, revision) {
+            self.file
+                .sessions_by_project
+                .insert(project_id.to_string(), sessions);
+        }
+    }
+
+    fn store_scan(&mut self, revision: u64, scan: ProjectScan) {
+        for (project_id, sessions) in scan.rescanned {
+            self.store_sessions(&project_id, revision, sessions);
+        }
+        // The list covers every project, so any change since makes it stale.
+        // It is cheap to build again from the session lists stored above.
+        if self.revision == revision {
+            self.file
+                .sessions_by_project
+                .retain(|project_id, _| scan.signatures.contains_key(project_id));
+            self.file.projects = Some(CachedProjects {
+                entries: scan.projects,
+                signatures: scan.signatures,
+            });
+        }
+    }
+}
+
 fn cache_path() -> Option<PathBuf> {
     crate::app_dir::cache_file("claude-list-cache.json")
 }
@@ -94,10 +185,10 @@ fn project_signature(project_dir: &Path) -> Option<ProjectSignature> {
         if !path.is_file() || path.extension().map(|ext| ext != "jsonl").unwrap_or(true) {
             continue;
         }
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        jsonl_files.insert(name.to_string_lossy().into_owned(), file_signature(&path)?);
+        // A file deleted since `read_dir` is simply not part of the project.
+        if let (Some(name), Some(signature)) = (path.file_name(), file_signature(&path)) {
+            jsonl_files.insert(name.to_string_lossy().into_owned(), signature);
+        }
     }
 
     Some(ProjectSignature {
@@ -138,7 +229,11 @@ fn reconcile_cache_with_signatures(
     let session_count = cache.sessions_by_project.len();
     cache
         .sessions_by_project
-        .retain(|project_id, cached| current.get(project_id) == Some(&cached.signature));
+        .retain(|project_id, cached| {
+            current
+                .get(project_id)
+                .is_some_and(|signature| signature.same_sessions(&cached.signature))
+        });
     let sessions_changed = session_count != cache.sessions_by_project.len();
 
     (cache, projects_changed || sessions_changed)
@@ -158,195 +253,199 @@ fn read_cache_from_disk() -> ClaudeCacheFile {
         .unwrap_or_default();
     let (cache, changed) = reconcile_cache_with_signatures(cache, &current);
     if changed {
-        save_cache(&cache);
+        write_cache(&cache);
     }
     cache
 }
 
-fn cache_state() -> &'static Mutex<ClaudeCacheFile> {
-    static CACHE_STATE: OnceLock<Mutex<ClaudeCacheFile>> = OnceLock::new();
-    CACHE_STATE.get_or_init(|| Mutex::new(read_cache_from_disk()))
+fn cache_state() -> &'static Mutex<CacheState> {
+    static CACHE_STATE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+    CACHE_STATE.get_or_init(|| {
+        Mutex::new(CacheState {
+            file: read_cache_from_disk(),
+            ..Default::default()
+        })
+    })
 }
 
-fn load_cache() -> ClaudeCacheFile {
-    cache_state().lock().clone()
-}
-
-fn save_cache(cache: &ClaudeCacheFile) {
+fn write_cache(cache: &ClaudeCacheFile) {
     if let Some(path) = cache_path() {
         let _ = crate::app_dir::write_json_cache(&path, cache);
     }
 }
 
+/// Save the current state. The snapshot is taken while holding the save
+/// lock, so the last write always carries the latest state and never brings
+/// back something that was invalidated during an earlier write.
+fn persist_cache() {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _saving = SAVE_LOCK.lock();
+    let mut snapshot = cache_state().lock().file.clone();
+    if snapshot.projects.is_none() && snapshot.sessions_by_project.is_empty() {
+        if let Some(path) = cache_path() {
+            let _ = fs::remove_file(path);
+        }
+        return;
+    }
+    snapshot.version = CACHE_VERSION;
+    write_cache(&snapshot);
+}
+
 fn cached_projects() -> Option<Vec<ProjectEntry>> {
     cache_state()
         .lock()
+        .file
         .projects
         .as_ref()
         .map(|projects| projects.entries.clone())
 }
 
-fn store_projects_cache(entries: &[ProjectEntry]) {
-    let signatures = get_projects_dir()
-        .filter(|dir| dir.exists())
-        .map(|dir| collect_project_signatures(&dir))
-        .unwrap_or_default();
-    let cache = {
-        let mut cache = cache_state().lock();
-        cache.version = CACHE_VERSION;
-        cache.projects = Some(CachedProjects {
-            entries: entries.to_vec(),
-            signatures,
-        });
-        cache.clone()
-    };
-    save_cache(&cache);
-}
-
 fn cached_sessions(project_id: &str) -> Option<Vec<SessionIndexEntry>> {
     cache_state()
         .lock()
+        .file
         .sessions_by_project
         .get(project_id)
         .map(|sessions| sessions.entries.clone())
 }
 
-fn store_sessions_cache(project_id: &str, entries: &[SessionIndexEntry]) {
-    let signature = get_projects_dir()
-        .and_then(|dir| project_signature(&dir.join(project_id)))
-        .unwrap_or_default();
-    let cache = {
-        let mut cache = cache_state().lock();
-        cache.version = CACHE_VERSION;
-        cache.sessions_by_project.insert(
-            project_id.to_string(),
-            CachedSessions {
-                entries: entries.to_vec(),
-                signature,
-            },
-        );
-        cache.clone()
-    };
-    save_cache(&cache);
-}
-
 pub fn invalidate_cache() {
-    *cache_state().lock() = ClaudeCacheFile::default();
+    cache_state().lock().reset();
     clear_message_cache();
-    if let Some(path) = cache_path() {
-        let _ = fs::remove_file(path);
-    }
+    persist_cache();
 }
 
-/// Surgically invalidate the cache for a single project (`project_id` is the
-/// encoded directory name under `~/.claude/projects/`).
-///
-/// Unlike [`invalidate_cache`], this keeps every *other* project's cached
-/// `session_count` intact, so the next `get_projects` re-aggregation reuses
-/// them (see `scan_projects_from_disk`) and only deep-scans the one changed
-/// project. This is what keeps app startup fast for active users — touching
-/// one session file no longer forces a full re-scan of every project.
-///
-/// The `projects` list is dropped (forcing a cheap re-aggregation pass: one
-/// `read_dir` + index/metadata read per project, no per-session-file scan for
-/// unchanged projects), and only the changed project's session list is dropped.
+/// Drop one project's session list (`project_id` is the encoded directory
+/// name under the projects directory) and the project list, keeping every
+/// *other* project's sessions: the next `get_projects` reuses them and only
+/// reads the changed project.
 pub fn invalidate_project(project_id: &str) {
-    let cache = {
-        let mut cache = cache_state().lock();
-        cache.sessions_by_project.remove(project_id);
-        cache.projects = None;
-        cache.clone()
-    };
-    save_cache(&cache);
+    drop_project_sessions(project_id);
+    persist_cache();
 }
 
-/// Map a changed path to its encoded project id (the first directory component
-/// under `~/.claude/projects/`). `None` if the path isn't under `projects_dir`.
-fn project_id_from_path(path: &Path, projects_dir: &Path) -> Option<String> {
-    let rel = path.strip_prefix(projects_dir).ok()?;
-    match rel.components().next()? {
-        Component::Normal(name) => name.to_str().map(|s| s.to_string()),
+fn drop_project_sessions(project_id: &str) {
+    let mut state = cache_state().lock();
+    state.mark_project_changed(project_id);
+    state.file.sessions_by_project.remove(project_id);
+}
+
+/// What a changed path means for the caches.
+#[derive(Debug, PartialEq, Eq)]
+enum PathChange {
+    /// The projects directory itself, or a path outside it.
+    Everything,
+    /// The project directory or its `sessions-index.json`.
+    Project(String),
+    /// A session file: a `.jsonl` directly in the project directory.
+    Session(String),
+    /// The project's alias.
+    ProjectList,
+    /// Anything else, notably everything in subdirectories: subagent
+    /// transcripts (`<session>/subagents/agent-*.jsonl`), tool results and
+    /// `memory/` are not sessions.
+    Nothing,
+}
+
+/// `roots` are the spellings of the projects directory a path may start with
+/// (as configured and canonical).
+fn classify_change(path: &Path, roots: &[PathBuf]) -> PathChange {
+    let Some(relative) = roots.iter().find_map(|root| path.strip_prefix(root).ok()) else {
+        return PathChange::Everything;
+    };
+    let mut names = relative.components().map(|component| match component {
+        Component::Normal(name) => name.to_str(),
         _ => None,
+    });
+    let project_id = match names.next() {
+        Some(Some(name)) => name.to_string(),
+        _ => return PathChange::Everything,
+    };
+    match (names.next(), names.next()) {
+        (None, _) => PathChange::Project(project_id),
+        (Some(Some(name)), None) => {
+            if name.ends_with(".jsonl") {
+                PathChange::Session(project_id)
+            } else if name == "sessions-index.json" {
+                PathChange::Project(project_id)
+            } else if name == ".project-meta.json" {
+                PathChange::ProjectList
+            } else {
+                PathChange::Nothing
+            }
+        }
+        _ => PathChange::Nothing,
     }
 }
 
-/// Incrementally update the cache for a set of changed paths (called by the fs
-/// watcher). When all of a project's changed paths are `.jsonl` files and that
-/// project's session list is already cached, only those files are re-scanned
-/// and spliced into the cached list — so appending a message to one session no
-/// longer forces a re-scan of every session file in the project. Anything that
-/// can't be handled surgically (a `sessions-index.json` change, an unmapped
-/// path, or a cold project) falls back to the existing project- / full-level
-/// invalidation.
+/// Incrementally update the cache for a set of changed paths (called by the
+/// fs watcher and after a single session changed). Only session files whose
+/// signature differs are read again, so appending a message to one session
+/// does not re-scan the others.
 pub fn invalidate_paths(changed: &[PathBuf]) {
-    let projects_dir = match get_projects_dir() {
-        Some(dir) => dir,
-        None => {
-            invalidate_cache();
-            return;
-        }
+    let Some(projects_dir) = get_projects_dir() else {
+        invalidate_cache();
+        return;
     };
+    let mut roots = vec![projects_dir.clone()];
+    roots.extend(projects_dir.canonicalize());
 
-    let mut by_project: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut dropped: BTreeSet<String> = BTreeSet::new();
+    let mut updated: BTreeSet<String> = BTreeSet::new();
+    let mut list_changed = false;
     for path in changed {
-        if path.extension().map(|e| e == "jsonl").unwrap_or(false) {
+        if path.extension().is_some_and(|ext| ext == "jsonl") {
             clear_message_cache_for_path(path);
         }
-        match project_id_from_path(path, &projects_dir) {
-            Some(pid) => by_project.entry(pid).or_default().push(path.clone()),
-            // Unmappable path (e.g. the projects dir itself) → be safe.
-            None => {
+        match classify_change(path, &roots) {
+            PathChange::Everything => {
                 invalidate_cache();
                 return;
             }
+            PathChange::Project(project_id) => {
+                dropped.insert(project_id);
+            }
+            PathChange::Session(project_id) => {
+                updated.insert(project_id);
+            }
+            PathChange::ProjectList => list_changed = true,
+            PathChange::Nothing => {}
         }
     }
-
-    let mut touched = false;
-    for (pid, paths) in by_project {
-        let all_jsonl = paths
-            .iter()
-            .all(|p| p.extension().map(|e| e == "jsonl").unwrap_or(false));
-
-        match (all_jsonl, cached_sessions(&pid)) {
-            (true, Some(mut entries)) => {
-                let project_dir = projects_dir.join(&pid);
-                for p in &paths {
-                    let Some(sid) = p.file_stem().and_then(|s| s.to_str()).map(String::from) else {
-                        continue;
-                    };
-                    // Replace (or drop) the entry for this file; re-scan if it
-                    // still exists.
-                    entries.retain(|e| e.session_id != sid);
-                    if let Some(updated) = scan_single_session_file(p.clone()) {
-                        entries.push(updated);
-                    }
-                }
-                // Re-apply sessions-index.json metadata + re-sort, matching a
-                // full refresh — but without touching unchanged files.
-                enrich_with_index(&project_dir, &mut entries);
-                entries.sort_by(|a, b| b.modified.cmp(&a.modified));
-                store_sessions_cache(&pid, &entries);
-                touched = true;
-            }
-            _ => {
-                // Non-jsonl change (e.g. sessions-index.json) or no warm cache:
-                // drop just this project.
-                invalidate_project(&pid);
-                touched = true;
-            }
-        }
+    if dropped.is_empty() && updated.is_empty() && !list_changed {
+        return;
     }
 
-    if touched {
-        // Project session counts / last_modified may have shifted; force a
-        // cheap re-aggregation (reuses the still-warm per-project caches).
-        let snapshot = {
-            let mut cache = cache_state().lock();
-            cache.projects = None;
-            cache.clone()
-        };
-        save_cache(&snapshot);
+    if list_changed {
+        cache_state().lock().mark_project_list_changed();
+    }
+    for project_id in &dropped {
+        drop_project_sessions(project_id);
+    }
+    for project_id in updated.difference(&dropped) {
+        update_project_sessions(project_id, &projects_dir.join(project_id));
+    }
+    persist_cache();
+}
+
+/// Bring an already cached session list up to date; a project that is not
+/// cached is read when it is next listed.
+fn update_project_sessions(project_id: &str, project_dir: &Path) {
+    let (revision, cached) = {
+        let mut state = cache_state().lock();
+        state.mark_project_changed(project_id);
+        let cached = state.file.sessions_by_project.get(project_id).cloned();
+        (state.revision, cached)
+    };
+    let Some(cached) = cached else { return };
+    match project_signature(project_dir) {
+        Some(signature) => {
+            let sessions = load_sessions(project_dir, signature, Some(&cached), None);
+            cache_state()
+                .lock()
+                .store_sessions(project_id, revision, sessions);
+        }
+        None => drop_project_sessions(project_id),
     }
 }
 
@@ -366,33 +465,10 @@ fn read_sessions_index(project_dir: &Path) -> Option<SessionsIndex> {
         .and_then(|content| serde_json::from_str::<SessionsIndex>(&content).ok())
 }
 
-/// 读取项目别名。文件不存在或 alias 字段缺失时返回 Ok(None)，不报错。
-/// 使用 canonicalize + starts_with 防止路径遍历。
-pub fn get_project_alias(project_id: &str) -> Result<Option<String>, String> {
-    let projects_dir =
-        get_projects_dir().ok_or_else(|| "Cannot find Claude projects directory".to_string())?;
-    let project_dir = projects_dir.join(project_id);
-    if !project_dir.exists() {
-        return Ok(None);
-    }
-    // 防止路径遍历：规范化后验证仍在 projects_dir 内
-    let canonical_dir = project_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve project path: {}", e))?;
-    let canonical_base = projects_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve projects directory: {}", e))?;
-    if !canonical_dir.starts_with(&canonical_base) {
-        return Ok(None); // 路径逃逸，静默返回无别名
-    }
-    let meta_path = canonical_dir.join(".project-meta.json");
-    if !meta_path.exists() {
-        return Ok(None);
-    }
-    let content = fs::read_to_string(&meta_path)
-        .map_err(|e| format!("Failed to read project meta: {}", e))?;
-    let meta: ProjectMeta = serde_json::from_str(&content).unwrap_or_default();
-    Ok(meta.alias)
+/// 读取项目别名（`.project-meta.json`）。文件不存在或无法解析时视为无别名。
+fn read_project_alias(project_dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(project_dir.join(".project-meta.json")).ok()?;
+    serde_json::from_str::<ProjectMeta>(&content).ok()?.alias
 }
 
 /// 写入别名。
@@ -400,164 +476,165 @@ pub fn get_project_alias(project_id: &str) -> Result<Option<String>, String> {
 /// - alias 为 Some(s)：写入 / 更新 .project-meta.json 中的 alias 字段
 /// - alias 为 None：删除 alias 字段；若文件其余字段为空（{}）则删除文件
 ///
-/// 使用 canonicalize + starts_with 防止路径遍历。
+/// 已有文件损坏时报错，不覆盖。
 pub fn set_project_alias(project_id: &str, alias: Option<String>) -> Result<(), String> {
-    let projects_dir =
-        get_projects_dir().ok_or_else(|| "Cannot find Claude projects directory".to_string())?;
-    let project_dir = projects_dir.join(project_id);
+    let meta_path = resolve_claude_project_dir(project_id)?.join(".project-meta.json");
+    let lock = StateLock::acquire()?;
+    let mut raw: serde_json::Map<String, serde_json::Value> = persistence::read_json(&meta_path)?;
 
-    if !project_dir.exists() {
-        return Err(format!("Project not found: {}", project_id));
-    }
-    let canonical_dir = project_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve project path: {}", e))?;
-    let canonical_base = projects_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve projects directory: {}", e))?;
-    if !canonical_dir.starts_with(&canonical_base) {
-        return Err(format!("Invalid project id: {}", project_id));
-    }
-
-    let meta_path = canonical_dir.join(".project-meta.json");
-
-    let mut raw: serde_json::Map<String, serde_json::Value> = if meta_path.exists() {
-        let content = fs::read_to_string(&meta_path)
-            .map_err(|e| format!("Failed to read project meta: {}", e))?;
-        serde_json::from_str(&content).unwrap_or_default()
-    } else {
-        serde_json::Map::new()
-    };
-
-    match alias {
-        Some(a) => {
-            let a = a.trim().to_string();
-            if a.is_empty() {
-                raw.remove("alias");
-            } else {
-                raw.insert("alias".to_string(), serde_json::Value::String(a));
-            }
+    match alias.map(|alias| alias.trim().to_string()).filter(|alias| !alias.is_empty()) {
+        Some(alias) => {
+            raw.insert("alias".to_string(), serde_json::Value::String(alias));
         }
         None => {
             raw.remove("alias");
         }
     }
 
-    if raw.is_empty() {
-        if meta_path.exists() {
-            fs::remove_file(&meta_path)
-                .map_err(|e| format!("Failed to remove project meta: {}", e))?;
-        }
-    } else {
-        let json = serde_json::to_string(&raw)
-            .map_err(|e| format!("Failed to serialize project meta: {}", e))?;
-        let tmp_path = meta_path.with_extension("json.tmp");
-        fs::write(&tmp_path, json)
-            .map_err(|e| format!("Failed to write project meta tmp: {}", e))?;
-        fs::rename(&tmp_path, &meta_path)
-            .map_err(|e| format!("Failed to rename project meta: {}", e))?;
+    if !raw.is_empty() {
+        lock.write_json(&meta_path, &raw)?;
+    } else if meta_path.exists() {
+        fs::remove_file(&meta_path).map_err(|e| format!("Failed to remove project meta: {}", e))?;
     }
+    drop(lock);
 
-    invalidate_cache();
+    cache_state().lock().mark_project_list_changed();
+    persist_cache();
     Ok(())
 }
 
-fn scan_projects_from_disk(projects_dir: &Path) -> Result<Vec<ProjectEntry>, String> {
+/// Result of reading the whole projects directory.
+struct ProjectScan {
+    projects: Vec<ProjectEntry>,
+    /// Every directory's signature, including those without sessions.
+    signatures: HashMap<String, ProjectSignature>,
+    /// Session lists that were not cached or no longer current.
+    rescanned: Vec<(String, CachedSessions)>,
+}
+
+struct ScannedProject {
+    id: String,
+    signature: ProjectSignature,
+    project: Option<ProjectEntry>,
+    rescanned: Option<CachedSessions>,
+}
+
+fn scan_project(
+    project_dir: &Path,
+    cached: &HashMap<String, CachedSessions>,
+) -> Option<ScannedProject> {
+    let id = project_dir.file_name()?.to_str()?.to_string();
+    // Taken before reading: a file written meanwhile differs from it and is
+    // read again next time.
+    let signature = project_signature(project_dir)?;
+    let previous = cached.get(&id);
+    let current = previous.filter(|sessions| sessions.signature.same_sessions(&signature));
+    let rescanned = match current {
+        Some(_) => None,
+        None => Some(load_sessions(project_dir, signature.clone(), previous, None)),
+    };
+    let session_count = rescanned
+        .as_ref()
+        .or(current)
+        .map(|sessions| {
+            sessions
+                .entries
+                .iter()
+                .filter(|entry| entry.status == SessionStatus::Valid)
+                .count()
+        })
+        .unwrap_or(0);
+
+    let project = (session_count > 0).then(|| {
+        let (display_path, path_exists) = read_sessions_index(project_dir)
+            .as_ref()
+            .and_then(project_path_from_index)
+            .map(|path| {
+                let exists = Path::new(&path).exists();
+                (path, exists)
+            })
+            .unwrap_or_else(|| {
+                let decoded = decode_project_path_validated(&id);
+                (decoded.display_path, decoded.path_exists)
+            });
+        ProjectEntry {
+            source: "claude".to_string(),
+            id: id.clone(),
+            short_name: short_name_from_path(&display_path),
+            display_path,
+            session_count,
+            last_modified: signature.latest_session_time(),
+            model_provider: None,
+            alias: read_project_alias(project_dir),
+            path_exists,
+            is_virtual: false,
+            worktree_of: None,
+            worktree_name: None,
+        }
+    });
+    Some(ScannedProject {
+        id,
+        signature,
+        project,
+        rescanned,
+    })
+}
+
+/// Read every project, reusing the session lists in `cached` that still match
+/// the files on disk. Projects are read in parallel; nothing is stored here.
+fn scan_projects_from_disk(
+    projects_dir: &Path,
+    cached: &HashMap<String, CachedSessions>,
+) -> Result<ProjectScan, String> {
+    let mut scan = ProjectScan {
+        projects: Vec::new(),
+        signatures: HashMap::new(),
+        rescanned: Vec::new(),
+    };
     if !projects_dir.exists() {
-        return Ok(Vec::new());
+        return Ok(scan);
     }
 
-    let cache = std::sync::Arc::new(load_cache());
-
-    // Collect all project directory entries first (fast, sequential)
-    let dir_entries: Vec<PathBuf> = fs::read_dir(projects_dir)
+    let project_dirs: Vec<PathBuf> = fs::read_dir(projects_dir)
         .map_err(|e| format!("Failed to read projects dir: {}", e))?
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
 
-    // Parallel processing: read index.json + count files for each project dir
-    let progress = scan_progress::begin(Phase::Projects, dir_entries.len() as u64);
-    let mut projects: Vec<ProjectEntry> = dir_entries
+    let progress = scan_progress::begin(Phase::Projects, project_dirs.len() as u64);
+    let scanned: Vec<ScannedProject> = project_dirs
         .into_par_iter()
-        .filter_map(|path| {
-            let result = (|| {
-                let encoded_name = path.file_name().and_then(|n| n.to_str())?.to_string();
-
-                let parsed_index = read_sessions_index(&path);
-
-                let (display_path, path_exists) = parsed_index
-                    .as_ref()
-                    .and_then(project_path_from_index)
-                    .map(|p| {
-                        let exists = std::path::Path::new(&p).exists();
-                        (p, exists)
-                    })
-                    .unwrap_or_else(|| {
-                        let decoded = decode_project_path_validated(&encoded_name);
-                        (decoded.display_path, decoded.path_exists)
-                    });
-                let short_name = short_name_from_path(&display_path);
-
-                let fast_count = count_jsonl_files_fast(&path);
-                if fast_count == 0 {
-                    return None;
-                }
-
-                let session_count = cache
-                    .sessions_by_project
-                    .get(&encoded_name)
-                    .map(|cached| {
-                        cached
-                            .entries
-                            .iter()
-                            .filter(|entry| entry.status == SessionStatus::Valid)
-                            .count()
-                    })
-                    .unwrap_or_else(|| count_valid_jsonl_files(&path));
-                if session_count == 0 {
-                    return None;
-                }
-
-                let last_modified = fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .map(|t| {
-                        let duration = t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                        chrono::DateTime::from_timestamp(duration.as_secs() as i64, 0)
-                            .map(|dt| dt.to_rfc3339())
-                            .unwrap_or_default()
-                    });
-
-                let alias = get_project_alias(&encoded_name).unwrap_or(None);
-                Some(ProjectEntry {
-                    source: "claude".to_string(),
-                    id: encoded_name,
-                    display_path,
-                    short_name,
-                    session_count,
-                    last_modified,
-                    model_provider: None,
-                    alias,
-                    path_exists,
-                    is_virtual: false,
-                })
-            })();
+        .filter_map(|project_dir| {
+            let result = scan_project(&project_dir, cached);
             scan_progress::inc(progress);
             result
         })
         .collect();
     scan_progress::finish(progress);
 
-    projects.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
-    Ok(projects)
+    for item in scanned {
+        scan.projects.extend(item.project);
+        if let Some(sessions) = item.rescanned {
+            scan.rescanned.push((item.id.clone(), sessions));
+        }
+        scan.signatures.insert(item.id, item.signature);
+    }
+    scan.projects
+        .sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    Ok(scan)
 }
 
 pub fn refresh_projects_cache() -> Result<Vec<ProjectEntry>, String> {
     let projects_dir = get_projects_dir().ok_or("Could not find Claude projects directory")?;
-    let projects = scan_projects_from_disk(&projects_dir)?;
-    store_projects_cache(&projects);
+    let (revision, cached) = {
+        let state = cache_state().lock();
+        (state.revision, state.file.sessions_by_project.clone())
+    };
+    let scan = scan_projects_from_disk(&projects_dir, &cached)?;
+    let projects = scan.projects.clone();
+    cache_state().lock().store_scan(revision, scan);
+    persist_cache();
     Ok(projects)
 }
 
@@ -580,22 +657,29 @@ pub fn get_projects() -> Result<Vec<ProjectEntry>, String> {
 /// 这样把过去 SessionsPage 同时打两个 RPC（getSessions + getInvalidSessions）
 /// 合并成一个 RPC，IO 减半，**避免冷缓存下两个调用各自启动一次完整扫描**。
 pub fn refresh_sessions_cache(encoded_name: &str) -> Result<Vec<SessionIndexEntry>, String> {
-    let projects_dir = get_projects_dir().ok_or("Could not find Claude projects directory")?;
-    let project_dir = projects_dir.join(encoded_name);
+    resolve_claude_project_dir(encoded_name)?;
+    // Listed paths keep the configured spelling, not the canonical one.
+    let project_dir = get_projects_dir()
+        .ok_or("Could not find Claude projects directory")?
+        .join(encoded_name);
 
-    if !project_dir.exists() {
-        return Err(format!("Project directory not found: {}", encoded_name));
-    }
+    let (revision, cached) = {
+        let state = cache_state().lock();
+        let cached = state.file.sessions_by_project.get(encoded_name).cloned();
+        (state.revision, cached)
+    };
+    let signature = project_signature(&project_dir)
+        .ok_or_else(|| format!("Project directory not found: {}", encoded_name))?;
+    let progress = scan_progress::begin(Phase::Sessions, signature.jsonl_files.len() as u64);
+    let sessions = load_sessions(&project_dir, signature, cached.as_ref(), Some(progress));
+    scan_progress::finish(progress);
 
-    // 并行扫描全部 .jsonl，按 SessionStatus 分类返回。
-    let mut all_sessions = scan_project_dir_all(&project_dir);
-
-    // index 元数据补充（可选，失败时静默跳过）
-    enrich_with_index(&project_dir, &mut all_sessions);
-
-    all_sessions.sort_by(|a, b| b.modified.cmp(&a.modified));
-    store_sessions_cache(encoded_name, &all_sessions);
-    Ok(all_sessions)
+    let entries = sessions.entries.clone();
+    cache_state()
+        .lock()
+        .store_sessions(encoded_name, revision, sessions);
+    persist_cache();
+    Ok(entries)
 }
 
 /// 返回项目的全部会话（Valid + Empty + Corrupt 都在内）。
@@ -692,29 +776,61 @@ pub fn collect_all_jsonl_files() -> Vec<(String, String, PathBuf)> {
 
 // ── internal helpers ──
 
-/// 并行扫描项目目录下所有 .jsonl，返回全分类（Valid + Empty + Corrupt）的
-/// SessionIndexEntry 列表。调用方按 entry.status 自己 filter。
+/// 读取项目目录下的会话，返回全分类（Valid + Empty + Corrupt）列表，
+/// 调用方按 entry.status 自己 filter。只看顶层 `.jsonl`。
 ///
-/// 性能：先 collect 出目录条目，再走 rayon `into_par_iter` —— 每个文件的
-/// `scan_session_file_once`（读盘+解析）独立无依赖，按 CPU 核数并行。
-/// 8 核机器上 100 个文件大约 8x 加速；磁盘 IO 是上限。
-fn scan_project_dir_all(project_dir: &Path) -> Vec<SessionIndexEntry> {
-    let entries: Vec<PathBuf> = match fs::read_dir(project_dir) {
-        Ok(e) => e.flatten().map(|e| e.path()).collect(),
-        Err(_) => return Vec::new(),
+/// 文件签名与 `cached` 一致的条目直接复用，其余用 rayon 并行扫描。
+/// sessions-index.json 变化时全部重读，因为它的内容已并入条目。
+fn load_sessions(
+    project_dir: &Path,
+    signature: ProjectSignature,
+    cached: Option<&CachedSessions>,
+    progress: Option<ScanToken>,
+) -> CachedSessions {
+    let step = || {
+        if let Some(token) = progress {
+            scan_progress::inc(token);
+        }
     };
+    let cached =
+        cached.filter(|sessions| sessions.signature.sessions_index == signature.sessions_index);
+    let known: HashMap<&str, &SessionIndexEntry> = cached
+        .into_iter()
+        .flat_map(|sessions| sessions.entries.iter())
+        .map(|entry| (entry.session_id.as_str(), entry))
+        .collect();
 
-    let progress = scan_progress::begin(Phase::Sessions, entries.len() as u64);
-    let result = entries
+    let mut entries: Vec<SessionIndexEntry> = Vec::with_capacity(signature.jsonl_files.len());
+    let mut changed: Vec<PathBuf> = Vec::new();
+    for (name, file) in &signature.jsonl_files {
+        let unchanged =
+            cached.is_some_and(|sessions| sessions.signature.jsonl_files.get(name) == Some(file));
+        let reusable = name
+            .strip_suffix(".jsonl")
+            .filter(|_| unchanged)
+            .and_then(|session_id| known.get(session_id));
+        match reusable {
+            Some(entry) => {
+                entries.push((*entry).clone());
+                step();
+            }
+            None => changed.push(project_dir.join(name)),
+        }
+    }
+
+    let mut scanned: Vec<SessionIndexEntry> = changed
         .into_par_iter()
-        .filter_map(|p| {
-            let entry = scan_single_session_file(p);
-            scan_progress::inc(progress);
+        .filter_map(|path| {
+            let entry = scan_single_session_file(path);
+            step();
             entry
         })
         .collect();
-    scan_progress::finish(progress);
-    result
+    // index 元数据补充（可选，失败时静默跳过）
+    enrich_with_index(project_dir, &mut scanned);
+    entries.append(&mut scanned);
+    entries.sort_by(|a, b| b.modified.cmp(&a.modified));
+    CachedSessions { entries, signature }
 }
 
 /// 扫描单个文件，返回带 status 的 entry；不是合法 .jsonl 或无法读取返回 None。
@@ -762,6 +878,7 @@ fn scan_single_session_file(path: PathBuf) -> Option<SessionIndexEntry> {
             alias: None,
             tags: None,
             status: SessionStatus::Empty,
+            ..Default::default()
         });
     }
 
@@ -792,12 +909,16 @@ fn scan_single_session_file(path: PathBuf) -> Option<SessionIndexEntry> {
         alias: scan.custom_title,
         tags: None,
         status,
+        ..Default::default()
     })
 }
 
 /// Step 2：用 sessions-index.json 的元数据补充 valid_sessions。
 /// 若 index 不存在或解析失败，直接返回，不影响 valid_sessions。
 fn enrich_with_index(project_dir: &Path, sessions: &mut [SessionIndexEntry]) {
+    if sessions.is_empty() {
+        return;
+    }
     let index_path = project_dir.join("sessions-index.json");
     let content = match fs::read_to_string(&index_path) {
         Ok(c) => c,
@@ -819,13 +940,13 @@ fn enrich_with_index(project_dir: &Path, sessions: &mut [SessionIndexEntry]) {
 
     for session in sessions.iter_mut() {
         if let Some(idx_entry) = index_map.get(session.session_id.as_str()) {
-            // 用 index 的时间戳覆盖（更准确）
+            // 创建时间以 index 为准；修改时间取文件与 index 中较新的
+            // （index 常常停在旧时间）
             if let Some(ref created) = idx_entry.created {
                 session.created = Some(created.clone());
             }
-            if let Some(ref modified) = idx_entry.modified {
-                session.modified = Some(modified.clone());
-            }
+            session.modified =
+                newer_time(session.modified.take(), idx_entry.modified.as_deref());
             // 补充 git_branch（Step 1 未提取到时）
             if session.git_branch.is_none() {
                 session.git_branch = idx_entry.git_branch.clone();
@@ -846,155 +967,168 @@ fn enrich_with_index(project_dir: &Path, sessions: &mut [SessionIndexEntry]) {
     }
 }
 
-/// 删除项目目录，并根据 level 执行额外清理。
+/// The later of a file time and an index time, in the file times' format
+/// (UTC, whole seconds) so lists sort by plain string comparison.
+fn newer_time(file: Option<String>, index: Option<&str>) -> Option<String> {
+    let seconds = |value: &str| {
+        chrono::DateTime::parse_from_rfc3339(value)
+            .ok()
+            .map(|time| time.timestamp())
+    };
+    let Some(index_time) = index.and_then(seconds) else {
+        return file;
+    };
+    if file
+        .as_deref()
+        .and_then(seconds)
+        .is_some_and(|file_time| file_time >= index_time)
+    {
+        return file;
+    }
+    chrono::DateTime::from_timestamp(index_time, 0)
+        .map(|time| time.to_rfc3339())
+        .or(file)
+}
+
+/// 把整个项目目录（会话、子代理、工具结果、memory/、索引）作为一条记录
+/// 移入回收站，并根据 level 执行额外清理。
 pub fn delete_project(project_id: &str, level: DeleteLevel) -> Result<DeleteResult, String> {
-    // 安全检查：project_id 不能为空、"."、".."
-    if project_id.is_empty() || project_id == "." || project_id == ".." {
+    let canonical_dir = resolve_claude_project_dir(project_id)?;
+    // The directory must carry exactly this name: a link to a sibling, or
+    // `name.` on Windows, resolves to a project that was not asked for.
+    if canonical_dir.file_name().and_then(|name| name.to_str()) != Some(project_id) {
         return Err(format!("Invalid project id: {}", project_id));
     }
+    let project_dir = get_projects_dir()
+        .ok_or_else(|| "Cannot find Claude projects directory".to_string())?
+        .join(project_id);
 
-    let projects_dir =
-        get_projects_dir().ok_or_else(|| "Cannot find Claude projects directory".to_string())?;
-    let dir = projects_dir.join(project_id);
-    if !dir.exists() {
-        return Err(format!("Project not found: {}", project_id));
-    }
+    // 移动前读取：索引与会话都在目录内
+    let signature = project_signature(&project_dir)
+        .ok_or_else(|| format!("Project directory not found: {}", project_id))?;
+    let cached = cache_state()
+        .lock()
+        .file
+        .sessions_by_project
+        .get(project_id)
+        .cloned();
+    let sessions = load_sessions(&project_dir, signature, cached.as_ref(), None).entries;
+    let sessions_deleted = sessions
+        .iter()
+        .filter(|session| session.status == SessionStatus::Valid)
+        .count();
+    let project_path = project_real_path(&project_dir, project_id, &sessions);
 
-    // 防路径遍历
-    let canonical_dir = dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve project path: {}", e))?;
-    let canonical_base = projects_dir
-        .canonicalize()
-        .map_err(|e| format!("Failed to resolve projects directory: {}", e))?;
-    if !canonical_dir.starts_with(&canonical_base) {
-        return Err(format!("Invalid project id: {}", project_id));
-    }
-
-    // Level 2+：删除目录前先内联读取 real_path（sessions-index.json 在目录内，必须先读）
-    let project_path = read_sessions_index(&canonical_dir)
-        .as_ref()
-        .and_then(project_path_from_index)
-        .unwrap_or_else(|| decode_project_path_validated(project_id).display_path);
-    let real_path = if level == DeleteLevel::WithCcConfig || level == DeleteLevel::WithHistory {
-        Some(project_path.clone())
-    } else {
-        None
-    };
-
-    // 统计 session 文件数（回收站将使用此计数）
-    let sessions_deleted = count_valid_jsonl_files(&canonical_dir);
-
-    // 将顶层 .jsonl 文件逐个移入回收站
-    let project_name = short_name_from_path(&project_path);
-
-    if let Ok(dir_entries) = fs::read_dir(&canonical_dir) {
-        for entry in dir_entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().map(|e| e == "jsonl").unwrap_or(false) {
-                if let Err(e) = crate::recyclebin::move_to_recyclebin(
-                    &p,
-                    "project",
-                    "ManualDelete",
-                    "claude",
-                    project_id,
-                    p.file_stem().and_then(|stem| stem.to_str()),
-                    Some(project_name.clone()),
-                ) {
-                    invalidate_cache();
-                    return Err(format!(
-                        "Failed to move {} to recyclebin; project deletion stopped: {}",
-                        p.display(), e
-                    ));
-                }
-            }
-        }
-    }
-
-    // Invalidate even if a later lock or bookmark update fails after moves.
+    let moved = crate::recyclebin::move_claude_project_to_recyclebin(
+        &project_dir,
+        project_id,
+        Some(short_name_from_path(&project_path)),
+    );
+    // Also after a failure: part of a cross-volume move may have been undone.
     invalidate_cache();
-
-    // 删除（现已清空 jsonl 的）项目目录
-    let remove_result = {
-        let _lock = crate::persistence::StateLock::acquire()?;
-        fs::remove_dir_all(&canonical_dir)
-    };
-    if let Err(e) = remove_result {
-        // 可能还有非 jsonl 文件，或目录不为空，静默记录
-        eprintln!(
-            "[delete_project] Failed to remove dir {:?}: {}",
-            canonical_dir, e
-        );
-    }
+    moved?;
 
     let mut config_cleaned = false;
     let mut bookmarks_removed = 0;
-
+    let mut cleanup_warnings = Vec::new();
     if level == DeleteLevel::WithCcConfig || level == DeleteLevel::WithHistory {
+        // The project is in the recycle bin by now, so a failed extra step is
+        // reported in the result instead of as a failed deletion.
         // Level 2a：清理 ~/.claude.json
-        config_cleaned = clean_claude_config(real_path.as_deref().unwrap_or(""));
-
+        if let Some(config_path) = get_claude_config_json_path() {
+            // Several projects can be deleted at once; the lock keeps their
+            // rewrites of the same file from overwriting each other.
+            let cleaned = StateLock::acquire()
+                .and_then(|_lock| clean_claude_config(&config_path, &project_path));
+            match cleaned {
+                Ok(cleaned) => config_cleaned = cleaned,
+                Err(error) => cleanup_warnings.push(format!("清理 Claude 配置失败：{error}")),
+            }
+        }
         // Level 2b：清理书签
-        bookmarks_removed = crate::bookmarks::remove_project_bookmarks("claude", project_id)?;
+        match crate::bookmarks::remove_project_bookmarks("claude", project_id) {
+            Ok(removed) => bookmarks_removed = removed,
+            Err(error) => cleanup_warnings.push(format!("清理收藏失败：{error}")),
+        }
     }
     // Level 3 (WithHistory) 的 history.jsonl 清理逻辑预留此处，本次不实现具体功能。
-
-    invalidate_cache();
 
     Ok(DeleteResult {
         sessions_deleted,
         config_cleaned,
         bookmarks_removed,
+        cleanup_warnings,
     })
 }
 
-/// 从 ~/.claude.json 中删除 projects[real_path] key。
-/// real_path 反查失败时静默返回 false（不报错）。
-fn clean_claude_config(real_path: &str) -> bool {
+/// The directory a project belongs to: from the index, else a session's
+/// working directory that encodes to this project, else the decoded name.
+fn project_real_path(
+    project_dir: &Path,
+    project_id: &str,
+    sessions: &[SessionIndexEntry],
+) -> String {
+    read_sessions_index(project_dir)
+        .as_ref()
+        .and_then(project_path_from_index)
+        .or_else(|| {
+            sessions
+                .iter()
+                .filter_map(|session| session.project_path.as_deref())
+                .find(|path| encode_project_path(path) == project_id)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| decode_project_path_validated(project_id).display_path)
+}
+
+/// Whether two spellings name the same project directory. Claude Code keys
+/// Windows projects as `C:/a/b`, while sessions record `C:\a\b`.
+fn same_project_path(a: &str, b: &str) -> bool {
+    fn is_windows(path: &str) -> bool {
+        path.starts_with(r"\\") || path.as_bytes().get(1) == Some(&b':')
+    }
+    if !(is_windows(a) && is_windows(b)) {
+        return a == b;
+    }
+    let normalize = |path: &str| {
+        path.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    normalize(a) == normalize(b)
+}
+
+/// 从 Claude Code 的全局配置中删除 projects[real_path]，返回是否删除。
+/// 配置在读取后被 Claude Code 改写时重新读取再试，不覆盖它的修改。
+fn clean_claude_config(config_path: &Path, real_path: &str) -> Result<bool, String> {
+    const ATTEMPTS: usize = 3;
     if real_path.is_empty() {
-        return false;
+        return Ok(false);
     }
-
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return false,
-    };
-    let config_path = home.join(".claude.json");
-    if !config_path.exists() {
-        return false;
+    let mut last_error = String::new();
+    for _ in 0..ATTEMPTS {
+        let bytes = match fs::read(config_path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("读取 {} 失败：{error}", config_path.display())),
+        };
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("解析 {} 失败：{error}", config_path.display()))?;
+        let Some(projects) = json.get_mut("projects").and_then(|p| p.as_object_mut()) else {
+            return Ok(false);
+        };
+        let before = projects.len();
+        projects.retain(|path, _| !same_project_path(path, real_path));
+        if projects.len() == before {
+            return Ok(false);
+        }
+        let new = serde_json::to_vec_pretty(&json).map_err(|error| error.to_string())?;
+        match persistence::replace_file_preserving(config_path, &bytes, &new) {
+            Ok(()) => return Ok(true),
+            Err(error) => last_error = error,
+        }
     }
-
-    let content = match fs::read_to_string(&config_path) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-
-    let mut json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-
-    // 找到 projects 对象并删除对应 key
-    let removed = if let Some(projects) = json.get_mut("projects").and_then(|p| p.as_object_mut()) {
-        projects.remove(real_path).is_some()
-    } else {
-        false
-    };
-
-    if !removed {
-        return false;
-    }
-
-    // 原子写回
-    let new_content = match serde_json::to_string_pretty(&json) {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    let tmp_path = config_path.with_extension("json.tmp");
-    if fs::write(&tmp_path, &new_content).is_err() {
-        return false;
-    }
-    fs::rename(&tmp_path, &config_path).is_ok()
+    Err(last_error)
 }
 
 /// 扫描所有项目目录，将孤儿 UUID 子目录批量移入回收站。
@@ -1085,45 +1219,185 @@ pub fn cleanup_all_orphan_dirs() -> Result<usize, String> {
     Ok(moved)
 }
 
-/// Fast project-list count: count top-level `.jsonl` files only.
-/// Does not inspect file contents, so it may differ from the filtered session list.
-fn count_jsonl_files_fast(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    let p = e.path();
-                    p.is_file() && p.extension().map(|ext| ext == "jsonl").unwrap_or(false)
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// Count valid session files at the TOP LEVEL of dir.
-/// Does NOT descend into subdirectories.
-/// A valid session must be non-empty, contain messages, and not be corrupt.
-fn count_valid_jsonl_files(dir: &Path) -> usize {
-    fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    let p = e.path();
-                    p.is_file()
-                        && p.extension().map(|ext| ext == "jsonl").unwrap_or(false)
-                        && e.metadata().map(|m| m.len() > 0).unwrap_or(false)
-                        && claude_parser::scan_session_file_once(&p)
-                            .map(|scan| scan.has_messages && !scan.is_corrupt)
-                            .unwrap_or(false)
-                })
-                .count()
-        })
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("asv-claude-projects-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        /// Write `relative` with a fixed modification time.
+        fn write(&self, relative: &str, content: &str, modified: i64) -> PathBuf {
+            let path = self.0.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, content).unwrap();
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(modified, 0))
+                .unwrap();
+            path
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MESSAGE: &str =
+        r#"{"type":"user","sessionId":"s","message":{"role":"user","content":"hi"}}"#;
+
+    fn time(seconds: i64) -> String {
+        chrono::DateTime::from_timestamp(seconds, 0)
+            .unwrap()
+            .to_rfc3339()
+    }
+
+    #[test]
+    fn project_ids_that_reach_other_directories_are_rejected() {
+        for id in ["", ".", "..", "./", "x/..", "../x", "a/b"] {
+            assert!(delete_project(id, DeleteLevel::SessionOnly).is_err(), "{id:?}");
+            assert!(set_project_alias(id, Some("a".into())).is_err(), "{id:?}");
+            assert!(refresh_sessions_cache(id).is_err(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn scan_keeps_session_lists_and_ignores_subagents() {
+        let dir = TestDir::new();
+        dir.write("p/a.jsonl", MESSAGE, 1_700_000_000);
+        dir.write("p/b.jsonl", MESSAGE, 1_700_000_500);
+        dir.write("p/a/subagents/agent-1.jsonl", MESSAGE, 1_800_000_000);
+        dir.write("memory-only/memory/MEMORY.md", "note", 1_700_000_000);
+
+        let scan = scan_projects_from_disk(&dir.0, &HashMap::new()).unwrap();
+        assert_eq!(scan.projects.len(), 1);
+        assert_eq!(scan.projects[0].session_count, 2);
+        // The newest session's file time, not the directory's or a subagent's.
+        assert_eq!(scan.projects[0].last_modified, Some(time(1_700_000_500)));
+        assert!(scan.signatures.contains_key("memory-only"));
+
+        let mut state = CacheState::default();
+        state.store_scan(0, scan);
+        let sessions = &state.file.sessions_by_project["p"];
+        let ids: Vec<&str> = sessions
+            .entries
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["b", "a"]);
+
+        // Nothing changed: every list is reused.
+        let again = scan_projects_from_disk(&dir.0, &state.file.sessions_by_project).unwrap();
+        assert!(again.rescanned.is_empty());
+        assert_eq!(again.projects[0].session_count, 2);
+
+        // One changed file is picked up, the deleted one disappears.
+        dir.write("p/c.jsonl", MESSAGE, 1_700_000_900);
+        fs::remove_file(dir.0.join("p/a.jsonl")).unwrap();
+        let changed = scan_projects_from_disk(&dir.0, &state.file.sessions_by_project).unwrap();
+        let (_, sessions) = &changed.rescanned[0];
+        let ids: Vec<&str> = sessions
+            .entries
+            .iter()
+            .map(|entry| entry.session_id.as_str())
+            .collect();
+        assert_eq!(ids, ["c", "b"]);
+    }
+
+    #[test]
+    fn session_time_is_the_newer_of_file_and_index() {
+        let dir = TestDir::new();
+        dir.write("p/stale.jsonl", MESSAGE, 1_700_000_000);
+        dir.write("p/ahead.jsonl", MESSAGE, 1_700_000_000);
+        let index = serde_json::json!({ "version": 1, "entries": [
+            { "sessionId": "stale", "modified": "2020-01-01T00:00:00.000Z" },
+            { "sessionId": "ahead", "modified": "2025-01-01T08:00:00.000+08:00" },
+        ]});
+        dir.write("p/sessions-index.json", &index.to_string(), 1_700_000_000);
+
+        let project = dir.0.join("p");
+        let signature = project_signature(&project).unwrap();
+        let entries = load_sessions(&project, signature, None, None).entries;
+        assert_eq!(entries[0].session_id, "ahead");
+        assert_eq!(entries[0].modified.as_deref(), Some("2025-01-01T00:00:00+00:00"));
+        assert_eq!(entries[1].modified, Some(time(1_700_000_000)));
+    }
+
+    #[test]
+    fn only_files_directly_in_a_project_change_its_sessions() {
+        let root = PathBuf::from("projects");
+        let roots = [root.clone()];
+        let classify = |relative: &str| classify_change(&root.join(relative), &roots);
+        assert_eq!(classify("p/a.jsonl"), PathChange::Session("p".into()));
+        assert_eq!(classify("p/a/subagents/agent-1.jsonl"), PathChange::Nothing);
+        assert_eq!(classify("p/memory/notes.jsonl"), PathChange::Nothing);
+        assert_eq!(classify("p/a/tool-results/x.json"), PathChange::Nothing);
+        assert_eq!(classify("p/sessions-index.json"), PathChange::Project("p".into()));
+        assert_eq!(classify("p"), PathChange::Project("p".into()));
+        assert_eq!(classify("p/.project-meta.json"), PathChange::ProjectList);
+        assert_eq!(classify_change(&root, &roots), PathChange::Everything);
+        assert_eq!(
+            classify_change(Path::new("elsewhere/p/a.jsonl"), &roots),
+            PathChange::Everything
+        );
+    }
+
+    #[test]
+    fn a_scan_overtaken_by_an_invalidation_is_not_stored() {
+        let scan = || ProjectScan {
+            projects: Vec::new(),
+            signatures: HashMap::from([("p".into(), signature(1)), ("q".into(), signature(1))]),
+            rescanned: vec![
+                ("p".into(), CachedSessions::default()),
+                ("q".into(), CachedSessions::default()),
+            ],
+        };
+        let mut state = CacheState::default();
+        let started = state.revision;
+        state.mark_project_changed("p");
+        state.store_scan(started, scan());
+        assert!(!state.file.sessions_by_project.contains_key("p"));
+        assert!(state.file.sessions_by_project.contains_key("q"));
+        assert!(state.file.projects.is_none());
+
+        let started = state.revision;
+        state.reset();
+        state.store_scan(started, scan());
+        assert!(state.file.sessions_by_project.is_empty());
+
+        state.store_scan(state.revision, scan());
+        assert_eq!(state.file.sessions_by_project.len(), 2);
+        assert!(state.file.projects.is_some());
+    }
+
+    #[test]
+    fn config_cleanup_removes_only_the_matching_project() {
+        let dir = TestDir::new();
+        let config = serde_json::json!({
+            "projects": { "C:/work/app": {}, "C:/work/app2": {}, "/work/app": {} },
+            "userID": "u",
+        });
+        let path = dir.write("config.json", &config.to_string(), 1_700_000_000);
+
+        assert!(clean_claude_config(&path, r"C:\work\app").unwrap());
+        assert!(!clean_claude_config(&path, r"C:\work\app").unwrap());
+        assert!(!clean_claude_config(&dir.0.join("missing.json"), "/work/app").unwrap());
+        let left: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            left,
+            serde_json::json!({
+                "projects": { "C:/work/app2": {}, "/work/app": {} },
+                "userID": "u",
+            })
+        );
+    }
 
     fn signature(modified_key: u64) -> ProjectSignature {
         ProjectSignature {

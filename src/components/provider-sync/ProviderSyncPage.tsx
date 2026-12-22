@@ -21,7 +21,14 @@ import {
   ShieldAlert,
   Trash2,
 } from "lucide-react";
-import type { BackupSummary, ProviderSyncStatus, RepairResult } from "../../types/providerSync";
+import type {
+  BackupSummary,
+  ProviderSyncStatus,
+  RepairResult,
+  RestoreResult,
+  SessionFailure,
+  SyncResult,
+} from "../../types/providerSync";
 import { EscapeToClose } from "../common/EscapeToClose";
 
 export function ProviderSyncPage() {
@@ -114,7 +121,8 @@ export function ProviderSyncPage() {
     }
     if (
       !window.confirm(
-        t("将 config.toml 顶层 model_provider 改为 \"{{v0}}\"，并同步所有 rollout / SQLite 元数据。继续？", { v0: target }),
+        t("将 config.toml 顶层 model_provider 改为 \"{{v0}}\"，并同步所有 rollout / SQLite 元数据。继续？", { v0: target }) +
+          "\n\n" + t("请先完全退出 Codex（桌面端、终端会话和编辑器扩展），再继续。"),
       )
     ) {
       return;
@@ -196,6 +204,7 @@ export function ProviderSyncPage() {
               <h2 className="text-sm font-semibold flex items-center gap-1.5">
                 <Repeat className="w-4 h-4" />
                 {t("同步与切换")}</h2>
+              <ExitCodexNotice />
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <p className="text-xs text-muted-foreground">
@@ -234,7 +243,7 @@ export function ProviderSyncPage() {
                         disabled={busy}
                         className="flex-1 px-3 py-2 text-sm rounded-md bg-warning text-warning-foreground hover:bg-warning/90 transition-colors disabled:opacity-50"
                       >
-                        {busy ? t("执行中...") : t("确认同步")}
+                        {busy ? t("执行中...") : t("已退出 Codex，确认同步")}
                       </button>
                       <button
                         onClick={() => setConfirmSync(false)}
@@ -288,10 +297,7 @@ export function ProviderSyncPage() {
               {lastResult && !busy && (
                 <SyncResultSummary result={lastResult} />
               )}
-              {lastRestore && !busy && (
-                <div className="text-xs text-muted-foreground rounded-md border border-border bg-muted/40 px-3 py-2">
-                  {t("恢复完成：还原{{v0}} 个配置文件，{{v1}} 个 rollout 首行。", { v0: lastRestore.restoredFiles, v1: lastRestore.restoredSessions })}</div>
-              )}
+              {lastRestore && !busy && <RestoreResultSummary result={lastRestore} />}
             </section>
 
             <BackupSection
@@ -404,6 +410,14 @@ function StatusOverview({
               {status.mismatchedSqliteThreads}
             </span>
           </div>
+          {(status.compressedRollouts ?? 0) > 0 && (
+            <div>
+              {t("压缩会话 {{v0}} 个，其中 {{v1}} 个属于其他 provider（同步时不改写）", {
+                v0: status.compressedRollouts ?? 0,
+                v1: status.mismatchedCompressed ?? 0,
+              })}
+            </div>
+          )}
         </div>
       </div>
 
@@ -665,8 +679,55 @@ function RepairSection({
   );
 }
 
-function SyncResultSummary({ result }: { result: { backupDir: string; targetProvider: string; updatedRollouts: number; updatedSqliteRows: number; globalStateUpdated: boolean; configUpdated: boolean; skippedLocked: string[] } }) {
+function ExitCodexNotice() {
   const { t } = useTranslation();
+  return (
+    <p className="flex items-start gap-1.5 text-xs text-warning">
+      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+      <span>{t("请先完全退出 Codex（桌面端、终端会话和编辑器扩展），再继续。")}</span>
+    </p>
+  );
+}
+
+function FailureList({ summary, failures }: { summary: string; failures: SessionFailure[] }) {
+  return (
+    <details>
+      <summary className="cursor-pointer text-warning">{summary}</summary>
+      <ul className="mt-1 list-disc list-inside">
+        {failures.map((failure) => (
+          <li key={failure.path} className="break-all">
+            <span className="font-mono">{failure.path}</span>
+            {failure.reason && <span className="text-muted-foreground"> — {failure.reason}</span>}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
+function RestoreResultSummary({ result }: { result: RestoreResult }) {
+  const { t } = useTranslation();
+  const failures = result.failedSessions ?? [];
+  return (
+    <div className="text-xs text-muted-foreground rounded-md border border-border bg-muted/40 px-3 py-2 space-y-0.5">
+      <div>
+        {t("恢复完成：还原{{v0}} 个配置文件，{{v1}} 个 rollout 首行。", { v0: result.restoredFiles, v1: result.restoredSessions })}</div>
+      {result.safetyBackupDir && (
+        <div className="break-all">
+          {t("恢复前的状态已自动备份到：")}{result.safetyBackupDir}
+        </div>
+      )}
+      {failures.length > 0 && (
+        <FailureList summary={t("{{v0}} 个会话未能恢复", { v0: failures.length })} failures={failures} />
+      )}
+    </div>
+  );
+}
+
+function SyncResultSummary({ result }: { result: SyncResult }) {
+  const { t } = useTranslation();
+  const failures = result.failedRollouts ?? [];
+  const compressed = result.skippedCompressed ?? [];
   return (
     <div className="rounded-md border border-success/40 bg-success/10 p-3 text-xs space-y-1">
       <div className="font-medium text-success">
@@ -676,22 +737,20 @@ function SyncResultSummary({ result }: { result: { backupDir: string; targetProv
         <div>{t("rollout 改写：")}{result.updatedRollouts}</div>
         <div>{t("SQLite 线程改写：")}{result.updatedSqliteRows}</div>
         <div>
-          global state：{result.globalStateUpdated ? t("已规范化路径") : t("无需改动")}
+          global state：{result.globalStateError
+            ? <span className="text-warning break-all">{t("未更新：{{v0}}", { v0: result.globalStateError })}</span>
+            : result.globalStateUpdated ? t("已规范化路径") : t("无需改动")}
         </div>
         <div>config.toml：{result.configUpdated ? t("已写入新 provider") : t("未改动")}</div>
         <div className="break-all">{t("备份目录：")}{result.backupDir}</div>
-        {result.skippedLocked.length > 0 && (
-          <details>
-            <summary className="cursor-pointer text-warning">
-              {t("跳过{{v0}} 个被锁的文件", { v0: result.skippedLocked.length })}</summary>
-            <ul className="mt-1 list-disc list-inside font-mono">
-              {result.skippedLocked.map((p) => (
-                <li key={p} className="break-all">
-                  {p}
-                </li>
-              ))}
-            </ul>
-          </details>
+        {failures.length > 0 && (
+          <FailureList summary={t("{{v0}} 个会话未能改写", { v0: failures.length })} failures={failures} />
+        )}
+        {compressed.length > 0 && (
+          <FailureList
+            summary={t("跳过 {{v0}} 个压缩会话：不支持改写 .jsonl.zst 文件，仍属于原 provider", { v0: compressed.length })}
+            failures={compressed.map((path) => ({ path, reason: "" }))}
+          />
         )}
       </div>
     </div>
@@ -742,6 +801,8 @@ function BackupSection({
                 <div className="text-muted-foreground">
                   {b.kind === "repair"
                     ? t("修复：补充 provider 定义 {{v0}}", { v0: b.targetProvider })
+                    : b.kind === "restore"
+                    ? t("恢复前自动备份（当时的 provider：{{v0}}）", { v0: b.targetProvider })
                     : <>→ {b.targetProvider} {t("· 改写{{v0}} 个 rollout", { v0: b.changedSessionCount })}</>}
                 </div>
                 <div className="text-muted-foreground/70 text-[10px] break-all">
@@ -823,7 +884,7 @@ function RestoreModal({
           <Checkbox
             checked={options.includeDb}
             onChange={(v) => onOptionsChange({ ...options, includeDb: v })}
-            label={t("state_5.sqlite (含 -shm / -wal)")}
+            label="state_5.sqlite"
           />
           <Checkbox
             checked={options.includeSessions}
@@ -838,6 +899,9 @@ function RestoreModal({
             label=".codex-global-state.json"
           />
         </div>
+        <ExitCodexNotice />
+        <p className="text-xs text-muted-foreground">
+          {t("恢复前会先自动备份当前状态，完成后显示备份位置。")}</p>
         <div className="flex justify-end gap-2 pt-2">
           <button
             onClick={onCancel}

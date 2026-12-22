@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -45,15 +45,15 @@ struct Record {
 }
 
 fn read_records(path: &Path) -> Result<Vec<Record>, String> {
-    let file = fs::File::open(path).map_err(|e| format!("读取会话失败：{e}"))?;
-    let mut lines = BufReader::new(file).lines().enumerate().peekable();
+    // Only Codex has compressed transcripts; everything else opens as is.
+    let mut lines = codex::open_rollout(path)?.lines().enumerate().peekable();
     let mut rows = Vec::new();
     while let Some((line, text)) = lines.next() {
         let text = text.map_err(|e| format!("读取会话失败：{e}"))?;
         if text.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Value>(&text) {
+        match serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
             Ok(value) if value.is_object() => rows.push(Record { line, value }),
             Err(_) if lines.peek().is_none() => break, // interrupted final write
             _ => return Err(format!("会话第 {} 行损坏，无法可靠分叉", line + 1)),
@@ -240,27 +240,20 @@ fn copy_directory(source: &Path, destination: &Path) -> Result<(), String> {
     result
 }
 
+/// List the fork in `sessions-index.json`. Claude Code rewrites this file
+/// too: it is only replaced while it still holds what was read here, else the
+/// new content is read and merged again. Fields this app doesn't know stay.
 fn register_claude_fork(
     path: &Path,
     id: &str,
     project: &str,
     history: &[Value],
 ) -> Result<(), String> {
-    // Serialize Viewer-created index updates. Preserve unknown index fields.
-    static INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
+    const ATTEMPTS: u32 = 3;
+    const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
     let parent = path.parent().ok_or("Claude 会话目录不存在")?;
     let index_path = parent.join("sessions-index.json");
-    let mut index: Value = if index_path.exists() {
-        serde_json::from_slice(&fs::read(&index_path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Claude 会话索引损坏：{e}"))?
-    } else {
-        json!({ "version": 1, "entries": [], "originalPath": project })
-    };
-    let entries = index
-        .get_mut("entries")
-        .and_then(Value::as_array_mut)
-        .ok_or("Claude 会话索引缺少 entries")?;
     let first_prompt = history
         .iter()
         .find(|r| is_user(SessionSourceKind::Claude, r))
@@ -268,19 +261,45 @@ fn register_claude_fork(
         .map(input_text)
         .unwrap_or_default();
     let now = chrono::Utc::now().to_rfc3339();
-    entries.push(json!({
-        "sessionId": id, "fullPath": path.to_string_lossy(),
+    let entry = json!({
+        "sessionId": id, "fullPath": crate::paths::strip_verbatim(path).to_string_lossy(),
         "firstPrompt": first_prompt.chars().take(200).collect::<String>(),
         "messageCount": history.iter().filter(|r| matches!(string(r, "type"), Some("user" | "assistant"))).count(),
         "created": now, "modified": now, "projectPath": project, "isSidechain": false,
-    }));
-    let temporary = parent.join(format!("sessions-index-{id}.tmp"));
-    write_new(&temporary, index.to_string().as_bytes())?;
-    if let Err(error) = fs::rename(&temporary, &index_path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(format!("更新 Claude 会话索引失败：{error}"));
+    });
+
+    let mut last_error = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_DELAY);
+        }
+        let (original, mut index) = match fs::read(&index_path) {
+            Ok(bytes) => {
+                let index: Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("Claude 会话索引损坏：{e}"))?;
+                (bytes, index)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                Vec::new(),
+                json!({ "version": 1, "entries": [], "originalPath": project }),
+            ),
+            Err(error) => return Err(format!("读取 Claude 会话索引失败：{error}")),
+        };
+        let entries = index
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .ok_or("Claude 会话索引缺少 entries")?;
+        if entries.iter().any(|e| string(e, "sessionId") == Some(id)) {
+            return Ok(());
+        }
+        entries.push(entry.clone());
+        let updated = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
+        match crate::persistence::replace_file_preserving(&index_path, &original, &updated) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
     }
-    Ok(())
+    Err(last_error)
 }
 
 fn fork_files(
@@ -435,9 +454,10 @@ fn fork_files(
         return Err(error);
     }
     if kind == SessionSourceKind::Claude {
+        // The fork itself is complete and listed by its file; a missing index
+        // entry is no reason to throw it away.
         if let Err(error) = register_claude_fork(&new_path, &id, &project, &history) {
-            let _ = fs::remove_file(&new_path);
-            return Err(error);
+            eprintln!("[fork] 分叉会话 {id} 未登记到 Claude 索引：{error}");
         }
     }
     Ok(ForkResult {
@@ -456,17 +476,28 @@ fn fork_files(
     })
 }
 
+/// Codex reads archived threads but refuses to fork or resume them.
+fn ensure_not_archived(kind: SessionSourceKind, path: &Path) -> Result<(), String> {
+    if kind == SessionSourceKind::Codex && codex::is_archived_rollout(path) {
+        return Err(
+            "已归档的 Codex 会话不能分叉，请先执行 codex unarchive <会话 ID> 取消归档".to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn fork_session(request: ForkRequest) -> Result<ForkResult, String> {
     let kind = SessionSourceKind::parse(&request.source)?;
     let (path, rows, target) = tokio::task::spawn_blocking(move || {
         let path = validate_session_file(&request.source, &request.original_file_path)?;
+        ensure_not_archived(kind, &path)?;
         let rows = read_records(&path)?;
         let target = target_index(kind, &rows, &request.user_msg_uuid)?;
         Ok::<_, String>((path, rows, target))
     })
     .await
     .map_err(|e| e.to_string())??;
-    let result = if kind == SessionSourceKind::Codex {
+    let mut result = if kind == SessionSourceKind::Codex {
         fork_codex(&path, &rows, target).await?
     } else {
         tokio::task::spawn_blocking(move || fork_files(kind, &path, &rows, target))
@@ -474,7 +505,14 @@ pub async fn fork_session(request: ForkRequest) -> Result<ForkResult, String> {
             .map_err(|e| e.to_string())??
     };
     tokio::task::spawn_blocking(move || {
-        let changed = [std::path::PathBuf::from(&result.new_file_path)];
+        // Paths are canonicalized for validation; lists, bookmarks and the
+        // index use the plain spelling, or the fork would appear twice.
+        let plain = crate::paths::strip_verbatim(Path::new(&result.new_file_path));
+        let changed = [match kind {
+            SessionSourceKind::Codex => codex::indexed_path(&plain),
+            _ => plain,
+        }];
+        result.new_file_path = changed[0].to_string_lossy().into_owned();
         match kind {
             SessionSourceKind::Claude => claude::invalidate_project(&result.project_id),
             SessionSourceKind::Codex => codex::invalidate_paths(&changed),

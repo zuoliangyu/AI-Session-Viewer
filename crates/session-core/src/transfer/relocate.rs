@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
@@ -28,14 +28,16 @@ use serde_json::{json, Value};
 
 use super::archive::{self, Remap};
 use super::export::{claude_project_path, project_infos};
-use super::import::{move_path, rewrite_jsonl, write_json_atomic};
+use super::import::{move_path, rewrite_jsonl};
 use super::{
-    walk_files, JobHandle, RelocatePreview, RelocatePreviewProject, RelocatePreviewSource,
-    RelocateReport, RelocateRequest, RelocateSourceReport, CANCELLED,
+    edit_json_file, walk_files, CountedReader, JobHandle, RelocatePreview, RelocatePreviewProject,
+    RelocatePreviewSource, RelocateReport, RelocateRequest, RelocateSourceReport, CANCELLED,
 };
 use crate::paths::SessionSourceKind;
+use crate::provider::common::ZstdFrames;
 use crate::provider::{claude, codex, grok, omp};
-use crate::provider_sync::{config as codex_config, global_state, rollout, sqlite_state};
+use crate::provider_sync::{config as codex_config, global_state, sqlite_state};
+use crate::state::FileSignature;
 
 const MAX_REPORTED_ERRORS: usize = 50;
 /// `history.jsonl` rows name their project in `project`.
@@ -185,7 +187,6 @@ fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
 /// Whether a JSONL transcript (or a JSON document) still has a path field
 /// pointing at the old location. Mentions in message bodies do not count.
 fn has_stale_paths(path: &Path, remap: &Remap) -> bool {
-    use std::io::BufRead;
     let needle = remap.needle();
     let stale = |text: &str| {
         text.contains(&needle)
@@ -195,10 +196,11 @@ fn has_stale_paths(path: &Path, remap: &Remap) -> bool {
     if path.extension().is_some_and(|ext| ext == "json") {
         return fs::read_to_string(path).is_ok_and(|text| stale(&text));
     }
-    let Ok(file) = File::open(path) else {
+    // Only Codex has compressed transcripts; everything else opens as is.
+    let Ok(reader) = codex::open_rollout(path) else {
         return false;
     };
-    std::io::BufReader::new(file)
+    reader
         .lines()
         .map_while(Result::ok)
         .any(|line| stale(&line))
@@ -271,16 +273,18 @@ fn plan_claude(remap: &Remap) -> Vec<ClaudeMove> {
 }
 
 fn plan_codex(remap: &Remap) -> Vec<CodexRollout> {
-    let Some(home) = codex::get_codex_home() else {
-        return Vec::new();
-    };
-    let mut files = rollout::scan_session_dir(&home.join("sessions"));
-    files.extend(rollout::scan_session_dir(&home.join("archived_sessions")));
-    let mut rollouts: Vec<CodexRollout> = files
+    codex::get_codex_home().map_or_else(Vec::new, |home| plan_codex_in(&home, remap))
+}
+
+/// Every rollout, plain or compressed, active or archived.
+fn plan_codex_in(home: &Path, remap: &Remap) -> Vec<CodexRollout> {
+    let mut rollouts: Vec<CodexRollout> = codex::scan_rollouts(home)
         .into_par_iter()
         .filter_map(|path| {
-            let meta = rollout::read_meta(&path, false)?;
-            let cwd = meta.cwd?;
+            let cwd = codex::extract_session_meta(&path)?.cwd;
+            if cwd.is_empty() {
+                return None;
+            }
             let new_cwd = target_path(&cwd, remap, std::slice::from_ref(&path))?;
             Some(CodexRollout {
                 size: file_size(&path),
@@ -414,37 +418,52 @@ fn renamed_dir<const N: usize>(
 
 /// Apply `rewrite` to the rows of one JSONL file in place (temporary
 /// sibling + rename), keeping its mtime. Files without matching lines are left
-/// untouched. Returns the number of rewritten lines.
+/// untouched. A compressed rollout that changes is stored uncompressed: Codex
+/// reads both forms and compresses idle threads again by itself. Returns the
+/// number of rewritten lines and where the transcript is afterwards.
 fn rewrite_file(
     path: &Path,
     remap: &Remap,
     rewrite: fn(&mut Value, &Remap) -> bool,
     job: &JobHandle,
-) -> Result<usize, String> {
-    let name = path
+) -> Result<(usize, PathBuf), String> {
+    let destination = codex::plain_rollout_path(path);
+    let compressed = destination != path;
+    if compressed && fs::symlink_metadata(&destination).is_ok() {
+        return Err(format!("{} 已存在，未改写压缩文件", destination.display()));
+    }
+    let name = destination
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("无效的文件名")?;
     let temporary = path.with_file_name(format!(".{name}.asv-relocate"));
     let mtime = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let before = FileSignature::of(path);
     let input = File::open(path).map_err(|e| format!("打开 {} 失败：{e}", path.display()))?;
     let output = File::create(&temporary).map_err(|e| format!("创建 {} 失败：{e}", temporary.display()))?;
     let mut writer = BufWriter::new(output);
-    let result = rewrite_jsonl(input, &mut writer, remap, rewrite, job).and_then(|counts| {
+    let input = CountedReader { inner: input, job, bytes: 0 };
+    let result = if compressed {
+        let decoded = ZstdFrames::new(BufReader::new(input));
+        rewrite_jsonl(decoded, &mut writer, remap, rewrite, job)
+    } else {
+        rewrite_jsonl(input, &mut writer, remap, rewrite, job)
+    }
+    .and_then(|changed| {
         writer.flush()?;
-        Ok(counts)
+        Ok(changed)
     });
     drop(writer);
     let outcome = match result {
-        Ok((_, 0)) => Ok(0),
-        Ok((read, changed)) => {
+        Ok(0) => Ok(0),
+        Ok(changed) => {
             // A CLI still appending to the transcript would lose those lines.
-            if file_size(path) != read {
+            if before.is_none() || FileSignature::of(path) != before {
                 Err(format!("{} 在改写期间被其他程序写入，已跳过", path.display()))
             } else {
-                fs::rename(&temporary, path)
+                fs::rename(&temporary, &destination)
                     .map(|_| changed)
-                    .map_err(|e| format!("保存 {} 失败：{e}", path.display()))
+                    .map_err(|e| format!("保存 {} 失败：{e}", destination.display()))
             }
         }
         Err(e) if e.to_string() == CANCELLED => Err(CANCELLED.to_string()),
@@ -453,30 +472,37 @@ fn rewrite_file(
     if !matches!(outcome, Ok(changed) if changed > 0) {
         let _ = fs::remove_file(&temporary);
     }
-    if let (Ok(changed), Some(mtime)) = (&outcome, mtime) {
-        if *changed > 0 {
-            let _ = filetime::set_file_mtime(path, filetime::FileTime::from_system_time(mtime));
+    job.update(|job| job.processed_files += 1);
+    let changed = outcome?;
+    if changed == 0 {
+        return Ok((0, path.to_path_buf()));
+    }
+    if let Some(mtime) = mtime {
+        crate::state::restore_time_after_rewrite(&destination, mtime);
+    }
+    if compressed {
+        // The plain file wins wherever both exist, so a leftover is harmless.
+        if let Err(e) = fs::remove_file(path) {
+            eprintln!("[relocate] 未能移除 {}：{e}", path.display());
         }
     }
-    job.update(|job| job.processed_files += 1);
-    outcome
+    Ok((changed, destination))
 }
 
 /// Rewrite the cwd fields of a whole-file JSON document (Grok `summary.json`).
 fn rewrite_json_file(path: &Path, remap: &Remap) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
-    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
-        return Ok(false);
-    };
-    if !archive::rewrite_cwd_fields(&mut value, remap) {
+    let is_json = fs::read(path)
+        .map_err(|e| format!("读取 {} 失败：{e}", path.display()))
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).is_ok())?;
+    if !is_json {
         return Ok(false);
     }
     let mtime = fs::metadata(path).and_then(|meta| meta.modified()).ok();
-    write_json_atomic(path, &value)?;
-    if let Some(mtime) = mtime {
-        let _ = filetime::set_file_mtime(path, filetime::FileTime::from_system_time(mtime));
+    let changed = edit_json_file(path, None, |value| Ok(archive::rewrite_cwd_fields(value, remap)))?;
+    if let (true, Some(mtime)) = (changed, mtime) {
+        crate::state::restore_time_after_rewrite(path, mtime);
     }
-    Ok(true)
+    Ok(changed)
 }
 
 fn read_json(path: &Path) -> Result<Option<Value>, String> {
@@ -510,7 +536,7 @@ fn remap_object_keys(object: &mut serde_json::Map<String, Value>, remap: &Remap)
 }
 
 fn claude_config_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".claude.json"))
+    crate::parser::path_encoder::get_claude_config_json_path()
 }
 
 fn claude_history_path() -> Option<PathBuf> {
@@ -523,22 +549,14 @@ fn remap_claude_config(remap: &Remap, dry_run: bool) -> Result<u32, String> {
     let Some(path) = claude_config_path() else {
         return Ok(0);
     };
-    let Some(mut config) = read_json(&path)? else {
-        return Ok(0);
-    };
-    let Some(projects) = config.get_mut("projects").and_then(Value::as_object_mut) else {
-        return Ok(0);
-    };
-    let moved = remap_object_keys(projects, remap);
-    if moved > 0 && !dry_run {
-        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-        let temporary = path.with_extension("json.asv-relocate");
-        fs::write(&temporary, text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-        fs::rename(&temporary, &path).map_err(|e| {
-            let _ = fs::remove_file(&temporary);
-            format!("保存 {} 失败：{e}", path.display())
-        })?;
-    }
+    let mut moved = 0;
+    edit_json_file(&path, None, |config| {
+        moved = config
+            .get_mut("projects")
+            .and_then(Value::as_object_mut)
+            .map_or(0, |projects| remap_object_keys(projects, remap));
+        Ok(moved > 0 && !dry_run)
+    })?;
     Ok(moved)
 }
 
@@ -708,22 +726,23 @@ impl Relocator<'_> {
         }
     }
 
-    /// Rewrite one transcript; a cancel aborts the run, other errors are
-    /// reported and the file is counted as failed.
-    fn rewrite(&mut self, path: &Path, source: &mut RelocateSourceReport) -> Result<bool, String> {
+    /// Rewrite one transcript; returns where it is now when it changed. A
+    /// cancel aborts the run, other errors are reported and the file is
+    /// counted as failed.
+    fn rewrite(&mut self, path: &Path, source: &mut RelocateSourceReport) -> Result<Option<PathBuf>, String> {
         self.job
             .update(|job| job.current_item = Some(path.to_string_lossy().into_owned()));
         match rewrite_file(path, &self.remap, archive::rewrite_cwd_fields, self.job) {
-            Ok(0) => Ok(false),
-            Ok(_) => {
+            Ok((0, _)) => Ok(None),
+            Ok((_, location)) => {
                 source.rewritten_files += 1;
-                Ok(true)
+                Ok(Some(location))
             }
             Err(error) if error == CANCELLED => Err(error),
             Err(error) => {
                 source.failed += 1;
                 self.error(error);
-                Ok(false)
+                Ok(None)
             }
         }
     }
@@ -744,10 +763,15 @@ impl Relocator<'_> {
         }
         if let Some(home) = codex::get_codex_home() {
             files.push((home.join("config.toml"), "codex/config.toml"));
-            files.push((home.join("state_5.sqlite"), "codex/state_5.sqlite"));
-            files.push((home.join("state_5.sqlite-wal"), "codex/state_5.sqlite-wal"));
-            files.push((home.join("state_5.sqlite-shm"), "codex/state_5.sqlite-shm"));
             files.push((global_state::global_state_path(&home), "codex/.codex-global-state.json"));
+            // One consistent snapshot: copying the database next to its WAL
+            // while Codex is running could mix two points in time.
+            let db = sqlite_state::db_path(&home);
+            if db.is_file() {
+                let target = dir.join("codex").join("state_5.sqlite");
+                fs::create_dir_all(dir.join("codex")).map_err(|e| format!("创建备份目录失败：{e}"))?;
+                sqlite_state::snapshot_file(&db, &target)?;
+            }
         }
         if let Ok(path) = crate::bookmarks::bookmarks_path() {
             files.push((path, "viewer/bookmarks.json"));
@@ -890,13 +914,31 @@ impl Relocator<'_> {
             Some(old) => read_json(&old.join("sessions-index.json"))?,
             None => None,
         };
-        let mut index = match read_json(&index_path)? {
-            Some(index) => index,
-            None if old_index.is_some() => json!({ "version": 1, "entries": [] }),
-            None => return Ok(()),
-        };
+        let missing = old_index
+            .is_some()
+            .then(|| json!({ "version": 1, "entries": [] }));
+        let entry_needs_path = merged_from.is_some() || mv.new_name != mv.name;
+        edit_json_file(&index_path, missing, |index| {
+            self.edit_claude_index(index, old_index.as_ref(), entry_needs_path.then_some(mv.new_path.as_str()), target)
+                .map_err(|error| format!("{} {error}", index_path.display()))
+        })?;
+        if let Some(old) = merged_from {
+            let _ = fs::remove_file(old.join("sessions-index.json"));
+        }
+        Ok(())
+    }
+
+    /// `new_path` is set when the index moved to another directory; it is the
+    /// `originalPath` of an index without one. Returns whether it changed.
+    fn edit_claude_index(
+        &self,
+        index: &mut Value,
+        old_index: Option<&Value>,
+        new_path: Option<&str>,
+        target: &Path,
+    ) -> Result<bool, String> {
         if !index.is_object() {
-            return Err(format!("{} 格式无效", index_path.display()));
+            return Err("格式无效".to_string());
         }
         let mut changed = old_index.is_some();
         let original = index
@@ -905,18 +947,16 @@ impl Relocator<'_> {
             .map(str::to_owned);
         let next_original = match original {
             Some(original) => self.remap.apply(&original),
-            None if merged_from.is_some() || mv.new_name != mv.name => Some(mv.new_path.clone()),
-            None => None,
+            None => new_path.map(str::to_owned),
         };
         if let Some(next) = next_original {
             index["originalPath"] = json!(next);
             changed = true;
         }
         let Some(entries) = index.get_mut("entries").and_then(Value::as_array_mut) else {
-            return Err(format!("{} 缺少 entries", index_path.display()));
+            return Err("缺少 entries".to_string());
         };
         if let Some(old_entries) = old_index
-            .as_ref()
             .and_then(|old| old.get("entries"))
             .and_then(Value::as_array)
         {
@@ -948,13 +988,7 @@ impl Relocator<'_> {
                 }
             }
         }
-        if changed {
-            write_json_atomic(&index_path, &index)?;
-        }
-        if let Some(old) = merged_from {
-            let _ = fs::remove_file(old.join("sessions-index.json"));
-        }
-        Ok(())
+        Ok(changed)
     }
 
     fn relocate_claude_globals(&mut self) -> Result<(), String> {
@@ -966,7 +1000,7 @@ impl Relocator<'_> {
             self.job
                 .update(|job| job.current_item = Some(history.to_string_lossy().into_owned()));
             match rewrite_file(&history, &self.remap, rewrite_history_project, self.job) {
-                Ok(lines) => self.report.claude_history_lines = lines as u32,
+                Ok((lines, _)) => self.report.claude_history_lines = lines as u32,
                 Err(error) if error == CANCELLED => return Err(error),
                 Err(error) => self.error(error),
             }
@@ -988,10 +1022,17 @@ impl Relocator<'_> {
         let mut result = Ok(());
         for item in rollouts {
             match self.rewrite(&item.path, &mut report) {
-                Ok(true) => {
-                    self.bookmarks.projects.insert(item.path.clone(), item.new_cwd.clone());
+                Ok(Some(location)) => {
+                    // Bookmarks may still name another form of the thread
+                    // (before it was compressed, archived or rewritten here).
+                    for form in codex::rollout_forms(Some(&home), &item.path) {
+                        if form != location {
+                            self.bookmarks.files.insert(form, location.clone());
+                        }
+                    }
+                    self.bookmarks.projects.insert(location, item.new_cwd.clone());
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(error) => {
                     result = Err(error);
                     break;
@@ -1102,7 +1143,7 @@ impl Relocator<'_> {
         for session in sessions.iter() {
             for file in session_transcripts(source, &session.unit) {
                 match self.rewrite(&file, &mut report) {
-                    Ok(true) if source == "omp" && file == session.unit => {
+                    Ok(Some(_)) if source == "omp" && file == session.unit => {
                         self.bookmarks.projects.insert(file, session.new_cwd.clone());
                     }
                     Ok(_) => {}
@@ -1262,6 +1303,50 @@ mod tests {
         assert!(moves.apply(&mut file, &mut project));
         assert_eq!(project, "new");
         assert!(!moves.apply(&mut file, &mut project));
+    }
+
+    #[test]
+    fn compressed_rollouts_are_rewritten_as_plain_files() {
+        use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+
+        let home = std::env::temp_dir().join(format!("asv-relocate-zst-{}", uuid::Uuid::new_v4()));
+        let day = home.join("sessions").join("2026").join("01").join("02");
+        fs::create_dir_all(&day).unwrap();
+        let rollout = |cwd: &str| {
+            format!(
+                "{}\n{}\n",
+                json!({"type": "session_meta", "payload": {"id": "a", "cwd": cwd, "source": "cli"}}),
+                json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "see /old/proj"}]}}),
+            )
+        };
+        let compressed = day.join("rollout-2026-01-02T00-00-00-a.jsonl.zst");
+        let bytes = compress_to_vec(rollout("/old/proj").as_bytes(), CompressionLevel::Fastest);
+        fs::write(&compressed, bytes).unwrap();
+        let untouched = day.join("rollout-2026-01-02T00-00-00-b.jsonl.zst");
+        let bytes = compress_to_vec(rollout("/elsewhere").as_bytes(), CompressionLevel::Fastest);
+        fs::write(&untouched, &bytes).unwrap();
+
+        let remap = Remap { from: "/old".into(), to: "/new".into() };
+        let plan = plan_codex_in(&home, &remap);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].new_cwd, "/new/proj");
+
+        let job = JobHandle::for_test();
+        let (lines, location) =
+            rewrite_file(&compressed, &remap, archive::rewrite_cwd_fields, &job).unwrap();
+        assert_eq!(lines, 1);
+        assert_eq!(location, codex::plain_rollout_path(&compressed));
+        assert!(!compressed.exists());
+        let text = fs::read_to_string(&location).unwrap();
+        assert!(text.contains(r#""cwd":"/new/proj""#));
+        assert!(text.contains("see /old/proj"), "message bodies are history");
+
+        let (lines, location) =
+            rewrite_file(&untouched, &remap, archive::rewrite_cwd_fields, &job).unwrap();
+        assert_eq!((lines, location.as_path()), (0, untouched.as_path()));
+        assert_eq!(fs::read(&untouched).unwrap(), bytes);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

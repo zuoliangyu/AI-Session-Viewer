@@ -19,7 +19,7 @@ use super::common::{
     status_for, text_message_count, ProjectLabel, SnapshotCache,
 };
 
-const CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
+pub(crate) const CHAT_HISTORY_FILE: &str = "chat_history.jsonl";
 const UNROOTED_PROJECT: &str = "<grok-unrooted>";
 /// v3: the shared `SnapshotCache` layout with `FileSignature` pairs.
 const DISK_CACHE_VERSION: u32 = 3;
@@ -54,8 +54,10 @@ pub struct SessionMeta {
     pub cwd: Option<String>,
 }
 
+/// `$GROK_HOME/sessions`, else `~/.grok/sessions`; an empty value counts as unset.
 pub fn get_sessions_dir() -> Option<PathBuf> {
     std::env::var_os("GROK_HOME")
+        .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".grok")))
         .map(|home| home.join("sessions"))
@@ -253,6 +255,7 @@ fn session_entry(dir: &Path) -> Option<SessionIndexEntry> {
         alias: None,
         tags: None,
         status: status_for(message_count),
+        ..Default::default()
     })
 }
 
@@ -281,7 +284,7 @@ fn sessions_from_cache(cache: &GrokDiskCache) -> Vec<SessionIndexEntry> {
     cache.values().cloned().collect()
 }
 
-fn load_all_sessions() -> Vec<SessionIndexEntry> {
+pub(crate) fn load_all_sessions() -> Vec<SessionIndexEntry> {
     let mut state = sessions_cache().lock();
     let mut cache = state.take().unwrap_or_else(read_disk_cache);
     if reconcile_sessions_cache(&mut cache, session_dirs()) {
@@ -574,6 +577,7 @@ pub(crate) fn transcript_usage(
                     || counters.get("costIsPartial").and_then(Value::as_bool).unwrap_or(false),
                 duration_ms: Some(number("apiDurationMs")).filter(|ms| *ms > 0),
                 model: model.clone(),
+                dedup_key: None,
             };
             match index_by_key.get(&(prompt.clone(), model.clone())) {
                 Some(&index) => usage[index] = entry,

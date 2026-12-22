@@ -22,9 +22,11 @@ pub struct Config {
     #[arg(long, env = "ASV_ALLOW_NO_AUTH")]
     pub allow_no_auth: bool,
 
-    /// Extra browser origins allowed to open WebSockets, comma separated
-    /// (e.g. a reverse-proxy domain). Same-origin, loopback and the desktop
-    /// app are always allowed.
+    /// Extra browser origins allowed to call the API and open WebSockets,
+    /// comma separated (e.g. https://asv.example.com). Same-origin, loopback
+    /// and the desktop app are always allowed. Without a token, the server
+    /// also only answers requests addressed to localhost, the --host address,
+    /// or one of these hosts.
     #[arg(long, env = "ASV_ALLOWED_ORIGINS", value_delimiter = ',')]
     pub allowed_origins: Vec<String>,
 

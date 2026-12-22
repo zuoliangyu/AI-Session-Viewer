@@ -9,16 +9,21 @@ import type {
   SessionBlockMatch,
   MessageLocation,
   Trajectory,
-  SearchResult,
+  MessageImage,
+  SearchOptions,
+  SearchResponse,
   TokenUsageSummary,
   RequestLogPage,
   RequestLogFilter,
   ProjectCostEntry,
   SessionCostSummary,
   PricingStatus,
+  SearchIndexStatus,
+  UsageLedgerStatus,
   Bookmark,
   DeleteLevel,
   DeleteResult,
+  ExportContent,
   ExportFormat,
   ScanProgress,
   RecycledItem,
@@ -38,6 +43,7 @@ import type {
   RestoreResult,
 } from "../types/providerSync";
 import type {
+  TransferExportPreview,
   TransferExportRequest,
   TransferImportOptions,
   TransferJob,
@@ -139,6 +145,15 @@ export async function getMessageLocation(
   return invoke<MessageLocation>("get_message_location", { source, filePath, messageId });
 }
 
+/** Fetch one image of a message; `imageRef` comes from its image block. */
+export async function getMessageImage(
+  source: string,
+  filePath: string,
+  imageRef: string,
+): Promise<MessageImage> {
+  return invoke<MessageImage>("get_message_image", { source, filePath, imageRef });
+}
+
 export async function getTrajectory(
   source: string,
   filePath: string,
@@ -160,8 +175,9 @@ export async function globalSearch(
   query: string,
   maxResults: number = 50,
   scope: string = "all",
-): Promise<SearchResult[]> {
-  return invoke<SearchResult[]>("global_search", { source, query, maxResults, scope });
+  options: SearchOptions = {},
+): Promise<SearchResponse> {
+  return invoke<SearchResponse>("global_search", { source, query, maxResults, scope, ...options });
 }
 
 export async function getStats(source: string, timeZone: string): Promise<TokenUsageSummary> {
@@ -182,7 +198,20 @@ export async function getRequestLog(
     page: filter.page ?? 0,
     pageSize: filter.pageSize ?? 200,
     timeZone: filter.timeZone ?? null,
+    sourceDeleted: filter.sourceDeleted ?? null,
   });
+}
+
+export async function getUsageLedgerStatus(): Promise<UsageLedgerStatus> {
+  return invoke<UsageLedgerStatus>("get_usage_ledger_status");
+}
+
+export async function setUsageLedgerDeleteWithSession(enabled: boolean): Promise<UsageLedgerStatus> {
+  return invoke<UsageLedgerStatus>("set_usage_ledger_delete_with_session", { enabled });
+}
+
+export async function clearDeletedUsage(): Promise<UsageLedgerStatus> {
+  return invoke<UsageLedgerStatus>("clear_deleted_usage");
 }
 
 export async function getProjectCosts(source: string): Promise<ProjectCostEntry[]> {
@@ -208,17 +237,38 @@ export async function refreshPricing(): Promise<PricingStatus> {
   return invoke<PricingStatus>("refresh_pricing");
 }
 
+export async function getSearchIndexStatus(): Promise<SearchIndexStatus> {
+  return invoke<SearchIndexStatus>("get_search_index_status");
+}
+
+/** Turning the index off deletes it. */
+export async function setSearchIndexEnabled(enabled: boolean): Promise<SearchIndexStatus> {
+  return invoke<SearchIndexStatus>("set_search_index_enabled", { enabled });
+}
+
+export async function rebuildSearchIndex(): Promise<SearchIndexStatus> {
+  return invoke<SearchIndexStatus>("rebuild_search_index");
+}
+
+export async function clearSearchIndex(): Promise<SearchIndexStatus> {
+  return invoke<SearchIndexStatus>("clear_search_index");
+}
+
+/** `onlyIfEmpty`: clean-up of empty sessions; the backend reads the file again
+ *  and refuses when it has messages or cannot be read. */
 export async function deleteSession(
   filePath: string,
   source?: string,
   projectId?: string,
-  sessionId?: string
+  sessionId?: string,
+  onlyIfEmpty = false,
 ): Promise<void> {
   return invoke<void>("delete_session", {
     filePath,
     source: source || "",
     projectId: projectId || "",
     sessionId: sessionId || "",
+    onlyIfEmpty,
   });
 }
 
@@ -233,9 +283,10 @@ export async function deleteProject(
 export async function exportSession(
   source: string,
   filePath: string,
-  format: ExportFormat
+  format: ExportFormat,
+  content: ExportContent = "full",
 ): Promise<string> {
-  return invoke<string>("export_session", { source, filePath, format });
+  return invoke<string>("export_session", { source, filePath, format, content });
 }
 
 export async function writeExportFile(
@@ -250,6 +301,10 @@ export async function getScanProgress(): Promise<ScanProgress> {
 }
 
 // Session archive transfer. In Tauri an archive "handle" is its local path.
+export async function previewTransferExport(request: TransferExportRequest): Promise<TransferExportPreview> {
+  return invoke<TransferExportPreview>("transfer_export_preview", { request });
+}
+
 export async function startTransferExport(
   request: TransferExportRequest,
   outputPath: string | null,

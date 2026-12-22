@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { useAppStore } from "../stores/appStore";
+import { notifyFileChanges } from "../services/fileChanges";
 import { isRemoteNodeActive } from "../services/nodeConfig";
 
 declare const __IS_TAURI__: boolean;
@@ -17,6 +18,7 @@ export function useBackgroundRefresh() {
     // watcher and should not be accompanied by another delayed request.
     const interval = setInterval(() => {
       void refreshInBackground(true, false, { reason: "interval" });
+      notifyFileChanges(undefined);
     }, REFRESH_INTERVAL_MS);
 
     return () => {

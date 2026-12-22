@@ -58,7 +58,7 @@ pub enum SessionStatus {
 }
 
 /// Unified session entry returned to the frontend
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionIndexEntry {
     /// "claude" or "codex"
@@ -91,4 +91,15 @@ pub struct SessionIndexEntry {
     /// older cache files without this field still deserialize cleanly.
     #[serde(default)]
     pub status: SessionStatus,
+    /// Codex-only: the rollout lives under `archived_sessions/`.
+    #[serde(default)]
+    pub archived: bool,
+    /// Codex-only: the rollout is stored as `.jsonl.zst`.
+    #[serde(default)]
+    pub compressed: bool,
+    /// The transcript has not been read to its end yet (large compressed
+    /// rollouts are counted in the background); `message_count` is a lower
+    /// bound until then.
+    #[serde(default)]
+    pub message_count_pending: bool,
 }

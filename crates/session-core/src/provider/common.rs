@@ -73,6 +73,8 @@ pub(crate) fn group_projects(
                     .as_deref()
                     .is_some_and(|directory| std::path::Path::new(directory).exists()),
                 is_virtual: label.directory.is_none(),
+                worktree_of: None,
+                worktree_name: None,
                 id,
             }
         })
@@ -138,6 +140,7 @@ pub(crate) fn recycle_project_group(
         sessions_deleted: session_ids.len(),
         config_cleaned: false,
         bookmarks_removed: 0,
+        cleanup_warnings: Vec::new(),
     })
 }
 
@@ -163,7 +166,7 @@ pub(crate) fn paginate(
 }
 
 /// A page of a transcript that is parsed as a whole, served from the shared
-/// message cache (keyed by path and modification time) when possible.
+/// message cache (keyed by path and file signature) when possible.
 pub(crate) fn cached_page(
     path: &std::path::Path,
     page: usize,
@@ -174,9 +177,20 @@ pub(crate) fn cached_page(
     if let Some(cached) = crate::state::get_cached_page(path, page, page_size, from_end)? {
         return Ok(cached);
     }
-    let messages = parse_all(path)?;
-    crate::state::store_full_messages(path, &messages)?;
+    let messages = parse_and_cache(path, parse_all)?;
     Ok(paginate(messages, page, page_size, from_end))
+}
+
+fn parse_and_cache(
+    path: &std::path::Path,
+    parse_all: fn(&std::path::Path) -> Result<Vec<DisplayMessage>, String>,
+) -> Result<Vec<DisplayMessage>, String> {
+    let before = crate::state::FileSignature::of(path);
+    let messages = parse_all(path)?;
+    if let Some(before) = before {
+        crate::state::store_full_messages_at(path, before, &messages);
+    }
+    Ok(messages)
 }
 
 /// `[start, end)` of a whole-parse transcript, via the shared message cache.
@@ -194,8 +208,7 @@ pub(crate) fn cached_range(
             end: end.min(total),
         });
     }
-    let messages = parse_all(path)?;
-    crate::state::store_full_messages(path, &messages)?;
+    let messages = parse_and_cache(path, parse_all)?;
     Ok(slice_range(messages, start, end))
 }
 
@@ -387,7 +400,7 @@ pub(crate) fn rfc3339_from_json(value: Option<&serde_json::Value>) -> Option<Str
 }
 
 /// Decompress a zstd stream that may hold several concatenated frames and
-/// skippable frames. A damaged trailing frame keeps the frames before it.
+/// skippable frames.
 #[cfg(test)]
 pub(crate) fn decompress_zstd(input: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -407,7 +420,6 @@ type FrameSource<R> = std::io::Chain<std::io::Cursor<[u8; 4]>, R>;
 pub(crate) struct ZstdFrames<R: std::io::Read> {
     reader: Option<R>,
     decoder: Option<ruzstd::decoding::StreamingDecoder<FrameSource<R>, ruzstd::decoding::FrameDecoder>>,
-    frames: usize,
 }
 
 impl<R: std::io::Read> ZstdFrames<R> {
@@ -415,7 +427,6 @@ impl<R: std::io::Read> ZstdFrames<R> {
         Self {
             reader: Some(reader),
             decoder: None,
-            frames: 0,
         }
     }
 
@@ -471,23 +482,19 @@ impl<R: std::io::Read> std::io::Read for ZstdFrames<R> {
                     Ok(0) => {
                         let decoder = self.decoder.take().expect("decoder present");
                         self.reader = Some(decoder.into_inner().into_inner().1);
-                        self.frames += 1;
                     }
                     Ok(n) => return Ok(n),
-                    // A torn final frame (crash mid-write) keeps the frames
-                    // decoded before it.
-                    Err(_) if self.frames > 0 => {
+                    // Everything decoded so far was already handed out. The
+                    // damage is reported once and then reads as the end, so a
+                    // reader that skips errors cannot loop forever.
+                    Err(error) => {
                         self.decoder = None;
-                        return Ok(0);
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
                 }
             }
-            match self.open_next_frame() {
-                Ok(true) => {}
-                Ok(false) => return Ok(0),
-                Err(_) if self.frames > 0 => return Ok(0),
-                Err(error) => return Err(error),
+            if !self.open_next_frame()? {
+                return Ok(0);
             }
         }
     }

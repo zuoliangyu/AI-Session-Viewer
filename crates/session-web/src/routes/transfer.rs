@@ -9,7 +9,8 @@ use axum::response::{IntoResponse, Json, Response};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use session_core::transfer::{
-    self, ExportRequest, ImportOptions, ImportPreview, RelocatePreview, RelocateRequest, TransferJob,
+    self, ExportPreview, ExportRequest, ImportOptions, ImportPreview, RelocatePreview,
+    RelocateRequest, TransferJob,
 };
 use tokio::io::AsyncWriteExt;
 
@@ -35,6 +36,14 @@ pub struct JobResponse {
 #[serde(rename_all = "camelCase")]
 pub struct UploadResponse {
     pub upload_id: String,
+}
+
+pub async fn export_preview(Json(request): Json<ExportRequest>) -> Result<Json<ExportPreview>, ApiError> {
+    tokio::task::spawn_blocking(move || transfer::export_preview(&request))
+        .await
+        .map_err(internal)?
+        .map(Json)
+        .map_err(bad_request)
 }
 
 pub async fn start_export(Json(request): Json<ExportRequest>) -> Result<Json<JobResponse>, ApiError> {

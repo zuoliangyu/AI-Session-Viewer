@@ -26,9 +26,9 @@ The viewer reads local session files. Browsing does not upload them to a cloud s
 
 **Interface language:** Chinese is the default on every system. To use English, click **设置 (Settings)** in the lower-left corner, open **显示设置 (Display)**, and select **English** under **界面语言 / Language**. The change takes effect immediately and is remembered after restarting. Session content and custom names are not translated.
 
-**Fixed in v3.8.1** — On macOS, menu items such as **Delete session** in the session card's action menu now respond when clicked; clicking outside the menu still closes it. Since v3.8.0, press `Ctrl+F` (`⌘F` on macOS) to search a whole conversation and choose Text only, Smart or Full in `Aa`. [Try the demo](https://zuoliangyu.github.io/AI-Session-Viewer/en/) · [Read the changelog](./CHANGELOG.md#381---2026-12-21)
+**New in v3.9.0** — Compressed and archived Codex sessions can be browsed, searched, and transferred. Deleting a Claude project now moves its memory and sub-agent records to the recycle bin too, and usage statistics survive when sessions are cleaned up. Also new: multi-word search, quick switching (`Ctrl/⌘+P`), usage export, and an activity heatmap. [Try the demo](https://zuoliangyu.github.io/AI-Session-Viewer/en/) · [Read the changelog](./CHANGELOG.md#390---2026-12-23)
 
-**Upgrade notes:** **Repair thinking blocks** rewrites the original session file in place after backing it up to the `repair-backups` folder in the app data directory; exit any Claude Code using the session first. Building from source requires **Rust ≥ 1.91**. Clippy, Rust tests, and the TypeScript check for this release are verified by CI.
+**Upgrade notes:** If you run the web server with `--allow-no-auth` and open it by LAN IP or domain, add that address to `--allowed-origins`. Docker users: copy `/root/.config/ai-session-viewer` out of the old container before recreating it. `.msi` installs of 3.8.1 or earlier need this version installed by hand once. Building from source requires **Rust ≥ 1.91**.
 
 > ⚠️ **Upgrading from 2.x:** 3.0.0 contains breaking changes (web bind address, token requirement, chat scope). See [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30).
 
@@ -55,16 +55,18 @@ Download an installer or portable package from [Releases](https://github.com/zuo
 
 | Platform | Packages |
 |---|---|
-| Windows | `.msi`, NSIS `.exe`, or portable `.zip` |
+| Windows | `.exe` (NSIS) or `.msi` installer with in-app updates, or portable `.zip` updated by hand |
 | macOS (Universal) | `.dmg` for Intel and Apple Silicon |
-| Linux | `.deb` or `.AppImage` |
+| Linux | `.deb`, `.rpm`, or `.AppImage` |
+
+> Version 3.8.1 and earlier mistake `.msi` installs for the portable build and only open the download page. Install a newer version by hand once; in-app updates work from then on.
 
 Open the application to scan local session directories. You must have used at least one supported CLI and have its session files available.
 
 | Source | Session location |
 |---|---|
 | Claude Code | `~/.claude/projects/` |
-| Codex CLI | `~/.codex/sessions/` |
+| Codex CLI | `~/.codex/sessions/`, `~/.codex/archived_sessions/` |
 | Grok CLI | `$GROK_HOME/sessions/`, or `~/.grok/sessions/` |
 | Oh My Pi | Default/named profile session directories under `~/.omp/agent/`, or an initialized `$XDG_DATA_HOME/omp/` on Linux/macOS |
 | Gemini CLI | `~/.gemini/tmp/<project>/chats/` |
@@ -89,10 +91,10 @@ Options, Docker, security advice, and multiple machines: [docs/deployment.en.md]
 | Reading | Smart mode groups consecutive tool activity and reasoning. Text only retains prose and tool error alerts. Full shows individual messages. Use `Aa` to adjust text, spacing, column width and code wrapping. Long code blocks can be expanded or copied. |
 | Continuous scrolling | Scrolling loads adjacent messages in either direction. Load all works from the middle too. Jump between questions or use focus mode to hide navigation and the composer (`Esc` to exit). The main pane remembers the last 100 reading positions locally by node, source and session. Direct links take priority. |
 | Find in conversation | Press `Ctrl+F` (`⌘F` on macOS) in the message view to search all saved questions and replies, optionally including reasoning, tool calls and output. Use `Enter` / `Shift+Enter` to cycle through matches and `Esc` to close. Search matches literal source text, ignores ASCII case and shows highlighted excerpts for long blocks. |
-| Organizing | Aliases, tags, bookmarks, export (JSON / Markdown / HTML), batch delete to the recycle bin |
+| Organizing | Aliases, tags, bookmarks, Git worktrees grouped by repository, export (JSON / Markdown / HTML; everything, with tool summaries, or conversation only), batch delete to the recycle bin |
 | Keep working | One-click terminal resume (all six sources; Antigravity CLI sessions only), fork from any question; in-app chat for Claude and Codex; repair Claude thinking blocks that fail with 400 after a provider switch |
 | Session transfer | Export whole sources or chosen projects into one `.zip` and import it on another computer, with path mapping and skip / backup-and-overwrite on conflicts (Antigravity: backup export only); move a project folder on this machine and its sessions follow |
-| Search and stats | Cross-project full-text search; tokens, costs, and per-request bills for all six sources (cc-switch accounting: per-message deduplication, subagents and compressed Codex sessions included, tool-reported costs preferred), priced from LiteLLM's community price list (optional daily online update) |
+| Search and stats | Full-text search across all projects of the current source, with an optional index; tokens, costs, and per-request bills for all six sources (cc-switch accounting: per-message deduplication, subagents and compressed Codex sessions included, tool-reported costs preferred), kept after sessions are deleted and exportable as CSV / JSON; priced from LiteLLM's community price list (optional daily online update) |
 | Web and machines | `session-web` in the browser, multiple nodes, token and origin checks |
 | More | Per-source Skills (including the shared `~/.agents/skills`), MCP / plugin configuration across machines, Codex provider sync and old-session repair, invalid-item cleanup, two-level sidebar and Apps page, Chinese/English UI, in-app updates |
 

@@ -31,6 +31,7 @@ pub async fn get_request_log(
     page: Option<usize>,
     page_size: Option<usize>,
     time_zone: Option<String>,
+    source_deleted: Option<bool>,
 ) -> Result<RequestLogPage, String> {
     let filter = RequestLogFilter {
         source,
@@ -40,6 +41,7 @@ pub async fn get_request_log(
         end_date: end_date.filter(|s| !s.is_empty()),
         model: model.filter(|s| !s.is_empty()),
         time_zone: time_zone.filter(|s| !s.is_empty()),
+        source_deleted,
     };
     let page = page.unwrap_or(0);
     let page_size = page_size.unwrap_or(200);

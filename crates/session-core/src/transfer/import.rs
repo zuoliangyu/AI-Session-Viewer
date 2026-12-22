@@ -10,11 +10,12 @@ use zip::ZipArchive;
 
 use super::archive::{self, ArchivedBookmark, Manifest, ManifestFile, ManifestProject, ManifestSession, Remap};
 use super::{
-    copy_with_progress, ConflictPolicy, ImportOptions, ImportPreview, ImportReport, JobHandle,
-    PreviewProject, PreviewSource, SourceReport, CANCELLED,
+    copy_with_progress, edit_json_file, ConflictPolicy, CountedReader, ImportOptions, ImportPreview,
+    ImportReport, JobHandle, PreviewProject, PreviewSource, SourceReport, CANCELLED,
 };
 use crate::metadata::{self, MetadataFile};
 use crate::paths::SessionSourceKind;
+use crate::provider::common::ZstdFrames;
 use crate::provider::{claude, codex, gemini, grok, omp};
 use crate::provider_sync::sqlite_state::{self, ImportedThread};
 
@@ -169,24 +170,30 @@ impl ProjectTarget {
         }
     }
 
+    /// Where an archived file lands, relative to the source root. A
+    /// compressed rollout whose paths are rewritten is stored uncompressed.
     fn rel(&self, rel: &str) -> String {
         match &self.project_dir {
             Some(dir) => match rel.split_once('/') {
                 Some((_, rest)) => format!("{dir}/{rest}"),
                 None => dir.clone(),
             },
+            None if self.kind == SessionSourceKind::Codex && self.remap.is_some() => {
+                rel.strip_suffix(".zst").unwrap_or(rel).to_string()
+            }
             None => rel.to_string(),
         }
     }
 
-    /// Paths that make up the session locally; the first one decides whether
-    /// the session already exists.
+    /// Paths that make up the session locally.
     fn session_units(&self, root: &Path, primary: &Path) -> Vec<PathBuf> {
         match self.kind {
             SessionSourceKind::Claude | SessionSourceKind::Omp => {
                 vec![primary.to_path_buf(), primary.with_extension("")]
             }
-            SessionSourceKind::Codex | SessionSourceKind::Gemini | SessionSourceKind::Antigravity => {
+            // The same thread may be compressed or archived on this machine.
+            SessionSourceKind::Codex => codex::rollout_forms(Some(root), primary),
+            SessionSourceKind::Gemini | SessionSourceKind::Antigravity => {
                 vec![primary.to_path_buf()]
             }
             SessionSourceKind::Grok => vec![primary
@@ -194,6 +201,15 @@ impl ProjectTarget {
                 .filter(|dir| *dir != root)
                 .unwrap_or(primary)
                 .to_path_buf()],
+        }
+    }
+
+    /// Whether `units` (see [`Self::session_units`]) say the session exists:
+    /// any form of a Codex rollout, else the transcript itself.
+    fn exists(&self, units: &[PathBuf]) -> bool {
+        match self.kind {
+            SessionSourceKind::Codex => units.iter().any(|unit| unit.exists()),
+            _ => units.first().is_some_and(|unit| unit.exists()),
         }
     }
 }
@@ -278,23 +294,23 @@ fn register_gemini_project(root: &Path, dir: &str, project_path: &str) -> Result
     let Some(registry_path) = gemini_registry_path() else {
         return Ok(());
     };
-    let mut registry: Value = match fs::read(&registry_path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("Gemini CLI 的 projects.json 已损坏，未登记项目：{e}"))?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({ "projects": {} }),
-        Err(error) => return Err(format!("读取 {} 失败：{error}", registry_path.display())),
-    };
-    if !registry.get("projects").is_some_and(Value::is_object) {
-        registry["projects"] = json!({});
-    }
-    let Some(projects) = registry.get_mut("projects").and_then(Value::as_object_mut) else {
-        return Ok(());
-    };
-    if projects.keys().any(|root| gemini_project_key(root) == key) {
-        return Ok(());
-    }
-    projects.insert(key, json!(dir));
-    write_json_atomic(&registry_path, &registry)
+    edit_json_file(&registry_path, Some(json!({ "projects": {} })), |registry| {
+        if !registry.is_object() {
+            return Err("Gemini CLI 的 projects.json 格式无效，未登记项目".to_string());
+        }
+        if !registry.get("projects").is_some_and(Value::is_object) {
+            registry["projects"] = json!({});
+        }
+        let Some(projects) = registry.get_mut("projects").and_then(Value::as_object_mut) else {
+            return Ok(false);
+        };
+        if projects.keys().any(|root| gemini_project_key(root) == key) {
+            return Ok(false);
+        }
+        projects.insert(key.clone(), json!(dir));
+        Ok(true)
+    })
+    .map(|_| ())
 }
 
 /// Copy a Gemini CLI session, pointing its `projectHash` at the new project
@@ -346,13 +362,7 @@ fn rewrite_gemini_session(
 
 fn session_exists(target: &ProjectTarget, root: &Path, session: &ManifestSession) -> bool {
     join_rel(root, &target.rel(&session.primary))
-        .map(|primary| {
-            target
-                .session_units(root, &primary)
-                .first()
-                .is_some_and(|unit| unit.exists())
-        })
-        .unwrap_or(false)
+        .is_ok_and(|primary| target.exists(&target.session_units(root, &primary)))
 }
 
 fn project_bytes(project: &ManifestProject) -> (u64, u64) {
@@ -425,30 +435,27 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Copy a transcript line by line, applying `rewrite` (the cwd fields for
 /// transcripts) only to lines that mention the old path; every
-/// other byte is preserved. Returns `(bytes read, lines rewritten)`.
+/// other byte is preserved. Returns the number of lines rewritten. Progress
+/// is reported by `input` (see [`CountedReader`]).
 pub(super) fn rewrite_jsonl(
     input: impl Read,
     output: &mut impl Write,
     remap: &Remap,
     rewrite: fn(&mut Value, &Remap) -> bool,
     job: &JobHandle,
-) -> std::io::Result<(u64, usize)> {
+) -> std::io::Result<usize> {
     let needle = remap.needle();
     let mut reader = BufReader::with_capacity(256 * 1024, input);
     let mut line = Vec::new();
-    let mut total = 0u64;
     let mut changed = 0usize;
     loop {
         if job.cancelled() {
             return Err(std::io::Error::other(CANCELLED));
         }
         line.clear();
-        let read = reader.read_until(b'\n', &mut line)?;
-        if read == 0 {
+        if reader.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        total += read as u64;
-        job.add_bytes(read as u64);
         let rewritten = if contains(&line, needle.as_bytes()) {
             std::str::from_utf8(&line).ok().and_then(|text| {
                 let body = text.trim_end_matches(['\r', '\n']);
@@ -467,7 +474,7 @@ pub(super) fn rewrite_jsonl(
             None => output.write_all(&line)?,
         }
     }
-    Ok((total, changed))
+    Ok(changed)
 }
 
 /// How an archived file is rewritten while extracting.
@@ -509,13 +516,21 @@ fn write_entry(
     let mut writer = BufWriter::new(output);
 
     let is_jsonl = name.ends_with(".jsonl");
+    let is_compressed = codex::is_compressed_rollout(Path::new(&file.path));
     let result = (|| -> std::io::Result<u64> {
         let read = match rewrite {
             Rewrite::GeminiHash(hash) => {
                 rewrite_gemini_session(&mut entry, &mut writer, hash, is_jsonl, job)?
             }
             Rewrite::Cwd(remap) if is_jsonl => {
-                rewrite_jsonl(&mut entry, &mut writer, remap, archive::rewrite_cwd_fields, job)?.0
+                let mut input = CountedReader { inner: &mut entry, job, bytes: 0 };
+                if is_compressed {
+                    let decoded = ZstdFrames::new(BufReader::new(&mut input));
+                    rewrite_jsonl(decoded, &mut writer, remap, archive::rewrite_cwd_fields, job)?;
+                } else {
+                    rewrite_jsonl(&mut input, &mut writer, remap, archive::rewrite_cwd_fields, job)?;
+                }
+                input.bytes
             }
             Rewrite::Cwd(remap) if name == "summary.json" => {
                 let mut bytes = Vec::new();
@@ -594,6 +609,7 @@ fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
 }
 
 /// Move a file or directory, falling back to copy + delete across devices.
+/// On failure `source` is complete again, or the error names the full copy.
 pub(super) fn move_path(source: &Path, destination: &Path) -> Result<(), String> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败：{e}"))?;
@@ -601,21 +617,21 @@ pub(super) fn move_path(source: &Path, destination: &Path) -> Result<(), String>
     if fs::rename(source, destination).is_ok() {
         return Ok(());
     }
-    copy_tree(source, destination).map_err(|e| format!("备份 {} 失败：{e}", source.display()))?;
-    let removed = if source.is_dir() {
-        fs::remove_dir_all(source)
-    } else {
-        fs::remove_file(source)
-    };
-    removed.map_err(|e| format!("移除旧文件 {} 失败：{e}", source.display()))
-}
-
-pub(super) fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let temporary = path.with_extension("json.asv-import");
-    fs::write(&temporary, value.to_string()).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
-    fs::rename(&temporary, path).map_err(|e| {
-        let _ = fs::remove_file(&temporary);
-        format!("保存 {} 失败：{e}", path.display())
+    // Only what this call created may be removed again.
+    let created = fs::symlink_metadata(destination).is_err();
+    if let Err(e) = copy_tree(source, destination) {
+        if created {
+            let _ = crate::recyclebin::remove_path(destination);
+        }
+        return Err(format!("备份 {} 失败：{e}", source.display()));
+    }
+    crate::recyclebin::remove_path(source).map_err(|e| {
+        let detail = if created {
+            crate::recyclebin::undo_partial_removal(source, destination, e).to_string()
+        } else {
+            format!("{e}；完整副本保留在 {}", destination.display())
+        };
+        format!("移除旧文件 {} 失败：{detail}", source.display())
     })
 }
 
@@ -690,7 +706,7 @@ impl Importer<'_> {
         let source = archive::source_name(target.kind);
         let primary = join_rel(root, &target.rel(&session.primary))?;
         let units = target.session_units(root, &primary);
-        let exists = units.first().is_some_and(|unit| unit.exists());
+        let exists = target.exists(&units);
         if exists && self.policy == ConflictPolicy::Skip {
             skip_progress(self.job, &session.files);
             return Ok(Outcome::Skipped);
@@ -869,7 +885,10 @@ impl Importer<'_> {
                         .zip(present.remap.as_ref())
                         .and_then(|(cwd, remap)| remap.apply(cwd));
                     let thread = ImportedThread {
-                        rollout_path: present.path.to_string_lossy().into_owned(),
+                        // Codex records compressed threads under their plain name.
+                        rollout_path: codex::plain_rollout_path(&present.path)
+                            .to_string_lossy()
+                            .into_owned(),
                         cwd,
                         row,
                     };
@@ -1002,7 +1021,6 @@ fn merge_claude_index(
     written: &HashMap<String, PathBuf>,
     target: &ProjectTarget,
 ) -> Result<(), String> {
-    static INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if written.is_empty() {
         return Ok(());
     }
@@ -1032,32 +1050,30 @@ fn merge_claude_index(
         return Ok(());
     }
 
-    let _guard = INDEX_LOCK.lock().map_err(|e| e.to_string())?;
     let index_path = root.join(dir_name).join("sessions-index.json");
-    let mut index: Value = if index_path.exists() {
-        let bytes = fs::read(&index_path).map_err(|e| e.to_string())?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| format!("本机 Claude 会话索引损坏，未合并：{e}"))?
-    } else {
-        json!({ "version": 1, "entries": [] })
-    };
-    if index.get("originalPath").is_none() {
-        if let Some(path) = &target.project_path {
-            index["originalPath"] = json!(path);
+    edit_json_file(&index_path, Some(json!({ "version": 1, "entries": [] })), |index| {
+        if !index.is_object() {
+            return Err("本机 Claude 会话索引格式无效，未合并".to_string());
         }
-    }
-    let list = index
-        .get_mut("entries")
-        .and_then(Value::as_array_mut)
-        .ok_or("本机 Claude 会话索引缺少 entries")?;
-    list.retain(|entry| {
-        entry
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .is_none_or(|id| !written.contains_key(id))
-    });
-    list.extend(entries);
-    write_json_atomic(&index_path, &index)
+        if index.get("originalPath").is_none() {
+            if let Some(path) = &target.project_path {
+                index["originalPath"] = json!(path);
+            }
+        }
+        let list = index
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .ok_or("本机 Claude 会话索引缺少 entries")?;
+        list.retain(|entry| {
+            entry
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !written.contains_key(id))
+        });
+        list.extend(entries.iter().cloned());
+        Ok(true)
+    })
+    .map(|_| ())
 }
 
 pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions) -> Result<(), String> {
@@ -1138,6 +1154,15 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
                 job.update(|job| job.current_item = Some(format!("{name}/{}", session.primary)));
                 let outcome = importer.import_session((&root, &canonical_root), &target, session);
                 let primary_path = join_rel(&root, &target.rel(&session.primary))?;
+                // A kept local copy may be compressed or archived.
+                let primary_path = if kind == SessionSourceKind::Codex {
+                    codex::rollout_forms(Some(&root), &primary_path)
+                        .into_iter()
+                        .find(|form| form.is_file())
+                        .unwrap_or(primary_path)
+                } else {
+                    primary_path
+                };
                 let (is_written, overwritten) = match outcome {
                     Ok(Outcome::Imported) => {
                         report.imported += 1;
@@ -1207,8 +1232,14 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
             importer.import_codex_extras(&root);
             job.set_phase("copying");
         }
-        if kind == SessionSourceKind::Gemini {
-            importer.import_viewer_meta("gemini", archive::GEMINI_VIEWER_META);
+        let viewer_meta = match kind {
+            SessionSourceKind::Gemini => Some(archive::GEMINI_VIEWER_META),
+            SessionSourceKind::Grok => Some(archive::GROK_VIEWER_META),
+            SessionSourceKind::Omp => Some(archive::OMP_VIEWER_META),
+            _ => None,
+        };
+        if let Some(entry) = viewer_meta {
+            importer.import_viewer_meta(archive::source_name(kind), entry);
         }
         importer.report.sources.push(report);
         if cancelled {
@@ -1239,6 +1270,152 @@ pub(super) fn run(job: &JobHandle, archive_path: &Path, options: &ImportOptions)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("asv-transfer-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn rollout(id: &str, cwd: &str) -> String {
+        format!(
+            "{}\n{}\n",
+            json!({"type": "session_meta", "payload": {"id": id, "cwd": cwd, "source": "cli"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}]}}),
+        )
+    }
+
+    /// Export a Codex home with a plain, a compressed and an archived rollout.
+    fn exported(source: &Path, archive_path: &Path) -> super::super::ExportSummary {
+        use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+        let day = source.join("sessions").join("2026").join("01").join("02");
+        let archived = source.join("archived_sessions");
+        fs::create_dir_all(&day).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        fs::write(day.join("rollout-2026-01-02T00-00-00-plain.jsonl"), rollout("plain", "/w")).unwrap();
+        fs::write(
+            day.join("rollout-2026-01-02T00-00-00-zst.jsonl.zst"),
+            compress_to_vec(rollout("zst", "/w").as_bytes(), CompressionLevel::Fastest),
+        )
+        .unwrap();
+        fs::write(
+            archived.join("rollout-2026-01-02T00-00-00-old.jsonl.zst"),
+            compress_to_vec(rollout("old", "/w").as_bytes(), CompressionLevel::Fastest),
+        )
+        .unwrap();
+        // Neither can be exported; both must be reported.
+        fs::write(day.join("rollout-2026-01-02T00-00-00-broken.jsonl.zst"), "not zstd").unwrap();
+        fs::write(day.join("rollout-2026-01-02T00-00-00-other.jsonl.gz"), "gz").unwrap();
+        super::super::export::export_codex_home(source, archive_path).unwrap()
+    }
+
+    fn import_into(root: &Path, archive_path: &Path, to: Option<&str>) -> Vec<Outcome> {
+        let (zip, manifest) = open_archive(archive_path).unwrap();
+        assert_eq!(manifest.version, 2);
+        let job = JobHandle::for_test();
+        let mut importer = Importer {
+            job: &job,
+            zip,
+            policy: ConflictPolicy::Skip,
+            backup_dir: None,
+            report: ImportReport::default(),
+            present: HashMap::new(),
+            by_id: HashMap::new(),
+        };
+        let options = ImportOptions {
+            path_mappings: to
+                .map(|to| super::super::PathMapping {
+                    source: "codex".to_string(),
+                    project_id: "/w".to_string(),
+                    target_path: to.to_string(),
+                })
+                .into_iter()
+                .collect(),
+            ..ImportOptions::default()
+        };
+        fs::create_dir_all(root).unwrap();
+        let canonical = root.canonicalize().unwrap();
+        let project = &manifest.sources[0].projects[0];
+        let target = ProjectTarget::new(SessionSourceKind::Codex, project, Some(&options), Some(root));
+        project
+            .sessions
+            .iter()
+            .map(|session| importer.import_session((root, &canonical), &target, session).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn compressed_rollouts_survive_an_export_and_import() {
+        let dir = TestDir::new();
+        let source = dir.0.join("source");
+        let archive_path = dir.0.join("sessions.zip");
+        let summary = exported(&source, &archive_path);
+        assert_eq!(summary.session_count, 3);
+
+        // What was left out, with the reason.
+        use super::super::OmissionReason;
+        let omitted: Vec<(OmissionReason, usize)> =
+            summary.omissions.iter().map(|o| (o.reason, o.count)).collect();
+        assert_eq!(omitted.len(), 2);
+        assert!(omitted.contains(&(OmissionReason::Unreadable, 1)));
+        assert!(omitted.contains(&(OmissionReason::Unsupported, 1)));
+
+        // Without a new path the compressed files come back byte for byte.
+        let same = dir.0.join("same");
+        assert_eq!(import_into(&same, &archive_path, None).len(), 3);
+        for rel in [
+            "sessions/2026/01/02/rollout-2026-01-02T00-00-00-plain.jsonl",
+            "sessions/2026/01/02/rollout-2026-01-02T00-00-00-zst.jsonl.zst",
+            "archived_sessions/rollout-2026-01-02T00-00-00-old.jsonl.zst",
+        ] {
+            assert_eq!(fs::read(same.join(rel)).unwrap(), fs::read(source.join(rel)).unwrap());
+        }
+        // Importing again finds every session, whatever its form.
+        let again = import_into(&same, &archive_path, Some("/moved"));
+        assert!(again.iter().all(|outcome| matches!(outcome, Outcome::Skipped)));
+
+        // A new project path is written into decompressed copies.
+        let moved = dir.0.join("moved");
+        import_into(&moved, &archive_path, Some("/moved"));
+        let files = codex::scan_rollouts(&moved);
+        assert_eq!(files.len(), 3);
+        for file in files {
+            assert!(!codex::is_compressed_rollout(&file));
+            assert_eq!(codex::extract_session_meta(&file).unwrap().cwd, "/moved");
+        }
+    }
+
+    #[test]
+    fn json_edits_keep_concurrent_changes_and_unknown_fields() {
+        let dir = TestDir::new();
+        let path = dir.0.join("index.json");
+        fs::write(&path, r#"{"entries":[],"custom":1}"#).unwrap();
+        let mut attempts = 0;
+        let written = edit_json_file(&path, None, |value| {
+            attempts += 1;
+            if attempts == 1 {
+                // The CLI writes while this edit is in progress.
+                fs::write(&path, r#"{"entries":["cli"],"custom":1}"#).unwrap();
+            }
+            value["entries"].as_array_mut().unwrap().push(json!("viewer"));
+            Ok(true)
+        })
+        .unwrap();
+        assert!(written);
+        assert_eq!(attempts, 2);
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value, json!({"entries": ["cli", "viewer"], "custom": 1}));
+        assert!(!edit_json_file(&dir.0.join("none.json"), None, |_| Ok(true)).unwrap());
+    }
 
     #[test]
     fn gemini_project_hash_matches_the_cli() {

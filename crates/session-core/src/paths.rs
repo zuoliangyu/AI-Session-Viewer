@@ -3,7 +3,7 @@
 //! Every API entry that accepts a user-supplied session file path *must* run
 //! it through [`validate_session_file`] before reading or modifying the file.
 //! The validation rejects:
-//!   - non-existent or non-`.jsonl` paths
+//!   - non-existent or non-`.jsonl` paths (Codex also has `.jsonl.zst`)
 //!   - paths outside the source's allowed root
 //!     (`~/.claude/projects/`, `$CODEX_HOME/sessions/` or
 //!     `$CODEX_HOME/archived_sessions/`, or `~/.grok/sessions/`)
@@ -55,6 +55,23 @@ impl SessionSourceKind {
             Self::Gemini => gemini::SOURCE,
             Self::Antigravity => antigravity::SOURCE,
         }
+    }
+}
+
+/// A path without the Windows verbatim prefix (`\\?\C:\…` → `C:\…`,
+/// `\\?\UNC\server\…` → `\\server\…`) that `canonicalize` adds. Everything
+/// stored in an index or sent to the UI uses this form, so the same file is
+/// never known under two spellings.
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -300,6 +317,12 @@ pub fn validate_session_file(source: &str, file_path: &str) -> Result<PathBuf, S
     }
     let kind = SessionSourceKind::parse(source)?;
     let requested = PathBuf::from(file_path);
+    // Codex may have compressed or archived the thread since the path was
+    // listed or bookmarked; follow it. The result is validated all the same.
+    let requested = match kind {
+        SessionSourceKind::Codex => codex::resolve_rollout_path(&requested).unwrap_or(requested),
+        _ => requested,
+    };
     let canonical = requested
         .canonicalize()
         .map_err(|e| format!("Failed to resolve session file: {}", e))?;
@@ -307,7 +330,13 @@ pub fn validate_session_file(source: &str, file_path: &str) -> Result<PathBuf, S
     if !canonical.is_file() {
         return Err(format!("Session file not found: {}", file_path));
     }
-    if canonical.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+    let is_jsonl = canonical.extension().and_then(|ext| ext.to_str()) == Some("jsonl");
+    let is_rollout = kind == SessionSourceKind::Codex
+        && canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(codex::is_rollout_name);
+    if !is_jsonl && !is_rollout {
         return Err("Session file must be a .jsonl file".to_string());
     }
 
@@ -353,6 +382,14 @@ mod tests {
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("ai-session-viewer-paths-{unique}"))
+    }
+
+    #[test]
+    fn verbatim_prefixes_are_removed() {
+        let strip = |path: &str| strip_verbatim(Path::new(path)).to_string_lossy().into_owned();
+        assert_eq!(strip(r"\\?\C:\Users\a"), r"C:\Users\a");
+        assert_eq!(strip(r"\\?\UNC\server\share"), r"\\server\share");
+        assert_eq!(strip("/home/a"), "/home/a");
     }
 
     #[test]

@@ -854,10 +854,11 @@ fn session_entry(
         alias: None,
         tags: None,
         status: status_for(info.message_count),
+        ..Default::default()
     })
 }
 
-fn load_all_sessions() -> Vec<SessionIndexEntry> {
+pub(crate) fn load_all_sessions() -> Vec<SessionIndexEntry> {
     let files = transcript_files();
     let summaries = load_summaries();
     let mut cache = transcripts_cache().lock();

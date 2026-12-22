@@ -15,6 +15,7 @@ import {
 import type { ModelInfo } from "../../types/chat";
 import { useShallow } from "zustand/react/shallow";
 import { EscapeToClose } from "../common/EscapeToClose";
+import { isImeKey } from "../../utils/keyboard";
 
 interface Props {
   paneId?: string;
@@ -130,6 +131,7 @@ export function ModelSelector({
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (showAddInput) return; // let add input handle keys
+    if (isImeKey(e.nativeEvent)) return;
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();
@@ -238,6 +240,7 @@ export function ModelSelector({
               value={newModelId}
               onChange={(e) => setNewModelId(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeKey(e.nativeEvent)) return;
                 if (e.key === "Enter") {
                   e.preventDefault();
                   handleAddModel();

@@ -25,4 +25,11 @@ pub struct ProjectEntry {
     /// bucketed by the rollout file's date. Real cwd projects keep this false.
     #[serde(default)]
     pub is_virtual: bool,
+    /// Path of the repository this project is a linked Git worktree of.
+    /// Filled in by `sources` for display; providers leave it empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_of: Option<String>,
+    /// Name of that worktree; set together with `worktree_of`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_name: Option<String>,
 }

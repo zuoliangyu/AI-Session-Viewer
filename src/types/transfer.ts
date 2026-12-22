@@ -59,6 +59,30 @@ export interface TransferPreview {
 
 export type TransferJobState = "running" | "completed" | "failed" | "cancelled";
 
+/** Why content is missing from an export. */
+export type TransferOmissionReason =
+  | "unreadable"
+  | "unsupported"
+  | "unrecognized"
+  | "disappeared"
+  | "sourceFailed";
+
+export interface TransferExportOmission {
+  source: string;
+  reason: TransferOmissionReason;
+  count: number;
+  /** A few affected files, or the error of a source that could not be read. */
+  examples: string[];
+}
+
+export interface TransferExportPreview {
+  projectCount: number;
+  sessionCount: number;
+  fileCount: number;
+  totalBytes: number;
+  omissions: TransferExportOmission[];
+}
+
 export interface TransferExportSummary {
   outputPath: string;
   fileName: string;
@@ -67,6 +91,8 @@ export interface TransferExportSummary {
   fileCount: number;
   totalBytes: number;
   archiveBytes: number;
+  /** Missing on nodes older than 3.9. */
+  omissions?: TransferExportOmission[];
 }
 
 export interface TransferSourceReport {

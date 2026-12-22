@@ -122,6 +122,29 @@ pub async fn find_in_session(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MessageImageQuery {
+    pub source: String,
+    pub file_path: String,
+    pub image_ref: String,
+}
+
+/// Fetch one image of a message, only after the user asked for it.
+pub async fn get_message_image(
+    Query(params): Query<MessageImageQuery>,
+) -> Result<Json<session_core::models::message::MessageImage>, (StatusCode, String)> {
+    let resolved_path = resolve_session_file_path(&params.source, &params.file_path)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    tokio::task::spawn_blocking(move || {
+        session_core::sources::load_message_image(&params.source, &resolved_path, &params.image_ref)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map(Json)
+    .map_err(|error| (StatusCode::UNPROCESSABLE_ENTITY, error))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MessageLocationQuery {
     pub source: String,
     pub file_path: String,

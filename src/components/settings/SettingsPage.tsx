@@ -31,15 +31,17 @@ import {
 import { useShallow } from "zustand/react/shallow";
 
 import { PageHeader } from "../common/PageHeader";
-import { BookOpen, CircleDollarSign, Info, LayoutGrid, MessageSquare, Monitor, Moon, RefreshCcw, SlidersHorizontal, Sun } from "lucide-react";
+import { LayoutGrid, Monitor, Moon, Sun } from "lucide-react";
 import { useTheme } from "../../hooks/useTheme";
+import { getSettingsSections, type SettingsSection } from "./sections";
 import { PricingSettingsTab } from "./PricingSettings";
+import { SearchIndexSettings } from "./SearchIndexSettings";
+import { UsageLedgerSettings } from "./UsageLedgerSettings";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { shortcutLabel } from "../../utils/keyboard";
 
 declare const __IS_TAURI__: boolean;
 declare const __APP_VERSION__: string;
-
-type SettingsSection = "general" | "chat" | "pricing" | "update" | "guide" | "about";
 
 const openExternal = async (url: string) => {
   if (__IS_TAURI__) {
@@ -55,14 +57,7 @@ const openExternal = async (url: string) => {
 export function SettingsPage() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const sections: { id: SettingsSection; label: string; icon: typeof Info }[] = [
-    { id: "general", label: t("显示设置"), icon: SlidersHorizontal },
-    { id: "chat", label: t("对话设置"), icon: MessageSquare },
-    { id: "pricing", label: t("模型价格"), icon: CircleDollarSign },
-    ...(__IS_TAURI__ ? [{ id: "update" as const, label: t("更新检查"), icon: RefreshCcw }] : []),
-    { id: "guide", label: t("使用说明"), icon: BookOpen },
-    { id: "about", label: t("关于作者"), icon: Info },
-  ];
+  const sections = getSettingsSections();
   const requested = searchParams.get("section") as SettingsSection | null;
   const section: SettingsSection = sections.some((item) => item.id === requested) ? requested! : "general";
 
@@ -87,8 +82,12 @@ export function SettingsPage() {
         <section className="min-w-0 flex-1 rounded-lg border border-border bg-card">
           {section === "chat" ? (
             <ChatSettingsTab />
+          ) : section === "search" ? (
+            <SearchIndexSettings />
           ) : section === "pricing" ? (
             <PricingSettingsTab onOpenLink={(url) => void openExternal(url)} />
+          ) : section === "usage" ? (
+            <UsageLedgerSettings />
           ) : section === "update" && __IS_TAURI__ ? (
             <div className="p-4">
               <UpdateIndicator />
@@ -103,6 +102,7 @@ export function SettingsPage() {
             <li>{t("Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 只有 CLI 会话支持续聊和删除（经 agy 永久删除），IDE 会话请在 IDE 中操作；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份")}</li>
             <li>{t("在「工具 → 应用」中选择侧栏显示哪些来源，并查看各来源的会话目录")}</li>
             <li>{t("项目列表点击进入对应项目的会话列表")}</li>
+            <li>{t("按 {{switcher}} 快速跳转到页面、来源、项目、最近会话或设置，按 {{shortcuts}} 查看全部快捷键", { switcher: shortcutLabel("P"), shortcuts: shortcutLabel("/") })}</li>
           </ul>
         </section>
         <section>
@@ -135,6 +135,7 @@ export function SettingsPage() {
             <li>{t("输入关键词跨项目搜索消息")}</li>
             <li>{t("标签筛选缩小搜索范围")}</li>
             <li>{t("点击结果直接跳转到对应消息")}</li>
+            <li>{t("会话较多时，可在「设置 → 搜索索引」开启索引，加快搜索")}</li>
           </ul>
         </section>
         <section>
@@ -685,17 +686,17 @@ const INSTALL_HINTS: Record<InstallMethod, { label: string; paths: string[]; tip
 
 function CopyCommandLine({ cmd }: { cmd: string }) {
   const { t } = useTranslation();
-  const { copied, markCopied } = useCopyFeedback(1500);
+  const { copied, copy } = useCopyFeedback(1500);
+  const [failed, setFailed] = useState(false);
   return (
     <div className="flex items-center gap-1.5 bg-muted/60 rounded px-2 py-1">
       <code className="flex-1 text-[11px] font-mono text-foreground select-all">{cmd}</code>
+      {failed && <span role="alert" className="text-[10px] text-destructive">{t("复制失败，请手动选择文本复制")}</span>}
       <button
-        onClick={() => {
-          navigator.clipboard.writeText(cmd);
-          markCopied();
-        }}
+        onClick={async () => setFailed(!await copy(cmd))}
         className="shrink-0 text-muted-foreground hover:text-foreground transition-colors"
         title={t("复制")}
+        aria-label={t("复制")}
       >
         {copied ? <Check className="w-3 h-3 text-success" /> : <Copy className="w-3 h-3" />}
       </button>

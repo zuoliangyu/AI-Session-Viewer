@@ -50,7 +50,7 @@ pub struct ResolvedCliCredentials {
 
 // ── Internal deserialization structures ──
 
-/// Claude's `~/.claude/settings.json`
+/// Claude's `settings.json` (in `~/.claude` or `$CLAUDE_CONFIG_DIR`)
 #[derive(Debug, Deserialize, Default)]
 struct ClaudeSettings {
     #[serde(default)]
@@ -183,8 +183,8 @@ pub(crate) fn get_credentials(source: &str) -> (String, String) {
 
 /// Read Codex config with full source attribution.
 fn read_codex_cli_config() -> Result<CliConfig, String> {
-    let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
-    let codex_dir = home.join(".codex");
+    let codex_dir =
+        crate::provider::codex::get_codex_home().ok_or("Cannot determine home directory")?;
     let toml_path = codex_dir.join("config.toml");
     let auth_path = codex_dir.join("auth.json");
 
@@ -277,11 +277,9 @@ fn read_codex_cli_config() -> Result<CliConfig, String> {
 
 /// Returns raw (api_key, base_url) for Codex — for internal use only.
 pub(crate) fn read_codex_credentials() -> (String, String) {
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return (String::new(), "https://api.openai.com".to_string()),
+    let Some(codex_dir) = crate::provider::codex::get_codex_home() else {
+        return (String::new(), "https://api.openai.com".to_string());
     };
-    let codex_dir = home.join(".codex");
 
     let auth: CodexAuth = read_json_file(&codex_dir.join("auth.json")).unwrap_or_default();
     let toml_cfg: CodexConfig = std::fs::read_to_string(codex_dir.join("config.toml"))
@@ -362,7 +360,9 @@ impl PipeIfEmpty for String {
 /// Returns (api_key, base_url, default_model, config_path).
 fn read_claude_config() -> Result<(String, String, String, String), String> {
     let home = dirs::home_dir().ok_or("Cannot determine home directory")?;
-    let settings_path = home.join(".claude").join("settings.json");
+    let settings_path = crate::parser::path_encoder::get_claude_home()
+        .ok_or("Cannot determine Claude config directory")?
+        .join("settings.json");
     let config_path_str = settings_path.display().to_string();
 
     let settings = read_json_file::<ClaudeSettings>(&settings_path).unwrap_or_default();
@@ -494,7 +494,9 @@ fn parse_shell_exports(content: &str, map: &mut HashMap<String, String>) {
 #[cfg(unix)]
 fn unquote(s: &str) -> String {
     let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+    // A lone quote opens a multi-line string; there is nothing to strip.
+    let quoted = |quote: char| s.len() >= 2 && s.starts_with(quote) && s.ends_with(quote);
+    if quoted('"') || quoted('\'') {
         s[1..s.len() - 1].to_string()
     } else {
         // Strip inline comment: `value # comment`
@@ -510,12 +512,13 @@ fn mask_key(key: &str) -> String {
     if key.is_empty() {
         return String::new();
     }
-    let len = key.len();
-    if len <= 8 {
-        return "*".repeat(len);
+    // By characters: a placeholder key may hold any text.
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() <= 8 {
+        return "*".repeat(chars.len());
     }
-    let prefix = &key[..3];
-    let suffix = &key[len - 4..];
+    let prefix: String = chars[..3].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
     format!("{}...{}", prefix, suffix)
 }
 

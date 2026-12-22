@@ -44,7 +44,7 @@ export function SessionCostBadge({ filePath }: { filePath: string }) {
         <DollarSign className="w-3 h-3" />
         <span>{isFullyPriced ? formatCost(summary.costUsd) : t("未定价")}</span>
         <span className="text-muted-foreground text-[10px] ml-1">
-          · {summary.requestCount} req
+          · {t("{{n}} 次请求", { n: summary.requestCount })}
         </span>
       </button>
 
@@ -63,18 +63,14 @@ function SessionCostModal({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const { copied, markCopied } = useCopyFeedback(1500);
+  const { copied, copy } = useCopyFeedback(1500);
+  const [copyFailed, setCopyFailed] = useState(false);
   const timeZone = useAppStore((state) => state.timeZone);
   const isFullyPriced = summary.requests.every((request) => request.isPriced);
 
   const handleCopy = async () => {
     const md = buildMarkdownTable(summary, timeZone);
-    try {
-      await navigator.clipboard.writeText(md);
-      markCopied();
-    } catch (e) {
-      console.error("clipboard write failed", e);
-    }
+    setCopyFailed(!await copy(md));
   };
 
   return (
@@ -101,6 +97,7 @@ function SessionCostModal({
                 : t("未定价")}{t("/次")}</span>
           </div>
           <div className="flex items-center gap-2">
+            {copyFailed && <span role="alert" className="text-xs text-destructive">{t("复制失败，请手动选择文本复制")}</span>}
             <button
               onClick={handleCopy}
               className="flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-border hover:bg-accent transition-colors"
@@ -146,10 +143,10 @@ function SessionCostModal({
               <tr className="text-[11px] text-muted-foreground">
                 <th className="text-left font-medium px-3 py-2">{t("时间")}</th>
                 <th className="text-left font-medium px-3 py-2">{t("模型")}</th>
-                <th className="text-right font-medium px-3 py-2">input</th>
+                <th className="text-right font-medium px-3 py-2">{t("输入")}</th>
                 <th className="text-right font-medium px-3 py-2">{t("cache 读")}</th>
                 <th className="text-right font-medium px-3 py-2">{t("cache 写")}</th>
-                <th className="text-right font-medium px-3 py-2">output</th>
+                <th className="text-right font-medium px-3 py-2">{t("输出")}</th>
                 <th className="text-right font-medium px-3 py-2">{t("耗时")}</th>
                 <th className="text-right font-medium px-3 py-2">{t("花费")}</th>
               </tr>

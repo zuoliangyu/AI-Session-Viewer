@@ -196,6 +196,78 @@ pub struct RelocateReport {
 
 // ── Job state ──
 
+/// Content of the selected sources that an export leaves out, one entry per
+/// source and reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOmission {
+    pub source: String,
+    pub reason: OmissionReason,
+    pub count: usize,
+    /// A few of the affected files (relative paths) or, for a source that
+    /// could not be read at all, the error.
+    pub examples: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OmissionReason {
+    /// The file could not be opened or read.
+    Unreadable,
+    /// A link, a file name or a place the archive cannot represent.
+    Unsupported,
+    /// A session whose header is missing or damaged, so it belongs nowhere.
+    Unrecognized,
+    /// The file was deleted or moved while exporting.
+    Disappeared,
+    /// Listing the source failed altogether.
+    SourceFailed,
+}
+
+/// Collects omissions, merged by source and reason.
+#[derive(Debug, Default)]
+pub(crate) struct Omissions(Vec<ExportOmission>);
+
+const OMISSION_EXAMPLES: usize = 5;
+
+impl Omissions {
+    pub(crate) fn add(&mut self, source: &str, reason: OmissionReason, example: String) {
+        let index = self
+            .0
+            .iter()
+            .position(|entry| entry.source == source && entry.reason == reason)
+            .unwrap_or_else(|| {
+                self.0.push(ExportOmission {
+                    source: source.to_string(),
+                    reason,
+                    count: 0,
+                    examples: Vec::new(),
+                });
+                self.0.len() - 1
+            });
+        let entry = &mut self.0[index];
+        entry.count += 1;
+        if entry.examples.len() < OMISSION_EXAMPLES {
+            entry.examples.push(example);
+        }
+    }
+
+    pub(crate) fn into_list(self) -> Vec<ExportOmission> {
+        self.0
+    }
+}
+
+/// What an export would contain, shown before it starts.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPreview {
+    pub project_count: usize,
+    pub session_count: usize,
+    pub file_count: u64,
+    pub total_bytes: u64,
+    pub omissions: Vec<ExportOmission>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobKind {
@@ -223,6 +295,7 @@ pub struct ExportSummary {
     pub file_count: u64,
     pub total_bytes: u64,
     pub archive_bytes: u64,
+    pub omissions: Vec<ExportOmission>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -350,6 +423,65 @@ pub(crate) fn copy_with_progress(
     Ok(total)
 }
 
+/// Counts and reports the bytes read from a source file, so progress and
+/// size checks refer to the stored file even when it is decoded on the way.
+pub(crate) struct CountedReader<'a, R> {
+    pub inner: R,
+    pub job: &'a JobHandle,
+    pub bytes: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for CountedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.bytes += read as u64;
+        self.job.add_bytes(read as u64);
+        Ok(read)
+    }
+}
+
+/// Edit a JSON file that a CLI may be writing too: it is only replaced while
+/// it still holds what was read here, otherwise the new content is read and
+/// edited again, a few times at most. `edit` returns whether it changed
+/// anything. A file that does not exist starts from `missing`; without that,
+/// nothing happens. Returns whether the file was written.
+pub(crate) fn edit_json_file(
+    path: &Path,
+    missing: Option<serde_json::Value>,
+    mut edit: impl FnMut(&mut serde_json::Value) -> Result<bool, String>,
+) -> Result<bool, String> {
+    const ATTEMPTS: u32 = 3;
+    const RETRY_DELAY: Duration = Duration::from_millis(50);
+
+    let mut last_error = String::new();
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(RETRY_DELAY);
+        }
+        let (original, mut value) = match std::fs::read(path) {
+            Ok(bytes) => {
+                let value = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("{} 无法解析，未改动：{e}", path.display()))?;
+                (bytes, value)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match &missing {
+                Some(value) => (Vec::new(), value.clone()),
+                None => return Ok(false),
+            },
+            Err(e) => return Err(format!("读取 {} 失败：{e}", path.display())),
+        };
+        if !edit(&mut value)? {
+            return Ok(false);
+        }
+        let updated = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+        match crate::persistence::replace_file_preserving(path, &original, &updated) {
+            Ok(()) => return Ok(true),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
 /// Regular files below `dir`, recursively. Links are skipped: a session must
 /// never pull in files from outside its own directory.
 pub(crate) fn walk_files(dir: &Path) -> Vec<PathBuf> {
@@ -451,15 +583,26 @@ pub fn cancel_job(id: &str) -> Result<(), String> {
 
 // ── Entry points ──
 
-/// Export to `output_path` (must end with `.zip`). `None` writes into the app
-/// directory for the web server to stream back via [`export_file`].
-pub fn start_export(request: ExportRequest, output_path: Option<PathBuf>) -> Result<String, String> {
+fn validate_selection(request: &ExportRequest) -> Result<(), String> {
     if request.sources.is_empty() {
         return Err("请至少选择一个数据源".to_string());
     }
     for selection in &request.sources {
         archive::transfer_kind(&selection.source)?;
     }
+    Ok(())
+}
+
+/// What exporting `request` would contain and what it would leave out.
+pub fn export_preview(request: &ExportRequest) -> Result<ExportPreview, String> {
+    validate_selection(request)?;
+    export::preview(request)
+}
+
+/// Export to `output_path` (must end with `.zip`). `None` writes into the app
+/// directory for the web server to stream back via [`export_file`].
+pub fn start_export(request: ExportRequest, output_path: Option<PathBuf>) -> Result<String, String> {
+    validate_selection(&request)?;
     let output = match output_path {
         Some(path) => {
             validate_archive_name(&path)?;

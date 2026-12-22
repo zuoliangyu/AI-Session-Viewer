@@ -130,6 +130,13 @@ try {
   assert.equal(cleared.filter.page, 0);
   assert.equal(state().requestLogTotal, 1203);
 
+  // The "session file" filter is part of the query; null and absent are equal.
+  await load({ page: 1 });
+  assert.equal((await load({ sourceDeleted: null })).filter.page, 1);
+  assert.equal((await load({ sourceDeleted: false })).filter.page, 0);
+  await load({ page: 1 });
+  assert.equal((await load({ sourceDeleted: null })).filter.page, 0);
+
   // Page requests arriving out of order cannot roll back rows or clear errors.
   const older = state().loadRequestLog({ page: 1 });
   const olderCall = calls.at(-1);

@@ -1,7 +1,8 @@
 services:
   session-viewer:
-    # Verified published 3.2.0 image. Override ASV_IMAGE explicitly when upgrading.
-    image: ${ASV_IMAGE:-ghcr.io/zuoliangyu/ai-session-viewer-web:3.2.0@sha256:6fa177f9a7961543b6eaf27f37de63698e85a69bb0e19fcac244ebc26ba6d5c9}
+    # Published 3.8.1 image, pinned by digest. Updated by hand after each
+    # release (docs/development.md); set ASV_IMAGE to use another version.
+    image: ${ASV_IMAGE:-ghcr.io/zuoliangyu/ai-session-viewer-web:3.8.1@sha256:bd599f0ed637d78256f57d0fe5a9bed0d32ce2beaeea7ce5e227f673ec1c2797}
     ports:
       - "3000:3000"
     volumes:
@@ -13,7 +14,21 @@ services:
       # 没有使用 Codex CLI 可以注释掉
       - ~/.codex:/root/.codex:ro
 
+      # 以下来源按需取消注释。目录不存在时不要启用，否则 Docker 会在宿主机上创建空目录
+      # Grok CLI（设置了 GROK_HOME 时改成对应目录）
+      # - ~/.grok:/root/.grok:ro
+      # Oh My Pi
+      # - ~/.omp:/root/.omp:ro
+      # Gemini CLI 与 Antigravity（共用 ~/.gemini）
+      # - ~/.gemini:/root/.gemini:ro
+
+      # 本应用自己的数据：收藏、标签、回收站、用量记录。不挂载的话，重建容器会丢失
+      - asv-data:/root/.config/ai-session-viewer
+
     environment:
       # Bearer Token 认证（容器监听 0.0.0.0，必须设置，否则服务拒绝启动）
       # 用法：ASV_TOKEN=my-secret docker compose up -d
       ASV_TOKEN: ${ASV_TOKEN:?请设置 ASV_TOKEN}
+
+volumes:
+  asv-data:

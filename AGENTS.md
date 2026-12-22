@@ -36,8 +36,9 @@ npm run build:web && cargo build -p session-web --release
 ./scripts/dev.sh --perf         # 显式开启性能诊断
 ./scripts/build.sh              # 本地构建，不生成 updater 产物
 
-# Node 轻量检查（Node.js >= 22）
-npm run check:scripts
+# Node 轻量检查
+npm run check:scripts                      # Node.js >= 22
+npm run check:regressions                  # Node.js >= 24，状态与并发专项回归，不编译
 
 # 代码检查
 cargo clippy --workspace -- -D warnings   # Rust lint（全 workspace）
@@ -46,7 +47,7 @@ npx tsc --noEmit                           # TypeScript 类型检查
 # 前端构建（tauri 会自动调用）
 npm run build    # 版本校验 + 图标生成 + tsc -b + vite build
 
-# 将 package.json 版本号同步到所有 Cargo.toml 和 tauri.conf.json
+# 将 package.json 版本号同步到 tauri.conf.json、三个 Cargo.toml、Cargo.lock 和 package-lock.json
 npm run sync-version
 ```
 
@@ -68,13 +69,13 @@ Cargo Workspace 包含三个 crate：
 会话 API 接收 `source` 参数（`"claude" | "codex" | "grok" | "omp" | "gemini" | "antigravity"`），调度到对应 `provider/`：
 
 - `provider/claude.rs` — 读取 `~/.claude/projects/{encoded-path}/`（sessions-index.json + *.jsonl）
-- `provider/codex.rs` — 读取 `~/.codex/sessions/{year}/{month}/{day}/rollout-*.jsonl`
+- `provider/codex.rs` — 读取 `$CODEX_HOME`（默认 `~/.codex`）下 `sessions/{year}/{month}/{day}/` 与 `archived_sessions/` 的 `rollout-*.jsonl`，以及 Codex 自己压缩的 `.jsonl.zst`
 - `provider/grok.rs` — 读取 `$GROK_HOME/sessions/` 或 `~/.grok/sessions/` 下的 `summary.json` + `chat_history.jsonl`
 - `provider/omp.rs` — 读取 Oh My Pi 默认或命名 profile 的 session JSONL；Linux/macOS 支持已初始化的 `$XDG_DATA_HOME/omp/`，`PI_CODING_AGENT_DIR` 仅覆盖默认 profile 的非 XDG agent 目录
 - `provider/gemini.rs` — 读取 `~/.gemini/tmp/<项目>/chats/session-*.jsonl`（兼容旧版 `.json`），项目根取自 `.project_root` 或 `~/.gemini/projects.json`
 - `provider/antigravity.rs` — 读取 `~/.gemini/antigravity{,-cli,-ide,-acp}/brain/<id>/.system_generated/logs/transcript_full.jsonl`；标题/工作区来自只读打开的 `conversation_summaries.db`、`annotations/*.pbtxt` 与 CLI `history.jsonl`
 
-所有 provider 解析为共享的 `models/` 类型（`ProjectEntry`、`SessionIndexEntry`、`DisplayMessage`）。Grok 接入本地会话浏览、搜索、导出、删除/回收站、恢复和文件监听；Oh My Pi 在此基础上还支持应用内 CLI 续聊。Gemini CLI 与 Antigravity 是只读来源：不进入 `SessionSourceKind`（因此 fork / transfer 天然拒绝），路径校验在 `paths::validate_session_file` 中单独处理；Antigravity 不支持删除，续聊（`agy --resume`）仅限 `antigravity-cli/brain/` 下的 CLI 会话（`sources::ensure_resumable` / 前端 `sessionSupportsResume`）。Token 统计口径对齐 cc-switch：Claude 走 `stats.rs`（按 `message.id` 全局去重、扫子代理目录），Codex 走 `provider/codex.rs` 的 usage_cache（含 `.jsonl.zst`、archived、重复快照与 fork 重放前缀处理），Gemini / Antigravity / Grok / Oh My Pi 走 `transcript_stats.rs` 的 `BACKENDS` 表（各 provider 提供 `usage_sessions` / `usage_session_for_file` / `transcript_usage`）。Provider 同步仍仅支持已有的 Claude/Codex 能力。
+所有 provider 解析为共享的 `models/` 类型（`ProjectEntry`、`SessionIndexEntry`、`DisplayMessage`）。Grok 与 Oh My Pi 接入本地会话浏览、搜索、导出、删除/回收站、分叉、恢复和文件监听；应用内续聊只支持 Claude 与 Codex（`src/utils/sources.ts` 的 `INLINE_CHAT_SOURCE_IDS`）。Gemini CLI 与 Antigravity 是只读来源：`SessionSourceKind::parse` 不返回它们，因此 fork 与写入路径天然拒绝；会话迁移另走 `transfer::archive::transfer_kind`，Gemini 可导出和导入，Antigravity 仅可导出备份。两者的路径校验在 `paths::validate_session_file` 中单独处理。Gemini 会话可删除进回收站；Antigravity 仅 CLI 会话可删除，由 `agy` 永久删除，不进回收站；续聊（`agy --resume`）同样仅限 `antigravity-cli/brain/` 下的 CLI 会话（`sources::ensure_resumable` / 前端 `sessionSupportsResume`）。Token 统计口径对齐 cc-switch：Claude 走 `stats.rs`（按 `message.id` 全局去重、扫子代理目录），Codex 走 `provider/codex.rs` 的 usage_cache（含 `.jsonl.zst`、archived、重复快照与 fork 重放前缀处理），Gemini / Antigravity / Grok / Oh My Pi 走 `transcript_stats.rs` 的 `BACKENDS` 表（各 provider 提供 `usage_sessions` / `usage_session_for_file` / `transcript_usage`）。Provider 同步仍仅支持已有的 Claude/Codex 能力。
 
 **新增或修改按数据源分发的逻辑时，只改 session-core 一处：**
 
@@ -112,7 +113,12 @@ React 组件 → appStore.ts → api.ts → webApi.ts → fetch() → Axum route
 
 ### 更新系统
 
-混合更新方式：安装版（MSI/NSIS/DMG/DEB）使用 `tauri-plugin-updater` 应用内下载安装；便携版（Windows ZIP）检测更新后打开 GitHub Release 页面。`get_install_type` 命令通过检查 NSIS 卸载器来区分安装类型。Web 模式下自动隐藏更新相关 UI。
+混合更新方式：安装版（MSI/NSIS/DMG/DEB/RPM/AppImage）使用 `tauri-plugin-updater` 应用内下载安装；便携版（Windows ZIP）检测更新后打开 GitHub Release 页面。`get_install_type` 命令读取打包时写入 exe 的安装包类型（`tauri::utils::platform::bundle_type`，MSI / NSIS 为安装版），并以同目录的 `uninstall.exe` 作后备。便携包取自 `target/release` 中未写入类型的 exe，不要改成从安装包里取。Web 模式下自动隐藏更新相关 UI。
+
+### 安全边界
+
+- `session-web` 的 `request_guard.rs` 对所有路由生效：无令牌时 Host 必须是回环地址、`--host` 指定的地址或 `--allowed-origins` 中的地址（防 DNS 重绑定）；写请求与 WebSocket 若带 `Origin`，必须同源或受信。新增路由无需另行检查。
+- 桌面端的 CSP 与权限在 `src-tauri/tauri.conf.json` 和 `capabilities/default.json`。脚本只允许应用自身的文件；新增外部资源类型或插件命令时要同步放行。
 
 ### 主题系统
 
@@ -134,9 +140,10 @@ CSS 变量定义在 `index.css`（`:root` 浅色，`.dark` 深色）。Tailwind 
 位于 `scripts/` 目录：
 
 - **`*.ps1` / `*.sh`** — Windows 与 Linux/macOS 对称的开发、构建、部署、清理、性能分析和轻量检查入口；完整参数见 `scripts/README.md`。
-- **`generate-icons.mjs`** — 读取 `public/logo.png`，对比与 `src-tauri/icons/icon.png` 的修改时间，仅在 logo 变更时执行 `tauri icon` 重新生成。已挂载到 `dev` 和 `build` 脚本。
-- **`sync-version.mjs`** — 版本号唯一来源：`package.json`。`sync` 模式写入 3 个 `Cargo.toml`（src-tauri、session-core、session-web）+ `tauri.conf.json`；`check` 模式（`build` 时使用）版本不一致则报错阻止构建。
+- **`generate-icons.mjs`** — 读取 `src-tauri/app-icon.png`（原图，不随应用打包），对比与 `src-tauri/icons/icon.png` 的修改时间，仅在原图变更时执行 `tauri icon` 重新生成，并更新 `public/favicon.png`。已挂载到 `dev` 和 `build` 脚本。
+- **`sync-version.mjs`** — 版本号唯一来源：`package.json`。`sync` 模式写入 `tauri.conf.json`、3 个 `Cargo.toml`（src-tauri、session-core、session-web）、`Cargo.lock` 中对应的本地包，以及 `package-lock.json`；`check` 模式（`build` 时使用）版本不一致则报错阻止构建。
 - **`check-project.mjs`** — 运行节点 URL、时区格式化以及聊天/OMP 命令与环境契约的轻量回归检查，由 `npm run check:scripts` 和两个平台菜单调用。
+- **`check-regressions.mjs`** — 并行运行状态与并发专项回归（`npm run check:regressions`）；新增的 `check-*.mjs` 若不依赖构建产物，在这里登记并更新 `scripts/README.md` 的清单。
 - **`analyze-perf-log.mjs`** — 跨平台性能日志分析核心，PowerShell/Bash 包装器共享同一实现。
 
 ## 测试环境
@@ -162,11 +169,23 @@ ASV_PORT=8080 ./session-web
 ./session-web --port 8080
 ```
 
+## 官网（website/）
+
+独立的 VitePress 站点，有自己的 `package.json` / `package-lock.json`，与应用前端无关。
+
+- 手写页面：`website/` 下的 `index.md`、`start.md`、`faq.md` 及 `en/` 对应英文版；主题与组件在 `website/.vitepress/theme/`
+- 生成页面：`website/scripts/sync-docs.mjs` 在 dev/build 前把 `docs/*.md`、`CHANGELOG.md` 转为 `guide/*`、`changelog`，并复制 `img/` 与图标（已 gitignore，改原文档，不改生成文件）
+- 新增 `docs/` 文档时，同步在 `sync-docs.mjs` 的 `PAGES` 和 `.vitepress/config.mts` 的侧栏中登记
+- 本地预览子路径：`BASE_PATH=/AI-Session-Viewer npm run build` 后 `vitepress preview` 也要带同样的 `BASE_PATH`；重新构建后要重启预览服务（它会缓存文件列表）
+- 部署：`.github/workflows/website.yml` 发布到 GitHub Pages（`/AI-Session-Viewer/` 子路径）；配置 `NETLIFY_AUTH_TOKEN`、`NETLIFY_SITE_ID` secrets 后同时以根路径发布到 Netlify
+- 截图：`scripts/demo/` 生成虚构数据并在 Docker 中截图，见 `scripts/demo/README.md`
+
 ## 发布
 
-标签触发：`git tag v1.x.0 && git push origin v1.x.0`。CI 构建：
-- 4 个平台桌面应用（Windows、macOS ARM、macOS Intel、Linux）+ `.sig` 签名 + `latest.json`
+标签触发，标签必须与 `package.json` 的版本一致：`git tag v3.x.y && git push origin v3.x.y`。所有产物先上传到草稿 Release，全部通过后才公开：
+- 桌面应用：Windows（MSI / NSIS / 便携 ZIP）、macOS universal（同时支持 Apple Silicon 与 Intel）、Linux（DEB / RPM / AppImage），附 `.sig` 签名
 - Web 服务器 Linux x86_64 二进制（tar.gz）
-- Docker 镜像推送到 GHCR
+- Docker 镜像推送到 GHCR；`latest` 与 `主.次` 标签在 Release 公开后才更新
+- `publish` 任务核对产物清单并生成 `latest.json`，然后公开 Release
 
-版本工作流：修改 `package.json` 中的 version → 执行 `npm run sync-version` → 提交并打标签。构建时会自动校验版本一致性，不一致则阻止构建。
+版本工作流：修改 `package.json` 中的 version → 执行 `npm run sync-version` → 在 `CHANGELOG.md` 写好该版本条目（缺少会阻止发布）→ 提交并打标签。构建时会自动校验版本一致性，不一致则阻止构建。发布后把 `docker-compose.yml` 更新为新镜像，步骤见 `docs/development.md`。

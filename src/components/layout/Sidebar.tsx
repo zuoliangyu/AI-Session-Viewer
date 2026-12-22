@@ -15,24 +15,24 @@ import { SOURCE_OPTIONS, readHiddenSources, HIDDEN_SOURCES_CHANGED, sourceSuppor
 import { sourceSupportsInlineChat, SOURCE_APP_NAMES } from "../../utils/sources";
 import type { ProjectEntry } from "../../types";
 import { collapseDirectBuckets, DIRECT_GROUP_ID } from "../../utils/directChat";
+import { shortcutLabel } from "../../utils/keyboard";
+import { getSourceLinks, getToolLinks } from "./navigationLinks";
+import { useWorktreeGrouping } from "../../hooks/useWorktreeGrouping";
+import { groupMembers, groupWorktrees, itemKey, projectName, type ProjectListItem, type WorktreeGroup } from "../../services/projectGroups";
 import {
   FolderOpen,
   FolderClock,
-  Search,
-  BarChart3,
+  FolderGit2,
+  GitBranch,
+  ChevronDown,
+  ChevronRight,
   MoreHorizontal,
   Settings,
   SquarePen,
-  Trash2,
   Loader2,
-  Star,
-  FolderX,
-  Repeat,
-  Sparkles,
   ChevronsLeft,
   ChevronsRight,
-  LayoutGrid,
-  ArrowLeftRight,
+  TextSearch,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -61,8 +61,9 @@ function readSidebarCollapsed(): boolean {
 }
 
 /** A rail entry: icon with a short label underneath. */
-function RailItem({ label, active = false, onClick, children }: {
+function RailItem({ label, title = label, active = false, onClick, children }: {
   label: string;
+  title?: string;
   active?: boolean;
   onClick: () => void;
   children: ReactNode;
@@ -70,7 +71,7 @@ function RailItem({ label, active = false, onClick, children }: {
   return (
     <button
       type="button"
-      title={label}
+      title={title}
       aria-current={active ? "page" : undefined}
       onClick={onClick}
       className="group flex w-[64px] shrink-0 flex-col items-center gap-0.5 rounded-lg py-1"
@@ -104,12 +105,12 @@ function RailButton({ label, icon: Icon, active, onClick }: {
 
 const railDivider = <div className="my-1 h-px w-8 shrink-0 bg-border" />;
 
-export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
+export function Sidebar({ canCollapse = true, onOpenSwitcher }: { canCollapse?: boolean; onOpenSwitcher: () => void }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const { source, setSource, projects, loadProjects, projectsLoading, bookmarks, loadBookmarks, deleteProject, setProjectAlias, recycledItems } = useAppStore(
-    useShallow((state) => ({ source: state.source, setSource: state.setSource, projects: state.projects, loadProjects: state.loadProjects, projectsLoading: state.projectsLoading, bookmarks: state.bookmarks, loadBookmarks: state.loadBookmarks, deleteProject: state.deleteProject, setProjectAlias: state.setProjectAlias, recycledItems: state.recycledItems })),
+  const { source, setSource, projects, loadProjects, projectsLoading, projectsError, bookmarks, loadBookmarks, deleteProject, setProjectAlias, recycledItems } = useAppStore(
+    useShallow((state) => ({ source: state.source, setSource: state.setSource, projects: state.projects, loadProjects: state.loadProjects, projectsLoading: state.projectsLoading, projectsError: state.projectsError, bookmarks: state.bookmarks, loadBookmarks: state.loadBookmarks, deleteProject: state.deleteProject, setProjectAlias: state.setProjectAlias, recycledItems: state.recycledItems })),
   );
   // Applies the saved theme and follows the system theme; the picker is in Settings.
   useTheme();
@@ -181,8 +182,11 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
   }, []);
 
   const isActive = (path: string) => location.pathname === path;
-  const isProjectActive = (projectId: string) =>
-    location.pathname.startsWith(`/projects/${encodeURIComponent(projectId)}`);
+  // A worktree's id starts with its repository's id, so compare whole segments.
+  const isProjectActive = (projectId: string) => {
+    const base = `/projects/${encodeURIComponent(projectId)}`;
+    return location.pathname === base || location.pathname.startsWith(`${base}/`);
+  };
 
   // Collapse Codex direct-chat date buckets into one pinned "直连对话" entry,
   // mirroring the main projects grid.
@@ -191,21 +195,32 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
   // recently active few (the pinned direct-chat group always stays), or every
   // match while filtering.
   const SIDEBAR_PROJECT_LIMIT = 12;
-  const { visibleSidebarProjects, hiddenProjectCount } = useMemo(() => {
+  const [groupingEnabled] = useWorktreeGrouping();
+  const [openedGroups, setOpenedGroups] = useState<ReadonlySet<string>>(new Set());
+  const filteringProjects = projectQuery.trim() !== "";
+  const { visibleSidebarItems, hiddenProjectCount } = useMemo(() => {
+    const toItems = (list: ProjectEntry[]): ProjectListItem[] => groupingEnabled
+      ? groupWorktrees(list, sidebarProjects)
+      : list.map((project) => ({ kind: "project", project }));
     const query = projectQuery.trim().toLowerCase();
     if (query) {
       const matches = sidebarProjects.filter((project) =>
         [project.alias, project.shortName, project.displayPath].some((value) => value?.toLowerCase().includes(query)),
       );
-      return { visibleSidebarProjects: matches, hiddenProjectCount: 0 };
+      return { visibleSidebarItems: toItems(matches), hiddenProjectCount: 0 };
     }
     const pinned = sidebarProjects.filter((project) => project.id === DIRECT_GROUP_ID);
-    const rest = sidebarProjects
-      .filter((project) => project.id !== DIRECT_GROUP_ID)
-      .sort((a, b) => (b.lastModified ?? "").localeCompare(a.lastModified ?? ""));
-    const shown = rest.slice(0, SIDEBAR_PROJECT_LIMIT);
-    return { visibleSidebarProjects: [...pinned, ...shown], hiddenProjectCount: rest.length - shown.length };
-  }, [sidebarProjects, projectQuery]);
+    const rest = toItems(
+      sidebarProjects
+        .filter((project) => project.id !== DIRECT_GROUP_ID)
+        .sort((a, b) => (b.lastModified ?? "").localeCompare(a.lastModified ?? "")),
+    );
+    const hidden = rest.slice(SIDEBAR_PROJECT_LIMIT);
+    return {
+      visibleSidebarItems: [...toItems(pinned), ...rest.slice(0, SIDEBAR_PROJECT_LIMIT)],
+      hiddenProjectCount: hidden.reduce((sum, item) => sum + (item.kind === "group" ? groupMembers(item.group).length : 1), 0),
+    };
+  }, [sidebarProjects, projectQuery, groupingEnabled]);
   // The aggregate entry and the date-list page are "active" together; so is any
   // drill-down into a `<codex-direct>/DATE` bucket's session list.
   const isDirectGroupActive =
@@ -238,21 +253,13 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
   const startChat = () => { clearChat(); navigate("/chat"); };
   const sourceBookmarks = bookmarks.filter((b) => b.source === source).length;
   // Second level of a source.
-  const sourceLinks = [
-    { path: "/projects", label: t("所有项目"), icon: FolderOpen },
-    { path: "/search", label: t("搜索会话"), icon: Search },
-    { path: "/bookmarks", label: t("收藏"), icon: Star, count: sourceBookmarks },
-    ...(sourceSupportsStats(source) ? [{ path: "/stats", label: t("使用统计"), icon: BarChart3 }] : []),
-    { path: "/skills", label: "Skills", icon: Sparkles },
-    ...(sourceSupportsDelete(source) ? [{ path: "/cleanup", label: t("无效项管理"), icon: FolderX }] : []),
-    ...(source === "codex" ? [{ path: "/provider-sync", label: t("Provider 同步"), icon: Repeat }] : []),
-  ];
+  const sourceLinks = getSourceLinks(source).map((link) => ({
+    ...link, count: link.path === "/bookmarks" ? sourceBookmarks : undefined,
+  }));
   // Second level of Tools: pages that don't depend on the source.
-  const toolLinks = [
-    { path: "/recyclebin", label: t("回收站"), icon: Trash2, count: recycledItems.length },
-    { path: "/transfer", label: t("会话迁移"), icon: ArrowLeftRight },
-    { path: "/apps", label: t("应用页"), icon: LayoutGrid },
-  ];
+  const toolLinks = getToolLinks().map((link) => ({
+    ...link, count: link.path === "/recyclebin" ? recycledItems.length : undefined,
+  }));
   const visibleSources = SOURCE_OPTIONS.filter((option) => !hiddenSources.includes(option.id));
   const current = SOURCE_OPTIONS.find((option) => option.id === source);
   const CurrentIcon = current?.icon;
@@ -264,6 +271,12 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
           <RailButton label={t("展开侧栏")} icon={ChevronsRight} onClick={toggleCollapsed} />
           {railDivider}
         </>
+      )}
+      {/* Without a panel the switcher button has to be here. */}
+      {(collapsed || section === "settings") && (
+        <RailItem label={t("快速跳转")} title={`${t("快速跳转")} (${shortcutLabel("P")})`} onClick={onOpenSwitcher}>
+          <TextSearch className="h-[18px] w-[18px]" />
+        </RailItem>
       )}
       <div role="group" aria-label={t("会话来源")} className="flex flex-col items-center gap-1">
         {visibleSources.map((option) => {
@@ -294,6 +307,13 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
       )}
     </div>
   );
+  const switcherButton = (
+    <button type="button" onClick={onOpenSwitcher} className="mx-3 mb-2 flex shrink-0 items-center gap-2 rounded-md border border-border/70 bg-card px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground">
+      <TextSearch className="h-3.5 w-3.5 shrink-0" />
+      <span className="min-w-0 flex-1 truncate text-left">{t("快速跳转")}</span>
+      <kbd className="shrink-0 font-mono text-[10px]">{shortcutLabel("P")}</kbd>
+    </button>
+  );
   const panelLinks = (links: { path: string; label: string; icon: LucideIcon; count?: number }[]) => (
     <nav className="shrink-0 space-y-0.5 px-2">
       {links.map(({ path, label, icon: Icon, count }) => (
@@ -305,9 +325,77 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
     </nav>
   );
 
+  const groupToggle = (group: WorktreeGroup, expanded: boolean, locked: boolean) => {
+    const Chevron = expanded ? ChevronDown : ChevronRight;
+    const label = `${t("{{name}} 的工作树", { name: group.title })} (${group.worktrees.length})`;
+    return (
+      <button
+        type="button"
+        aria-expanded={expanded}
+        aria-label={label}
+        title={label}
+        disabled={locked}
+        onClick={() => setOpenedGroups((previous) => {
+          const next = new Set(previous);
+          if (!next.delete(group.key)) next.add(group.key);
+          return next;
+        })}
+        className="mr-1 flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:hover:bg-transparent"
+      >
+        <GitBranch className="h-3 w-3" />{group.worktrees.length}<Chevron className="h-3 w-3" />
+      </button>
+    );
+  };
+  const renderSidebarProject = (project: ProjectEntry, toggle?: ReactNode) => {
+    const isGroup = project.id === DIRECT_GROUP_ID;
+    const active = isGroup ? isDirectGroupActive : isProjectActive(project.id);
+    return (
+      <div
+        key={project.id}
+        className={`group relative flex items-center rounded-md text-sm transition-colors ${
+          active ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
+        }`}
+      >
+        <button
+          onClick={() => navigate(isGroup ? "/direct-chat" : `/projects/${encodeURIComponent(project.id)}`)}
+          className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5"
+          title={
+            project.isVirtual
+              ? t("{{v0}}（按日期归类的虚拟项目）", { v0: project.displayPath })
+              : project.displayPath + (project.pathExists === false ? t(" (路径不存在)") : "")
+          }
+        >
+          {project.isVirtual ? (
+            <FolderClock className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" />
+          ) : (
+            <FolderOpen className={`h-3.5 w-3.5 shrink-0${project.pathExists === false ? " text-warning" : ""}`} />
+          )}
+          <span className="flex-1 truncate text-left">{projectName(project)}</span>
+          <span className="shrink-0 text-xs text-muted-foreground group-hover:hidden">{project.sessionCount}</span>
+        </button>
+        {!isGroup && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              setProjectActionsMenu({ project, anchorRect: e.currentTarget.getBoundingClientRect() });
+            }}
+            className="mr-1 hidden shrink-0 rounded p-1 text-muted-foreground hover:bg-accent/50 group-focus-within:block group-hover:block"
+            title={t("操作")}
+            aria-label={t("操作")}
+            aria-haspopup="menu"
+          >
+            <MoreHorizontal className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {toggle}
+      </div>
+    );
+  };
+
   const toolsPanel = (
     <div className="flex w-56 min-w-0 flex-col border-l border-border/60 bg-background/40">
       {panelHeader(<Wrench className="h-5 w-5 shrink-0 text-muted-foreground" />, t("工具页"))}
+      {switcherButton}
       {panelLinks(toolLinks)}
     </div>
   );
@@ -327,6 +415,7 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
         </>,
       )}
 
+      {switcherButton}
       {panelLinks(sourceLinks)}
 
       <div className="mx-4 my-3 h-px shrink-0 bg-border" />
@@ -349,46 +438,36 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
           <input aria-label={t("筛选项目")} value={projectQuery} onChange={(event) => setProjectQuery(event.target.value)} placeholder={t("查找项目…")} className="mx-1 mb-1.5 w-[calc(100%-0.5rem)] rounded-md border border-border/70 bg-card px-2.5 py-1.5 text-xs placeholder:text-muted-foreground" />
           {projectsLoading && projects.length === 0 ? (
             <div className="px-2 py-2 text-sm text-muted-foreground">{t("加载中...")}</div>
+          ) : projectsError && projects.length === 0 ? (
+            <div className="px-2 py-2 text-xs text-destructive">
+              <span title={projectsError}>{t("项目列表加载失败")}</span>{" "}
+              <button type="button" className="underline" onClick={() => void loadProjects()}>{t("重试")}</button>
+            </div>
           ) : (
             <div className="space-y-0.5">
-              {visibleSidebarProjects.map((project) => {
-                const isGroup = project.id === DIRECT_GROUP_ID;
-                const active = isGroup ? isDirectGroupActive : isProjectActive(project.id);
+              {visibleSidebarItems.map((item) => {
+                if (item.kind === "project") return renderSidebarProject(item.project);
+                const { group } = item;
+                // Matches and the open project are never hidden in a group.
+                const locked = filteringProjects || group.worktrees.some((project) => isProjectActive(project.id));
+                const expanded = locked || openedGroups.has(group.key);
                 return (
-                  <div
-                    key={project.id}
-                    className={`group relative flex items-center rounded-md text-sm transition-colors ${
-                      active ? "bg-accent text-accent-foreground" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                    }`}
-                  >
-                    <button
-                      onClick={() => navigate(isGroup ? "/direct-chat" : `/projects/${encodeURIComponent(project.id)}`)}
-                      className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5"
-                      title={
-                        project.isVirtual
-                          ? t("{{v0}}（按日期归类的虚拟项目）", { v0: project.displayPath })
-                          : project.displayPath + (project.pathExists === false ? t(" (路径不存在)") : "")
-                      }
-                    >
-                      {project.isVirtual ? (
-                        <FolderClock className="h-3.5 w-3.5 shrink-0 text-muted-foreground/70" />
-                      ) : (
-                        <FolderOpen className={`h-3.5 w-3.5 shrink-0${project.pathExists === false ? " text-warning" : ""}`} />
+                  <div key={itemKey(item)}>
+                    {group.main
+                      ? renderSidebarProject(group.main, groupToggle(group, expanded, locked))
+                      : (
+                        <div className="flex items-center rounded-md text-sm text-muted-foreground" title={group.key}>
+                          <span className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5">
+                            <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">{group.title}</span>
+                          </span>
+                          {groupToggle(group, expanded, locked)}
+                        </div>
                       )}
-                      <span className="flex-1 truncate text-left">{project.alias ?? project.shortName}</span>
-                      <span className="shrink-0 text-xs text-muted-foreground group-hover:hidden">{project.sessionCount}</span>
-                    </button>
-                    {!isGroup && (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setProjectActionsMenu({ project, anchorRect: e.currentTarget.getBoundingClientRect() });
-                        }}
-                        className="mr-1 hidden shrink-0 rounded p-1 text-muted-foreground hover:bg-accent/50 group-hover:block"
-                        title={t("操作")}
-                      >
-                        <MoreHorizontal className="h-3.5 w-3.5" />
-                      </button>
+                    {expanded && (
+                      <div role="group" aria-label={t("{{name}} 的工作树", { name: group.title })} className="ml-3 border-l border-border pl-1">
+                        {group.worktrees.map((project) => renderSidebarProject(project))}
+                      </div>
                     )}
                   </div>
                 );
@@ -442,9 +521,6 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
               placeholder={renameTarget.shortName}
               autoFocus
               className="w-full bg-muted border border-border rounded px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-              onKeyDown={(e) => {
-                if (e.key === "Escape") { setRenameTarget(null); setRenameError(null); }
-              }}
             />
             {renameError && (
               <p className="text-xs text-destructive mt-1">{renameError}</p>
@@ -507,8 +583,10 @@ export function Sidebar({ canCollapse = true }: { canCollapse?: boolean }) {
         <DeleteProjectDialog
           project={deleteTarget}
           source={source}
+          worktreeCount={projects.filter((project) => project.worktreeOf === deleteTarget.displayPath).length}
           onConfirm={async (level) => {
-            await deleteProject(deleteTarget.id, level);
+            const result = await deleteProject(deleteTarget.id, level);
+            useAppStore.getState().setProjectDeleteNotice({ results: [result], withCleanup: level === "withCcConfig" });
             setDeleteTarget(null);
             navigate("/projects");
           }}

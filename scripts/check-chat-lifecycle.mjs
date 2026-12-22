@@ -141,6 +141,7 @@ storeSource = storeSource
   .replace('import { t } from "../i18n/index.js";', 'const t = (text) => text;')
   .replace('import { create } from "zustand";', 'const create = globalThis.__chatLifecycleCreate;')
   .replace('import { api } from "../services/api";', 'const api = globalThis.__chatLifecycleApi;')
+  .replace('from "../services/chatStream";', `from ${JSON.stringify(new URL("../src/services/chatStream.ts", import.meta.url).href)};`)
   .replace(idImport, idModuleImport);
 const { useChatStore } = await import(`data:text/javascript;base64,${Buffer.from(storeSource).toString("base64")}`);
 const state = () => useChatStore.getState();

@@ -1,7 +1,5 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { registerHooks, stripTypeScriptTypes } from "node:module";
-import ts from "typescript";
+import { registerHooks } from "node:module";
 
 // Execute the production store and hooks. The hook host supplies only React's
 // ref/effect lifecycle; APIs, animation frames and timers stay in memory.
@@ -21,6 +19,8 @@ class HookHost {
   unmount() { for (const slot of this.slots) slot?.cleanup?.(); this.slots = []; }
 }
 globalThis.__chatPageReact = {
+  useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+  useDebugValue() {},
   useRef(value) { const index = host.index++; return host.slots[index] ??= { current: value }; },
   useCallback(callback, deps) {
     const index = host.index++;
@@ -63,15 +63,23 @@ const flush = async () => { for (let index = 0; index < 12; index++) await Promi
 const stubs = {
   "../services/api": "export const api = globalThis.__chatPageApi;",
   "../i18n/index.js": "export const t = (key) => key;",
-  react: `export const { useRef, useCallback, useEffect } = globalThis.__chatPageReact;
+  "../services/nodeConfig": "export const isRemoteNodeActive = () => false;",
+  "../services/webApi": "export const subscribeToChatWebSocketMessages = (listener) => { globalThis.__chatPageSocket = listener; return () => {}; };",
+  react: `const react = globalThis.__chatPageReact;
+    export default react;
+    export const { useRef, useCallback, useEffect } = react;
     export const useLayoutEffect = useEffect;`,
 };
+globalThis.__IS_TAURI__ = false;
+const localModules = new Set([
+  "../stores/chatStore", "../services/chatLifecycle", "../services/chatStream", "../utils/id", "../components/chat/chatError",
+]);
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (Object.hasOwn(stubs, specifier) && (specifier !== "react" || context.parentURL?.includes("/src/hooks/"))) {
+    if (Object.hasOwn(stubs, specifier) && (specifier !== "react" || /\/src\/hooks\/|\/zustand\//.test(context.parentURL ?? ""))) {
       return { url: "asv-chat-page:" + specifier, shortCircuit: true };
     }
-    if (specifier === "../stores/chatStore" || specifier === "../services/chatLifecycle" || specifier === "../utils/id") {
+    if (localModules.has(specifier)) {
       return { url: new URL(`${specifier.replace("../", "../src/")}.ts`, import.meta.url).href, shortCircuit: true };
     }
     return nextResolve(specifier, context);
@@ -86,7 +94,7 @@ try {
   const { useChatStore } = await import("../src/stores/chatStore.ts");
   const { useChatPageLifecycle } = await import("../src/hooks/useChatPageLifecycle.ts");
   const { useChatHistoryHandoff } = await import("../src/hooks/useChatHistoryHandoff.ts");
-  const { chatCompletionSucceeded } = await import("../src/services/chatLifecycle.ts");
+  const { usePaneChatStream } = await import("../src/hooks/usePaneChatStream.ts");
   const state = () => useChatStore.getState();
   const pane = (id) => state().getPaneState(id);
   const startResume = async (id) => {
@@ -126,18 +134,45 @@ try {
   assert.equal(pane("cancelled").completion, null, "Old completion cannot finish a new turn sharing the same stream ID");
   replacement.request.resolve(); await replacement.pending;
 
-  // Exercise the actual page event handler, not just the store guard.
-  const pageSource = await readFile(new URL("../src/components/message/MessagesPage.tsx", import.meta.url), "utf8");
-  const page = ts.createSourceFile("MessagesPage.tsx", pageSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const handler = page.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "handlePaneWebChatMessage");
-  assert.ok(handler);
-  const handlerSource = stripTypeScriptTypes(handler.getText(page));
-  const handleFrame = new Function("useChatStore", "isActualChatError", "chatCompletionSucceeded", `${handlerSource}; return handlePaneWebChatMessage;`)(useChatStore, () => true, chatCompletionSucceeded);
-  handleFrame("cancelled", "session", cancelled.turnId, JSON.stringify({ type: "complete", success: true, sessionId: "session" }));
+  // Exercise the actual page event handler, not just the store guard. The hook
+  // subscribes to the socket with the turn it was rendered for.
+  const streamHost = new HookHost();
+  const listen = (historyShown) => {
+    streamHost.render(() => usePaneChatStream("cancelled", null, historyShown));
+    return globalThis.__chatPageSocket;
+  };
+  const current = listen(true);
+  const frame = (type, extra) => JSON.stringify({ type, sessionId: "session", ...extra });
+  const staleHost = new HookHost();
+  useChatStore.setState((value) => ({ panes: { ...value.panes, cancelled: { ...value.panes.cancelled, turnId: cancelled.turnId } } }));
+  staleHost.render(() => usePaneChatStream("cancelled", null, true));
+  const stale = globalThis.__chatPageSocket;
+  useChatStore.setState((value) => ({ panes: { ...value.panes, cancelled: { ...value.panes.cancelled, turnId: replacement.turnId } } }));
+  stale(frame("complete", { success: true }));
   assert.equal(pane("cancelled").completion, null);
-  handleFrame("cancelled", "session", replacement.turnId, JSON.stringify({ type: "complete", success: false, sessionId: "session" }));
+  current(JSON.stringify({ type: "complete", success: true, sessionId: "another" }));
+  current(JSON.stringify({ type: "complete", success: true }));
+  assert.equal(pane("cancelled").completion, null, "Frames of another or no stream are dropped");
+  current(frame("complete", { success: false }));
   assert.equal(pane("cancelled").completion, "error");
   assert.ok(pane("cancelled").error);
+  streamHost.unmount(); staleHost.unmount();
+
+  // Codex resends earlier turns on resume. Only a page without them uses it.
+  for (const historyShown of [true, false]) {
+    const id = `replay-${historyShown}`;
+    state().setPaneSource(id, "codex");
+    const resumed = await startResume(id);
+    const host = new HookHost();
+    host.render(() => usePaneChatStream(id, null, historyShown));
+    globalThis.__chatPageSocket(frame("history", { data: [{ items: [
+      { type: "userMessage", id: "u", content: [{ type: "text", text: "earlier" }] },
+      { type: "agentMessage", id: "a", text: "earlier reply" },
+    ] }] }));
+    assert.equal(pane(id).messages.length, historyShown ? 1 : 3);
+    host.unmount();
+    resumed.request.resolve(); await resumed.pending;
+  }
 
   // Unmount cancels synchronously and clears before cancellation settles.
   const leavingHost = new HookHost();
@@ -241,5 +276,5 @@ try {
   globalThis.setTimeout = savedTimeout; globalThis.clearTimeout = savedClearTimeout;
   if (savedRaf) globalThis.requestAnimationFrame = savedRaf; else delete globalThis.requestAnimationFrame;
   if (savedStorage) Object.defineProperty(globalThis, "localStorage", savedStorage); else delete globalThis.localStorage;
-  delete globalThis.__chatPageReact; delete globalThis.__chatPageApi;
+  delete globalThis.__chatPageReact; delete globalThis.__chatPageApi; delete globalThis.__chatPageSocket; delete globalThis.__IS_TAURI__;
 }

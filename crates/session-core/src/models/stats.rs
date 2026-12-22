@@ -71,6 +71,23 @@ pub struct TokenUsageSummary {
     /// True when no prior cache existed — first-time full scan (may be slow)
     #[serde(default)]
     pub is_first_build: bool,
+    /// The part of the totals above whose session files are gone; it comes
+    /// from the usage ledger.
+    pub deleted_usage: DeletedUsage,
+    /// Why the usage ledger could not be used (the totals then cover existing
+    /// files only), or that a damaged one was replaced.
+    pub ledger_warning: Option<String>,
+}
+
+/// Usage of requests whose session file no longer exists.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedUsage {
+    /// Sessions without any remaining file.
+    pub session_count: u64,
+    pub request_count: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,6 +111,10 @@ pub struct DailyTokenEntry {
     /// data, useful for the "cache hit rate trend" chart.
     #[serde(default)]
     pub cache_hit_ratio_by_model: HashMap<String, f64>,
+    /// The part of this day whose session files are gone.
+    pub deleted_message_count: u64,
+    pub deleted_total_tokens: u64,
+    pub deleted_cost_usd: f64,
 }
 
 /// A single assistant request as seen in a JSONL file. The frontend renders
@@ -120,6 +141,10 @@ pub struct RequestRecord {
     /// The matched UUID of the assistant message — lets the frontend deep
     /// link into the message viewer with a highlight.
     pub message_uuid: Option<String>,
+    /// The session file is gone; this row comes from the usage ledger and
+    /// there is nothing to open.
+    #[serde(default)]
+    pub source_deleted: bool,
 }
 
 /// Paginated request log response.
@@ -151,6 +176,8 @@ pub struct ProjectCostEntry {
     pub cache_read_tokens: u64,
     pub cost_usd: f64,
     pub has_unpriced_usage: bool,
+    /// Requests among `request_count` whose session file is gone.
+    pub deleted_request_count: u64,
 }
 
 /// Per-session cost summary used by the MessagesPage badge.

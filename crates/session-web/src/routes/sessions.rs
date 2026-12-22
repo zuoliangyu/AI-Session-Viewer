@@ -29,6 +29,9 @@ pub async fn repair_session_thinking(
 pub struct SessionsQuery {
     pub source: String,
     pub project_id: String,
+    /// Pick up changes on disk instead of answering from the cached list.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 async fn list_sessions(
@@ -54,7 +57,12 @@ async fn list_sessions(
 pub async fn get_sessions(
     Query(params): Query<SessionsQuery>,
 ) -> Result<Json<Vec<SessionIndexEntry>>, (StatusCode, String)> {
-    list_sessions(params, SessionListing::Current).await
+    let listing = if params.refresh {
+        SessionListing::Refreshed
+    } else {
+        SessionListing::Current
+    };
+    list_sessions(params, listing).await
 }
 
 pub async fn get_invalid_sessions(
@@ -73,6 +81,10 @@ pub struct DeleteQuery {
     pub project_id: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Bulk cleanup of empty sessions: refuse if the session has messages by
+    /// now. Older clients don't send it.
+    #[serde(default)]
+    pub only_if_empty: bool,
 }
 
 /// Recoverable recycle-bin delete (same as desktop). The file must belong to
@@ -89,6 +101,7 @@ pub async fn delete_session(
             &params.file_path,
             params.project_id.as_deref(),
             params.session_id.as_deref(),
+            params.only_if_empty,
         )
     })
     .await
@@ -188,4 +201,33 @@ pub async fn get_cross_project_tags(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_query_flags_default_to_off_for_older_clients() {
+        let list = |query: &str| {
+            let uri = format!("/api/sessions?source=claude&projectId=p{query}");
+            Query::<SessionsQuery>::try_from_uri(&uri.parse().unwrap())
+                .unwrap()
+                .0
+                .refresh
+        };
+        assert!(!list(""));
+        assert!(list("&refresh=true"));
+
+        let delete = |query: &str| {
+            let uri = format!("/api/sessions?source=claude&filePath=a.jsonl{query}");
+            Query::<DeleteQuery>::try_from_uri(&uri.parse().unwrap())
+                .unwrap()
+                .0
+                .only_if_empty
+        };
+        assert!(!delete(""));
+        assert!(!delete("&onlyIfEmpty=false"));
+        assert!(delete("&onlyIfEmpty=true"));
+    }
 }

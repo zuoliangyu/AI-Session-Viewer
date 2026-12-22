@@ -50,10 +50,16 @@ pub fn normalize_paths(path: &Path) -> Result<bool, String> {
     }
 
     if changed {
-        let serialized = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-        fs::write(path, serialized).map_err(|e| e.to_string())?;
+        write_state(path, &text, &v)?;
     }
     Ok(changed)
+}
+
+/// Codex Desktop rewrites this file while it runs: replace it atomically, and
+/// only if it still holds the text that was read.
+fn write_state(path: &Path, original: &str, state: &Value) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    crate::persistence::replace_file_preserving(path, original.as_bytes(), serialized.as_bytes())
 }
 
 /// Point the workspace roots and per-path preferences of Codex Desktop at a
@@ -121,8 +127,7 @@ pub fn remap_paths(path: &Path, remap: impl Fn(&str) -> Option<String>) -> Resul
     }
 
     if changed {
-        let serialized = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
-        fs::write(path, serialized).map_err(|e| e.to_string())?;
+        write_state(path, &text, &v)?;
     }
     Ok(changed)
 }

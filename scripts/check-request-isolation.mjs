@@ -49,10 +49,11 @@ try {
     olderPageFailed: false, newerPageFailed: false,
   });
 
+  const found = (matchedText, truncated = false) => ({ results: [{ matchedText }], truncated });
   const oldSearch = state().search("old");
   const oldSearchResponse = last();
   await state().search("");
-  oldSearchResponse.resolve([{ matchedText: "old" }]);
+  oldSearchResponse.resolve(found("old"));
   await oldSearch;
   assert.equal(state().searchQuery, "");
   assert.deepEqual(state().searchResults, [], "Clearing search invalidates outstanding results");
@@ -60,14 +61,19 @@ try {
   const searchA = state().search("first");
   const searchAResponse = last();
   const searchB = state().search("second");
-  last().resolve([{ matchedText: "second" }]);
+  const [optionsA, optionsB] = [searchAResponse.args[4], last().args[4]];
+  assert.equal(optionsA.clientId, optionsB.clientId, "One page is one client");
+  assert.ok(optionsB.sequence > optionsA.sequence, "A newer search supersedes the older one");
+  last().resolve(found("second", true));
   await searchB;
-  searchAResponse.resolve([{ matchedText: "first" }]);
+  searchAResponse.resolve(found("first"));
   await searchA;
   assert.deepEqual(state().searchResults, [{ matchedText: "second" }]);
+  assert.equal(state().searchTruncated, true);
 
   const failedSearch = state().search("third");
   assert.deepEqual(state().searchResults, [], "Pending query cannot expose previous results");
+  assert.equal(state().searchTruncated, false);
   last().reject(new Error("search unavailable"));
   await failedSearch;
   assert.equal(state().searchError, "search unavailable");
@@ -75,11 +81,14 @@ try {
   assert.deepEqual(state().searchResults, []);
   const retrySearch = state().search(state().searchQuery);
   assert.equal(state().searchError, null);
-  last().resolve([{ matchedText: "third" }]);
+  last().resolve(found("third"));
   await retrySearch;
   assert.deepEqual(state().searchResults, [{ matchedText: "third" }]);
+  state().setGlobalTagFilter(["work"]);
   state().setSearchScope("content", "draft");
-  assert.deepEqual(last().args.slice(1), ["draft", 50, "content"]);
+  assert.deepEqual(last().args.slice(1, 4), ["draft", 50, "content"]);
+  assert.deepEqual(last().args[4].tags, ["work"], "The backend applies the tag filter");
+  assert.deepEqual(state().searchTags, ["work"]);
   assert.deepEqual(state().searchResults, []);
   last().reject(new Error("scope unavailable"));
   await settle();
@@ -96,19 +105,61 @@ try {
   beforeSwitchResponse.reject(new Error("old source failure"));
   await beforeSwitch;
   assert.equal(state().searchLoading, true, "A -> B -> A must not admit A's old failure");
-  afterSwitchResponse.resolve([{ matchedText: "fresh" }]);
+  afterSwitchResponse.resolve(found("fresh"));
   await afterSwitch;
 
   const beforeScope = state().search("scope");
   const beforeScopeResponse = last();
   state().setSearchScope("tags");
   const afterScopeResponse = last();
-  beforeScopeResponse.resolve([{ matchedText: "content result" }]);
+  beforeScopeResponse.resolve(found("content result"));
   await beforeScope;
   assert.equal(state().searchLoading, true);
-  afterScopeResponse.resolve([{ matchedText: "tag result" }]);
+  afterScopeResponse.resolve(found("tag result"));
   await settle();
   assert.deepEqual(state().searchResults, [{ matchedText: "tag result" }]);
+
+  // A superseded request must change neither the results nor `truncated`,
+  // whether it answers before or after the request that replaced it.
+  const changes = {
+    keyword: () => state().search("other keyword"),
+    tags: () => { state().setGlobalTagFilter(["later"]); return state().search(state().searchQuery); },
+    source: () => { state().setSource("codex"); return state().search("shared"); },
+  };
+  for (const [change, apply] of Object.entries(changes)) {
+    for (const staleFirst of [true, false]) {
+      state().setSource("claude");
+      state().setGlobalTagFilter(["before"]);
+      const stale = state().search("shared");
+      const staleResponse = last();
+      const current = apply();
+      const currentResponse = last();
+      assert.notEqual(currentResponse, staleResponse, change);
+      const answerStale = async () => { staleResponse.resolve(found("stale", true)); await stale; };
+      if (staleFirst) {
+        await answerStale();
+        assert.deepEqual(state().searchResults, [], `${change}: stale results stay hidden while loading`);
+        assert.equal(state().searchTruncated, false, change);
+        assert.equal(state().searchLoading, true, change);
+      }
+      currentResponse.resolve(found("current"));
+      await current;
+      if (!staleFirst) await answerStale();
+      assert.deepEqual(state().searchResults, [{ matchedText: "current" }], change);
+      assert.equal(state().searchTruncated, false, change);
+      assert.equal(state().searchLoading, false, change);
+      assert.deepEqual(currentResponse.args[4].tags, state().globalTagFilter, change);
+    }
+  }
+  // Switching the source alone drops the results, the flag and the tag filter.
+  state().setSource("claude");
+  const beforeLeaving = state().search("shared");
+  last().resolve(found("mine", true));
+  await beforeLeaving;
+  assert.equal(state().searchTruncated, true);
+  state().setSource("codex");
+  assert.deepEqual([state().searchResults, state().searchTruncated, state().searchTags], [[], false, []]);
+  state().setSource("claude");
 
   // A transient failure stops load-all without pretending we reached either edge.
   openWindow();
@@ -256,18 +307,26 @@ try {
   await Promise.all([duplicateA, duplicateB]);
   assert.equal(state().messagesLoading, false);
 
-  const oldReload = state().reloadLatestMessages();
-  const oldReloadResponse = last();
-  const pendingSession = state().selectSession("pending");
-  const pendingResponse = last();
-  oldReloadResponse.resolve(tail(200));
-  await oldReload;
-  assert.equal(state().messagesLoading, true, "Old finally cannot finish a newer request");
-  state().clearSelection();
-  pendingResponse.resolve(tail(200));
-  await pendingSession;
-  assert.deepEqual(state().messages, []);
-  assert.equal(state().messagesLoading, false);
+  // Neither a page nor a background refresh of the old session may finish the
+  // load of the next one, and clearing the selection drops all of them.
+  for (const start of [() => state().loadMoreMessages(), () => state().refreshInBackground()]) {
+    openWindow("A", 970, 1000);
+    const oldRequest = start();
+    await settle();
+    const oldRequestResponse = last();
+    const pendingSession = state().selectSession("pending");
+    const pendingResponse = last();
+    assert.notEqual(pendingResponse, oldRequestResponse);
+    oldRequestResponse.resolve(oldRequestResponse.method === "range" ? range(940, 970) : tail(1001));
+    await oldRequest;
+    assert.equal(state().messagesLoading, true, "An old request cannot finish a newer one");
+    assert.deepEqual(state().messages, []);
+    state().clearSelection();
+    pendingResponse.resolve(tail(200));
+    await pendingSession;
+    assert.deepEqual(state().messages, []);
+    assert.equal(state().messagesLoading, false);
+  }
 
   // The load-all loop cannot follow navigation into B.
   openWindow();

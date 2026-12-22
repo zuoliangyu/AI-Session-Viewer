@@ -209,8 +209,10 @@ mod tests {
             json!({"type":"user","message":{"role":"user","content":[{"type":"image","source":{}}]}}),
         ]);
         let messages = assert_parity("claude", &fixture);
-        assert_eq!(messages.len(), 5);
+        assert_eq!(messages.len(), 6);
         assert_eq!(messages[2].role, "tool");
+        // An image-only prompt is a question of its own.
+        assert_eq!(messages[5].role, "user");
         let questions = question_index("claude", &fixture.0).unwrap();
         assert_eq!(questions[1].message_id, "user-3");
         assert_eq!(questions[1].parent_message_index, Some(0));
