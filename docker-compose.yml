@@ -1,8 +1,8 @@
 services:
   session-viewer:
-    # Published 3.8.1 image, pinned by digest. Updated by hand after each
+    # Published 3.9.0 image, pinned by digest. Updated by hand after each
     # release (docs/development.md); set ASV_IMAGE to use another version.
-    image: ${ASV_IMAGE:-ghcr.io/zuoliangyu/ai-session-viewer-web:3.8.1@sha256:bd599f0ed637d78256f57d0fe5a9bed0d32ce2beaeea7ce5e227f673ec1c2797}
+    image: ${ASV_IMAGE:-ghcr.io/zuoliangyu/ai-session-viewer-web:3.9.0@sha256:0fb6f7724240ebbb343dfa15c3367b9ffa09a71ff77ccfc1b5603d7d88b747a1}
     ports:
       - "3000:3000"
     volumes:

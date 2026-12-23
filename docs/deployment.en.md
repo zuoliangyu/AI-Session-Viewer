@@ -55,7 +55,7 @@ Claude Code and Codex CLI data are mounted by default. Mounts for Grok CLI, Oh M
 
 Application data such as bookmarks, tags, the recycle bin, and usage records lives in the named volume `asv-data` (`/root/.config/ai-session-viewer` in the container) and survives rebuilding or upgrading the container; `docker compose down -v` deletes it. With `docker run`, add `-v asv-data:/root/.config/ai-session-viewer` yourself.
 
-Compose pins the published `3.8.1` image and its manifest digest; it does not follow `latest` or include unpublished local fixes. To upgrade, verify the new version and digest, set `ASV_IMAGE=ghcr.io/zuoliangyu/ai-session-viewer-web:<version>@sha256:<digest>`, then run `docker compose pull` and `docker compose up -d`. To deploy the current source instead, run `docker build -t asv-web:local .`, then `ASV_IMAGE=asv-web:local ASV_TOKEN=my-secret docker compose up -d`.
+Compose pins the published `3.9.0` image and its manifest digest; it does not follow `latest` or include unpublished local fixes. To upgrade, verify the new version and digest, set `ASV_IMAGE=ghcr.io/zuoliangyu/ai-session-viewer-web:<version>@sha256:<digest>`, then run `docker compose pull` and `docker compose up -d`. To deploy the current source instead, run `docker build -t asv-web:local .`, then `ASV_IMAGE=asv-web:local ASV_TOKEN=my-secret docker compose up -d`.
 
 The Dockerfile also pins Node, Rust, and Alpine base-image versions and digests; maintainers upgrade them by hand and review and validate each change before merging. Dependency security checks run in regular CI, before releases, and daily; they do not publish images automatically.
 
