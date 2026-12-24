@@ -293,6 +293,34 @@ fn validate_antigravity_file(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Antigravity FTS fallback: `<app>/conversation_summaries.db` directly under
+/// an allowed Antigravity app directory (IDE, CLI, IDE profile, ACP, or cc-switch).
+fn validate_antigravity_fts_db(db_path: &Path) -> Result<(), String> {
+    let roots: Vec<PathBuf> = antigravity::all_app_roots()
+        .into_iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
+    if roots.is_empty() {
+        return Err("Could not find Antigravity app directory".to_string());
+    }
+    let relative = roots
+        .iter()
+        .find_map(|root| db_path.strip_prefix(root).ok())
+        .ok_or_else(|| "Session file is outside the Antigravity app directory".to_string())?;
+    let components: Vec<_> = relative.components().collect();
+    let valid = matches!(
+        components.as_slice(),
+        [Component::Normal(name)] if name.to_str() == Some(antigravity::SUMMARIES_DB_FILE)
+    );
+    if !valid {
+        return Err(
+            "Antigravity FTS session must reference <app>/conversation_summaries.db#<id>"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Canonicalize and validate a user-supplied session file path. Returns the
 /// canonical path on success; returns an error if anything looks suspicious.
 pub fn validate_session_file(source: &str, file_path: &str) -> Result<PathBuf, String> {
@@ -302,6 +330,18 @@ pub fn validate_session_file(source: &str, file_path: &str) -> Result<PathBuf, S
     // Read-only sources outside `SessionSourceKind`: fork and transfer reject
     // them by construction because they parse the kind themselves.
     if source == gemini::SOURCE || source == antigravity::SOURCE {
+        if source == antigravity::SOURCE {
+            if let Some((db_path, id)) = antigravity::parse_fts_path(Path::new(file_path)) {
+                let canonical_db = db_path
+                    .canonicalize()
+                    .map_err(|e| format!("Failed to resolve session file: {}", e))?;
+                if !canonical_db.is_file() {
+                    return Err(format!("Session file not found: {}", file_path));
+                }
+                validate_antigravity_fts_db(&canonical_db)?;
+                return Ok(antigravity::fts_session_path(&canonical_db, &id));
+            }
+        }
         let canonical = PathBuf::from(file_path)
             .canonicalize()
             .map_err(|e| format!("Failed to resolve session file: {}", e))?;

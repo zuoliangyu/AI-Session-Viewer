@@ -45,6 +45,7 @@ pub fn run() {
             commands::perf::report_perf_events,
             commands::trajectory::get_trajectory,
             commands::export::export_session,
+            commands::export::extract_handoff_context,
             commands::export::write_export_file,
             commands::transfer::transfer_export_preview,
             commands::transfer::transfer_start_export,

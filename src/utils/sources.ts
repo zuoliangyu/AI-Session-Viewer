@@ -118,9 +118,15 @@ export function sessionSupportsResume(source: string, filePath: string | null | 
   return sourceSupportsResume(source);
 }
 
+/** Whether an Antigravity session was recovered read-only from
+ *  `conversation_summaries.db` (`conversations_fts`) without a JSONL file. */
+export function isAntigravityFtsSession(source: string, filePath: string | null | undefined): boolean {
+  return source === "antigravity" && !!filePath && /[\\/]conversation_summaries\.db#[^\\/]+$/.test(filePath);
+}
+
 /** An Antigravity IDE session: shown with disabled resume / delete actions. */
 export function isAntigravityIdeSession(source: string, filePath: string | null | undefined): boolean {
-  return source === "antigravity" && !isAntigravityCliSession(filePath);
+  return source === "antigravity" && !isAntigravityCliSession(filePath) && !isAntigravityFtsSession(source, filePath);
 }
 
 /** Whether one session can be deleted. Antigravity CLI sessions are deleted

@@ -106,6 +106,9 @@ export interface SessionIndexEntry {
   /** The transcript is still being counted in the background: messageCount is
    *  a lower bound, and the session must not be treated as empty. */
   messageCountPending?: boolean;
+  /** Antigravity only: JSONL transcript was missing or unreadable, so dialogue
+   *  was recovered read-only from `conversation_summaries.db` (`conversations_fts`). */
+  ftsRecovered?: boolean;
 }
 
 export type DisplayContentBlock =
@@ -546,4 +549,52 @@ export interface ThinkingRepairReport {
   linksUpdated: number;
   applied: boolean;
   backupPath: string | null;
+}
+
+/** Request payload for read-only handoff context extraction. */
+export interface HandoffRequest {
+  source: string;
+  filePath: string;
+  slim: boolean;
+  redactSecrets: boolean;
+  includePrompt: boolean;
+  includeArtifacts?: string[] | null;
+  render: boolean;
+}
+
+export interface HandoffSourceFile {
+  name: string;
+  kind: "transcript" | "companion" | "fts" | "artifact" | string;
+  sizeBytes: number;
+}
+
+export interface HandoffArtifactInfo {
+  name: string;
+  sizeBytes: number;
+  modified: string | null;
+}
+
+export interface HandoffReport {
+  title: string;
+  source: string;
+  project: string | null;
+  sessionId: string | null;
+  startedAt: string | null;
+  endedAt: string | null;
+  models: string[];
+  messageCount: number;
+  turnCount: number;
+  sources: HandoffSourceFile[];
+  mergedCompanion: boolean;
+  companionRecoveredSteps: number;
+  usedFtsFallback: boolean;
+  malformedLines: number;
+  truncatedSteps: number[];
+  missingStepRanges: string[];
+  availableArtifacts: HandoffArtifactInfo[];
+  includedArtifacts: string[];
+  redactedCount: number;
+  omittedNoiseBlocks: number;
+  outputBytes: number;
+  markdown: string | null;
 }

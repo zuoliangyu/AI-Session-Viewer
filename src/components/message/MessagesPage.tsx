@@ -13,7 +13,7 @@ import { useShallow } from "zustand/react/shallow";
 import { useParams, useNavigate, useSearchParams, useLocation } from "react-router-dom";
 import { useAppStore } from "../../stores/appStore";
 import { useChatStore } from "../../stores/chatStore";
-import { Play, Copy, Loader2, ArrowDown, ArrowUp, Tag, Ellipsis, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench, Search } from "lucide-react";
+import { Play, Copy, Loader2, ArrowDown, ArrowUp, Tag, Ellipsis, X, Rows3, ChevronsUpDown, Columns2, ListTree, MessageSquare, Wrench, Search, FileOutput } from "lucide-react";
 import { SessionFindBar } from "./SessionFindBar";
 import type { FindSelection } from "../../services/sessionFind";
 import { ActionMenu } from "../common/ActionMenu";
@@ -48,11 +48,12 @@ import { api } from "../../services/api";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { SessionMetaEditor } from "../session/SessionMetaEditor";
 import { RepairThinkingDialog } from "../session/RepairThinkingDialog";
+import { HandoffContextDialog } from "../session/HandoffContextDialog";
 import { ScrollArea } from "../ScrollArea";
 import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { SessionCostBadge } from "./SessionCostBadge";
-import { antigravityGeminiDir, getAssistantName, isAntigravityIdeSession, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats } from "../../utils/sources";
+import { antigravityGeminiDir, getAssistantName, isAntigravityFtsSession, isAntigravityIdeSession, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats } from "../../utils/sources";
 import { EmptyState, ErrorState, LoadingState } from "../common/StateViews";
 import { Breadcrumbs } from "../common/PageHeader";
 import { TrajectoryView } from "./TrajectoryView";
@@ -506,6 +507,8 @@ export function MessagesPage() {
   const archivedReason = session?.archived ? t("已归档的 Codex 会话需先执行 codex unarchive 取消归档") : null;
   const [editingSession, setEditingSession] = useState(false);
   const [repairOpen, setRepairOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const ftsSession = isAntigravityFtsSession(source, filePath) || Boolean(session?.ftsRecovered);
   const [emptyThinkingCount, setEmptyThinkingCount] = useState(0);
   const [repairHintDismissed, setRepairHintDismissed] = useState(false);
   const [repairHintHidden, setRepairHintHidden] = useState(readRepairHintHidden);
@@ -1272,6 +1275,7 @@ export function MessagesPage() {
             </div>
             {sourceSupportsStats(source) && filePath && <div className="px-3 py-2"><SessionCostBadge filePath={filePath} /></div>}
             {resolvedSessionId && <button onClick={() => setEditingSession(true)}><Tag className="h-4 w-4" />{t("编辑标签和别名")}</button>}
+            {filePath && <button onClick={() => setHandoffOpen(true)}><FileOutput className="h-4 w-4" />{t("提取交接上下文")}</button>}
             {source === "claude" && filePath && <button onClick={() => setRepairOpen(true)}><Wrench className="h-4 w-4" />{t("修复 thinking 块")}</button>}
             {supportsResume && <button disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={handleCopyCommand}><Copy className="h-4 w-4" />{copied ? t("已复制") : t("复制续聊命令")}</button>}
             {supportsResume && USE_TAURI_TRANSPORT && <button disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={handleResume}><Play className="h-4 w-4" />{t("在终端打开")}</button>}
@@ -1287,6 +1291,13 @@ export function MessagesPage() {
                 ? t("cc-switch API Key 供应商的会话：续聊前需在终端环境中设置该供应商的 GEMINI_API_KEY")
                 : undefined)}
             >{USE_TAURI_TRANSPORT ? <Play className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{USE_TAURI_TRANSPORT ? t("终端续聊") : copied ? t("已复制") : t("复制续聊命令")}</button>
+          ) : ftsSession ? (
+            <button
+              type="button"
+              className="toolbar-button"
+              onClick={() => setHandoffOpen(true)}
+              title={t("原始转录文件缺失或损坏，已从 FTS 索引只读恢复；可一键提取交接上下文迁移到新对话")}
+            ><FileOutput className="h-3.5 w-3.5" />{t("提取交接上下文")}</button>
           ) : ideSession ? (
             <button
               type="button"
@@ -1401,6 +1412,16 @@ export function MessagesPage() {
       {resumeError && (
         <div className="mx-4 mt-2 px-4 py-2 bg-destructive/10 border border-destructive/30 rounded-lg text-sm text-destructive">
           {resumeError}
+        </div>
+      )}
+      {ftsSession && (
+        <div role="status" className="mx-4 mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-warning/30 bg-warning/10 px-4 py-2 text-sm">
+          <span className="min-w-0 flex-1 text-muted-foreground">
+            {t("此会话原始转录文件缺失或为空，当前内容从 conversation_summaries.db 的 FTS 索引只读恢复，可能缺少工具明细与原始时间戳。")}
+          </span>
+          <button onClick={() => setHandoffOpen(true)} className="shrink-0 text-primary hover:text-primary/80">
+            {t("提取交接上下文")}
+          </button>
         </div>
       )}
       {emptyThinkingCount > 0 && !repairHintDismissed && !repairHintHidden && (
@@ -1708,6 +1729,14 @@ export function MessagesPage() {
           title={resolvedSessionTitle}
           onClose={() => setRepairOpen(false)}
           onRepaired={() => setEmptyThinkingCount(0)}
+        />
+      )}
+      {handoffOpen && filePath && (
+        <HandoffContextDialog
+          source={source}
+          filePath={filePath}
+          title={resolvedSessionTitle}
+          onClose={() => setHandoffOpen(false)}
         />
       )}
     </div>

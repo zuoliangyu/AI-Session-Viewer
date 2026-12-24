@@ -16,11 +16,12 @@
 //! workspaces come from `conversation_summaries.db` (opened read-only), the
 //! `annotations/<id>.pbtxt` title, and the CLI `history.jsonl` prompt log.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -42,12 +43,44 @@ pub const SOURCE: &str = "antigravity";
 pub const NO_WORKSPACE_PROJECT: &str = "<antigravity-no-workspace>";
 const NO_WORKSPACE_LABEL: &str = "未关联工作区";
 pub(crate) const TRANSCRIPT_FILES: [&str; 2] = ["transcript_full.jsonl", "transcript.jsonl"];
+pub(crate) const SUMMARIES_DB_FILE: &str = "conversation_summaries.db";
 const MAX_TOOL_ARGS: usize = 20_000;
 const MAX_TOOL_OUTPUT: usize = 50_000;
+const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ARTIFACT_DEPTH: usize = 2;
 
 pub struct SessionMeta {
     pub id: String,
     pub project_id: String,
+}
+
+/// One underlying source file or index table read while loading an Antigravity session.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceFileInfo {
+    pub name: String,
+    pub kind: &'static str,
+    pub size_bytes: u64,
+}
+
+/// Completeness and recovery facts collected while reading an Antigravity session.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StepReadReport {
+    pub sources: Vec<SourceFileInfo>,
+    pub used_companion: bool,
+    pub companion_recovered_steps: usize,
+    pub used_fts_fallback: bool,
+    pub malformed_lines: usize,
+    pub truncated_steps: Vec<u64>,
+    pub missing_step_ranges: Vec<(u64, u64)>,
+}
+
+/// One Markdown artifact stored under `brain/<id>/`.
+#[derive(Debug, Clone)]
+pub(crate) struct BrainArtifact {
+    pub name: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub modified: Option<String>,
 }
 
 // ── Locations ──
@@ -90,6 +123,11 @@ fn app_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = fixed_app_roots().into_iter().flatten().collect();
     roots.extend(cc_switch_cli_roots());
     roots
+}
+
+/// Every app data directory: the fixed ones plus cc-switch's agy profiles.
+pub fn all_app_roots() -> Vec<PathBuf> {
+    app_roots()
 }
 
 /// The brain directory of every fixed app root, the roots watched for
@@ -140,11 +178,141 @@ fn transcript_files() -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
-/// `brain/<id>/.system_generated/logs/<file>` → `<id>`.
+/// Synthetic read-only session path for a conversation recovered from
+/// `conversation_summaries.db`'s `conversations_fts` table:
+/// `<app_root>/conversation_summaries.db#<conversation_id>`.
+pub(crate) fn fts_session_path(db_path: &Path, id: &str) -> PathBuf {
+    let mut raw = db_path.as_os_str().to_owned();
+    raw.push("#");
+    raw.push(id);
+    PathBuf::from(raw)
+}
+
+/// Split an FTS fallback session path into `(db_path, conversation_id)`.
+pub(crate) fn parse_fts_path(path: &Path) -> Option<(PathBuf, String)> {
+    let text = path.to_str()?;
+    let (db_str, id) = text.rsplit_once('#')?;
+    if db_str.is_empty() || id.is_empty() {
+        return None;
+    }
+    if !crate::paths::is_single_normal_component(id)
+        || crate::metadata::validate_session_id(id).is_err()
+    {
+        return None;
+    }
+    let db_path = PathBuf::from(db_str);
+    if db_path.file_name().and_then(|name| name.to_str()) != Some(SUMMARIES_DB_FILE) {
+        return None;
+    }
+    Some((db_path, id.to_string()))
+}
+
+/// Whether `path` points to a conversation recovered read-only from `conversations_fts`.
+pub fn is_fts_path(path: &Path) -> bool {
+    parse_fts_path(path).is_some()
+}
+
+/// Canonicalize either a normal transcript file or an FTS fallback path
+/// (canonicalizing the backing `conversation_summaries.db` and preserving `#<id>`).
+pub(crate) fn canonicalize_session_path(path: &Path) -> Result<PathBuf, String> {
+    if let Some((db_path, id)) = parse_fts_path(path) {
+        let canonical_db = db_path
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve session file: {e}"))?;
+        return Ok(fts_session_path(&canonical_db, &id));
+    }
+    path.canonicalize()
+        .map_err(|e| format!("Failed to resolve session file: {e}"))
+}
+
+/// The sibling transcript file (`transcript_full.jsonl` <-> `transcript.jsonl`),
+/// if `path` is one of them.
+pub(crate) fn sibling_transcript(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    let companion = match file_name {
+        "transcript_full.jsonl" => "transcript.jsonl",
+        "transcript.jsonl" => "transcript_full.jsonl",
+        _ => return None,
+    };
+    Some(path.parent()?.join(companion))
+}
+
+fn wal_path(db_path: &Path) -> PathBuf {
+    let mut wal = db_path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
+}
+
+fn raw_file_signature(path: &Path) -> Option<FileSignature> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let duration = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let modified_key = duration
+        .as_secs()
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(duration.subsec_nanos()));
+    Some(FileSignature {
+        modified_key,
+        len: metadata.len(),
+    })
+}
+
+fn combine_signatures(primary: FileSignature, secondary: Option<FileSignature>) -> FileSignature {
+    match secondary {
+        Some(other) => FileSignature {
+            modified_key: primary.modified_key.max(other.modified_key),
+            len: primary.len.saturating_add(other.len),
+        },
+        None => primary,
+    }
+}
+
+/// Signature for Antigravity FTS fallback paths (DB + `-wal`) or dual-log
+/// transcript paths (`transcript_full.jsonl` + sibling `transcript.jsonl`).
+/// Returns `None` for non-Antigravity paths so callers keep the plain metadata fast path.
+pub(crate) fn path_file_signature(path: &Path) -> Option<FileSignature> {
+    if let Some((db_path, _)) = parse_fts_path(path) {
+        let primary = raw_file_signature(&db_path)?;
+        let wal = raw_file_signature(&wal_path(&db_path));
+        return Some(combine_signatures(primary, wal));
+    }
+    if let Some(companion) = sibling_transcript(path) {
+        let primary = raw_file_signature(path)?;
+        let other = raw_file_signature(&companion);
+        return Some(combine_signatures(primary, other));
+    }
+    None
+}
+
+/// Modification key for Antigravity FTS fallback or dual-log paths, else `None`.
+pub(crate) fn path_modified_key(path: &Path) -> Option<u64> {
+    path_file_signature(path).map(|signature| signature.modified_key)
+}
+
+/// `brain/<id>/.system_generated/logs/<file>` or `conversation_summaries.db#<id>` → `<id>`.
 fn conversation_id_of(transcript: &Path) -> Option<String> {
+    if let Some((_, id)) = parse_fts_path(transcript) {
+        return Some(id);
+    }
     let logs = transcript.parent()?;
     let generated = logs.parent()?;
     Some(generated.parent()?.file_name()?.to_str()?.to_string())
+}
+
+/// Resolve the app root directory for either a transcript file or an FTS fallback path.
+fn app_root_buf_of(path: &Path) -> Option<PathBuf> {
+    if let Some((db_path, _)) = parse_fts_path(path) {
+        return db_path.parent().map(Path::to_path_buf);
+    }
+    app_root_of(path).map(Path::to_path_buf)
+}
+
+/// Resolve `brain/<id>` for a transcript file or an FTS fallback path (may or may not exist).
+pub(crate) fn conversation_dir_for(path: &Path) -> Option<PathBuf> {
+    if let Some((db_path, id)) = parse_fts_path(path) {
+        return db_path.parent().map(|root| root.join("brain").join(id));
+    }
+    path.ancestors().nth(3).map(Path::to_path_buf)
 }
 
 fn is_cli_root(root: &Path) -> bool {
@@ -183,6 +351,9 @@ fn app_root_of(transcript: &Path) -> Option<&Path> {
 /// Whether a transcript belongs to the Antigravity CLI (`agy`), the only
 /// app whose conversations can be resumed or deleted from the app.
 pub fn is_cli_transcript(transcript: &Path) -> bool {
+    if is_fts_path(transcript) {
+        return false;
+    }
     app_root_of(transcript).is_some_and(is_cli_root)
 }
 
@@ -204,6 +375,9 @@ pub fn private_gemini_dir(transcript: &Path) -> Option<String> {
 /// the conversation would keep showing up here). Not recoverable: the
 /// binary conversation store is gone. IDE conversations are refused.
 pub fn delete_cli_conversation(transcript: &Path) -> Result<(), String> {
+    if is_fts_path(transcript) {
+        return Err("这是从 FTS 索引只读恢复的会话，无独立转录文件，无法删除".to_string());
+    }
     let root = app_root_of(transcript)
         .filter(|root| is_cli_root(root))
         .ok_or_else(|| {
@@ -388,46 +562,278 @@ impl Summary {
     }
 }
 
-fn read_summaries_db(path: &Path) -> HashMap<String, Summary> {
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run a read-only SQLite query against `path`. If opening or reading the live
+/// database hits a SQLite error (for example WAL lock contention with a running
+/// Antigravity instance), snapshot the db plus its `-wal`/`-shm` sidecars into
+/// a temporary directory and read the snapshot without touching the originals.
+fn query_readonly_db<T>(
+    path: &Path,
+    query: impl Fn(&rusqlite::Connection) -> rusqlite::Result<T>,
+) -> Result<T, String> {
     use rusqlite::{Connection, OpenFlags};
-    let Ok(connection) = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return HashMap::new();
-    };
+
+    if !path.is_file() {
+        return Err(format!("Database not found: {}", path.display()));
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if let Ok(connection) = Connection::open_with_flags(path, flags) {
+        let _ = connection.busy_timeout(std::time::Duration::from_millis(500));
+        match query(&connection) {
+            Ok(result) => return Ok(result),
+            Err(rusqlite::Error::SqliteFailure(_, _)) => {}
+            Err(err) => return Err(format!("SQLite query failed: {err}")),
+        }
+    }
+
+    let temp_dir = std::env::temp_dir().join(format!("asv-ag-db-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temporary db snapshot dir: {e}"))?;
+    let _guard = TempDirGuard(temp_dir.clone());
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| "Invalid Antigravity database path".to_string())?;
+    let copied_db = temp_dir.join(file_name);
+    fs::copy(path, &copied_db)
+        .map_err(|e| format!("Failed to copy Antigravity database snapshot: {e}"))?;
+    for suffix in ["-wal", "-shm"] {
+        let mut src = path.as_os_str().to_owned();
+        src.push(suffix);
+        let src_path = PathBuf::from(src);
+        if src_path.is_file() {
+            let mut dst = copied_db.as_os_str().to_owned();
+            dst.push(suffix);
+            let _ = fs::copy(&src_path, PathBuf::from(dst));
+        }
+    }
+    let connection = Connection::open_with_flags(&copied_db, flags)
+        .map_err(|e| format!("Failed to open Antigravity database snapshot: {e}"))?;
     let _ = connection.busy_timeout(std::time::Duration::from_millis(500));
-    let Ok(mut statement) = connection.prepare(
-        "SELECT conversation_id, title, workspace_uris, last_modified_time FROM conversation_summaries",
-    ) else {
-        return HashMap::new();
-    };
-    let Ok(rows) = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<String>>(2)?,
-            row.get::<_, Option<String>>(3)?,
-        ))
-    }) else {
-        return HashMap::new();
-    };
-    rows.flatten()
-        .filter_map(|(id, title, workspaces, modified)| {
-            let id = id.filter(|id| !id.is_empty())?;
-            let workspace = workspaces
-                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                .and_then(|uris| uris.iter().find_map(|uri| file_uri_to_path(uri)));
-            Some((
-                id,
-                Summary {
-                    title: title.map(|title| title.trim().to_string()).filter(|title| !title.is_empty()),
-                    workspace,
-                    last_modified: modified.as_deref().and_then(normalize_timestamp),
-                },
+    query(&connection).map_err(|e| format!("SQLite snapshot query failed: {e}"))
+}
+
+fn has_table(connection: &rusqlite::Connection, table_name: &str) -> rusqlite::Result<bool> {
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        rusqlite::params![table_name],
+        |row| row.get(0),
+    )?;
+    Ok(count > 0)
+}
+
+fn read_summaries_db(path: &Path) -> HashMap<String, Summary> {
+    query_readonly_db(path, |connection| {
+        if !has_table(connection, "conversation_summaries")? {
+            return Ok(HashMap::new());
+        }
+        let mut statement = connection.prepare(
+            "SELECT conversation_id, title, workspace_uris, last_modified_time FROM conversation_summaries",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
-        })
+        })?;
+        Ok(rows
+            .flatten()
+            .filter_map(|(id, title, workspaces, modified)| {
+                let id = id.filter(|id| !id.is_empty())?;
+                let workspace = workspaces
+                    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                    .and_then(|uris| uris.iter().find_map(|uri| file_uri_to_path(uri)));
+                Some((
+                    id,
+                    Summary {
+                        title: title
+                            .map(|title| title.trim().to_string())
+                            .filter(|title| !title.is_empty()),
+                        workspace,
+                        last_modified: modified.as_deref().and_then(normalize_timestamp),
+                    },
+                ))
+            })
+            .collect())
+    })
+    .unwrap_or_default()
+}
+
+type FtsIdsCache = HashMap<PathBuf, (u64, Vec<String>)>;
+
+fn fts_ids_cache() -> &'static Mutex<FtsIdsCache> {
+    static CACHE: OnceLock<Mutex<FtsIdsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn read_fts_conversation_ids(path: &Path) -> Vec<String> {
+    query_readonly_db(path, |connection| {
+        if !has_table(connection, "conversations_fts")? {
+            return Ok(Vec::new());
+        }
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversation_id IS NOT NULL AND conversation_id != ''",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.flatten().collect())
+    })
+    .unwrap_or_default()
+}
+
+fn cached_fts_conversation_ids(path: PathBuf) -> Vec<String> {
+    let key = metadata_key(&path);
+    if key == 0 {
+        return Vec::new();
+    }
+    let mut cache = fts_ids_cache().lock();
+    if let Some((cached_key, ids)) = cache.get(&path) {
+        if *cached_key == key {
+            return ids.clone();
+        }
+    }
+    let ids = read_fts_conversation_ids(&path);
+    cache.insert(path, (key, ids.clone()));
+    ids
+}
+
+fn parse_step_offsets(value: rusqlite::types::Value) -> Vec<(u64, usize)> {
+    let bytes = match value {
+        rusqlite::types::Value::Blob(bytes) => bytes,
+        rusqlite::types::Value::Text(text) => text.into_bytes(),
+        _ => return Vec::new(),
+    };
+    let Ok(pairs) = serde_json::from_slice::<Vec<[u64; 2]>>(&bytes) else {
+        return Vec::new();
+    };
+    pairs
+        .into_iter()
+        .map(|[step, offset]| (step, offset as usize))
         .collect()
+}
+
+fn slice_utf8_lossy(text: &str, start: usize, end: usize) -> String {
+    let bytes = text.as_bytes();
+    let start = start.min(bytes.len());
+    let end = end.min(bytes.len()).max(start);
+    String::from_utf8_lossy(&bytes[start..end]).trim().to_string()
+}
+
+fn push_fts_body_segments(
+    entries: &mut BTreeMap<(u64, u8), (&'static str, String)>,
+    body: &str,
+    offsets: &[(u64, usize)],
+    fallback_step: u64,
+    role: &'static str,
+    role_order: u8,
+) {
+    if body.trim().is_empty() {
+        return;
+    }
+    if offsets.is_empty() {
+        let text = if role == "user" {
+            user_request_text(body)
+        } else {
+            body.trim().to_string()
+        };
+        if !text.is_empty() {
+            entries.insert((fallback_step, role_order), (role, text));
+        }
+        return;
+    }
+    for (idx, &(step_index, start)) in offsets.iter().enumerate() {
+        let end = offsets
+            .get(idx + 1)
+            .map_or(body.len(), |(_, next_offset)| *next_offset);
+        let segment = slice_utf8_lossy(body, start, end);
+        let text = if role == "user" {
+            user_request_text(&segment)
+        } else {
+            segment
+        };
+        if !text.is_empty() {
+            entries.insert((step_index, role_order), (role, text));
+        }
+    }
+}
+
+/// Recover user and assistant dialogue read-only from `conversations_fts` in
+/// `conversation_summaries.db`, ordering chunks and per-step slices by `step_index`.
+pub(crate) fn read_fts_messages(
+    db_path: &Path,
+    conversation_id: &str,
+) -> Result<(Vec<DisplayMessage>, usize), String> {
+    let chunks = query_readonly_db(db_path, |connection| {
+        if !has_table(connection, "conversations_fts")? {
+            return Ok(Vec::new());
+        }
+        let mut statement = connection.prepare(
+            "SELECT chunk_index, chunk_first_step, user_step_byte_offsets, agent_step_byte_offsets, user_body, agent_body \
+             FROM conversations_fts \
+             WHERE conversation_id = ?1 \
+             ORDER BY chunk_index ASC",
+        )?;
+        let rows = statement.query_map(rusqlite::params![conversation_id], |row| {
+            Ok((
+                row.get::<_, i64>(0).unwrap_or(0),
+                row.get::<_, i64>(1).unwrap_or(0),
+                row.get::<_, rusqlite::types::Value>(2)?,
+                row.get::<_, rusqlite::types::Value>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        Ok(rows.flatten().collect::<Vec<_>>())
+    })?;
+
+    let mut entries: BTreeMap<(u64, u8), (&'static str, String)> = BTreeMap::new();
+    let mut approx_bytes = 0usize;
+    for (chunk_index, chunk_first_step, user_off_val, agent_off_val, user_body, agent_body) in
+        chunks
+    {
+        let fallback_step = if chunk_first_step >= 0 {
+            chunk_first_step as u64
+        } else {
+            (chunk_index.max(0) as u64).saturating_mul(1000)
+        };
+        let user_offsets = parse_step_offsets(user_off_val);
+        let agent_offsets = parse_step_offsets(agent_off_val);
+        if let Some(body) = user_body {
+            approx_bytes = approx_bytes.saturating_add(body.len());
+            push_fts_body_segments(&mut entries, &body, &user_offsets, fallback_step, "user", 0);
+        }
+        if let Some(body) = agent_body {
+            approx_bytes = approx_bytes.saturating_add(body.len());
+            push_fts_body_segments(
+                &mut entries,
+                &body,
+                &agent_offsets,
+                fallback_step.saturating_add(1),
+                "assistant",
+                1,
+            );
+        }
+    }
+
+    let messages = entries
+        .into_iter()
+        .map(|((step_index, _), (role, text))| DisplayMessage {
+            uuid: Some(format!("fts-step-{step_index}")),
+            parent_uuid: None,
+            role: role.to_string(),
+            timestamp: None,
+            model: None,
+            content: vec![DisplayContentBlock::Text { text }],
+        })
+        .collect();
+    Ok((messages, approx_bytes))
 }
 
 /// `conversationId` → workspace from the CLI prompt log.
@@ -508,19 +914,43 @@ fn load_summaries() -> HashMap<String, Summary> {
     merged
 }
 
+/// Open an Antigravity transcript for raw pre-scan search, chaining the
+/// sibling transcript file when present so terms recovered from the companion
+/// file are not skipped before full parsing.
+pub(crate) fn open_transcript_for_search(path: &Path) -> Result<Box<dyn BufRead>, String> {
+    let primary = fs::File::open(path).map_err(|error| error.to_string())?;
+    if let Some(companion) = sibling_transcript(path).filter(|candidate| candidate.is_file()) {
+        if let Ok(secondary) = fs::File::open(&companion) {
+            let combined = primary
+                .chain(std::io::Cursor::new(b"\n"))
+                .chain(secondary);
+            return Ok(Box::new(BufReader::new(combined)));
+        }
+    }
+    Ok(Box::new(BufReader::new(primary)))
+}
+
 // ── Transcript parsing ──
 
-/// Steps in `step_index` order. The export may rewrite a step as it finishes,
-/// so the last line written for a step wins.
-fn read_steps(path: &Path) -> Result<Vec<Value>, String> {
+/// Parse one JSONL transcript into `step_index → Value`, counting malformed
+/// non-empty lines. Later lines with the same `step_index` win because
+/// Antigravity rewrites a step as it finishes.
+fn read_jsonl_steps(path: &Path) -> Result<(BTreeMap<u64, Value>, usize, u64), String> {
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let file =
         fs::File::open(path).map_err(|e| format!("Failed to open Antigravity transcript: {e}"))?;
     let mut steps: BTreeMap<u64, Value> = BTreeMap::new();
+    let mut malformed = 0usize;
     for (position, line) in BufReader::new(file).lines().map_while(Result::ok).enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let Ok(step) = serde_json::from_str::<Value>(&line) else {
+            malformed += 1;
             continue;
         };
         if !step.is_object() {
+            malformed += 1;
             continue;
         }
         let index = step
@@ -529,7 +959,212 @@ fn read_steps(path: &Path) -> Result<Vec<Value>, String> {
             .unwrap_or(position as u64);
         steps.insert(index, step);
     }
-    Ok(steps.into_values().collect())
+    Ok((steps, malformed, size))
+}
+
+fn truncated_field_set(obj: &serde_json::Map<String, Value>) -> HashSet<String> {
+    obj.get("truncated_fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect()
+}
+
+/// Merge two records for the same `step_index` (`primary` is preferred when
+/// complete; `secondary` fills missing or truncated fields). Returns the merged
+/// step and whether `secondary` contributed any field.
+fn merge_step_values(mut primary: Value, secondary: Value) -> (Value, bool) {
+    let (Some(p_obj), Some(s_obj)) = (primary.as_object_mut(), secondary.as_object()) else {
+        return (primary, false);
+    };
+    let mut p_trunc = truncated_field_set(p_obj);
+    let s_trunc = truncated_field_set(s_obj);
+    let mut recovered = false;
+
+    for key in ["content", "thinking", "error"] {
+        let p_text = p_obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty());
+        let s_text = s_obj
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.trim().is_empty());
+        let Some(s_str) = s_text else {
+            continue;
+        };
+        let p_is_trunc = p_trunc.contains(key);
+        let s_is_trunc = s_trunc.contains(key);
+        let should_take = p_text.is_none()
+            || (p_is_trunc && !s_is_trunc)
+            || (p_is_trunc && s_is_trunc && s_str.len() > p_text.map_or(0, str::len));
+        if should_take {
+            p_obj.insert(key.to_string(), Value::String(s_str.to_string()));
+            if !s_is_trunc {
+                p_trunc.remove(key);
+            }
+            recovered = true;
+        }
+    }
+
+    if let Some(s_calls) = s_obj.get("tool_calls").and_then(Value::as_array) {
+        if !s_calls.is_empty() {
+            let p_empty = p_obj
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            let p_is_trunc = p_trunc.contains("tool_calls");
+            let s_is_trunc = s_trunc.contains("tool_calls");
+            if p_empty || (p_is_trunc && !s_is_trunc) {
+                p_obj.insert("tool_calls".to_string(), Value::Array(s_calls.clone()));
+                if !s_is_trunc {
+                    p_trunc.remove("tool_calls");
+                }
+                recovered = true;
+            }
+        }
+    }
+
+    for key in [
+        "created_at",
+        "model",
+        "status",
+        "source",
+        "type",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+    ] {
+        let missing = match p_obj.get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::String(text)) => text.trim().is_empty(),
+            _ => false,
+        };
+        if missing {
+            if let Some(value) = s_obj.get(key) {
+                let non_empty = match value {
+                    Value::Null => false,
+                    Value::String(text) => !text.trim().is_empty(),
+                    _ => true,
+                };
+                if non_empty {
+                    p_obj.insert(key.to_string(), value.clone());
+                    recovered = true;
+                }
+            }
+        }
+    }
+
+    if recovered {
+        if p_trunc.is_empty() {
+            p_obj.remove("truncated_fields");
+        } else {
+            let mut remaining: Vec<String> = p_trunc.into_iter().collect();
+            remaining.sort();
+            p_obj.insert(
+                "truncated_fields".to_string(),
+                Value::Array(remaining.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+
+    (primary, recovered)
+}
+
+fn collect_missing_ranges(steps: &BTreeMap<u64, Value>) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    let mut iter = steps.keys().copied();
+    let Some(first) = iter.next() else {
+        return ranges;
+    };
+    if first > 0 {
+        ranges.push((0, first - 1));
+    }
+    let mut prev = first;
+    for current in iter {
+        if current > prev + 1 {
+            ranges.push((prev + 1, current - 1));
+        }
+        prev = current;
+    }
+    ranges
+}
+
+/// Read `transcript_full.jsonl` and its companion `transcript.jsonl` (when
+/// present), aligning and merging them by `step_index`.
+fn read_merged_steps(path: &Path) -> Result<(Vec<Value>, StepReadReport), String> {
+    let mut report = StepReadReport::default();
+
+    let is_compact = path.file_name().and_then(|n| n.to_str()) == Some("transcript.jsonl");
+    let sibling = sibling_transcript(path).filter(|candidate| candidate.is_file());
+    let (primary_path, companion_path): (PathBuf, Option<PathBuf>) = match (is_compact, sibling) {
+        (true, Some(full)) => (full, Some(path.to_path_buf())),
+        (_, other) => (path.to_path_buf(), other),
+    };
+
+    let (mut merged, primary_malformed, primary_size) = read_jsonl_steps(&primary_path)?;
+    report.malformed_lines += primary_malformed;
+    report.sources.push(SourceFileInfo {
+        name: primary_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("transcript_full.jsonl")
+            .to_string(),
+        kind: "transcript",
+        size_bytes: primary_size,
+    });
+
+    if let Some(companion) = companion_path {
+        if let Ok((secondary_map, sec_malformed, sec_size)) = read_jsonl_steps(&companion) {
+            report.used_companion = true;
+            report.malformed_lines += sec_malformed;
+            report.sources.push(SourceFileInfo {
+                name: companion
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("transcript.jsonl")
+                    .to_string(),
+                kind: "companion",
+                size_bytes: sec_size,
+            });
+            for (index, secondary_step) in secondary_map {
+                match merged.remove(&index) {
+                    None => {
+                        merged.insert(index, secondary_step);
+                        report.companion_recovered_steps += 1;
+                    }
+                    Some(primary_step) => {
+                        let (combined, recovered) = merge_step_values(primary_step, secondary_step);
+                        if recovered {
+                            report.companion_recovered_steps += 1;
+                        }
+                        merged.insert(index, combined);
+                    }
+                }
+            }
+        }
+    }
+
+    report.missing_step_ranges = collect_missing_ranges(&merged);
+    for (&index, step) in &merged {
+        if step
+            .get("truncated_fields")
+            .and_then(Value::as_array)
+            .is_some_and(|fields| !fields.is_empty())
+        {
+            report.truncated_steps.push(index);
+        }
+    }
+    Ok((merged.into_values().collect(), report))
+}
+
+fn read_steps(path: &Path) -> Result<Vec<Value>, String> {
+    if is_fts_path(path) {
+        return Ok(Vec::new());
+    }
+    read_merged_steps(path).map(|(steps, _)| steps)
 }
 
 /// `Gemini 3.8 Flash (High)` → `gemini-3.8-flash`: the model id behind the
@@ -703,12 +1338,160 @@ fn step_messages(steps: &[Value]) -> Vec<DisplayMessage> {
     messages
 }
 
+/// Parse all messages of an Antigravity session (normal dual-log transcript or
+/// FTS fallback path) together with a completeness/recovery report.
+pub(crate) fn parse_all_messages_with_report(
+    path: &Path,
+) -> Result<(Vec<DisplayMessage>, StepReadReport), String> {
+    if let Some((db_path, id)) = parse_fts_path(path) {
+        let (messages, approx_bytes) = read_fts_messages(&db_path, &id)?;
+        let report = StepReadReport {
+            sources: vec![SourceFileInfo {
+                name: format!("{SUMMARIES_DB_FILE} (conversations_fts)"),
+                kind: "fts",
+                size_bytes: approx_bytes as u64,
+            }],
+            used_fts_fallback: true,
+            ..StepReadReport::default()
+        };
+        return Ok((messages, report));
+    }
+
+    let (steps, mut report) = read_merged_steps(path)?;
+    let messages = step_messages(&steps);
+    if !messages.is_empty() {
+        return Ok((messages, report));
+    }
+
+    // Transcript JSONL existed but yielded zero messages (empty or fully corrupt):
+    // attempt read-only fallback from `conversation_summaries.db` (`conversations_fts`).
+    if let (Some(root), Some(id)) = (app_root_buf_of(path), conversation_id_of(path)) {
+        let db_path = root.join(SUMMARIES_DB_FILE);
+        if db_path.is_file() {
+            if let Ok((fts_messages, approx_bytes)) = read_fts_messages(&db_path, &id) {
+                if !fts_messages.is_empty() {
+                    report.used_fts_fallback = true;
+                    report.sources.push(SourceFileInfo {
+                        name: format!("{SUMMARIES_DB_FILE} (conversations_fts)"),
+                        kind: "fts",
+                        size_bytes: approx_bytes as u64,
+                    });
+                    return Ok((fts_messages, report));
+                }
+            }
+        }
+    }
+
+    Ok((messages, report))
+}
+
 pub fn parse_all_messages(path: &Path) -> Result<Vec<DisplayMessage>, String> {
-    Ok(step_messages(&read_steps(path)?))
+    parse_all_messages_with_report(path).map(|(messages, _)| messages)
 }
 
 pub(crate) fn parse_navigation_messages(path: &Path) -> Result<Vec<NavigationMessage>, String> {
     navigation_from(parse_all_messages(path))
+}
+
+// ── Brain Markdown artifacts ──
+
+fn artifact_priority(name: &str) -> usize {
+    match name.to_ascii_lowercase().as_str() {
+        "implementation_plan.md" => 0,
+        "task.md" => 1,
+        "walkthrough.md" => 2,
+        "handoff.md" => 3,
+        _ => 4,
+    }
+}
+
+fn should_skip_artifact_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "scratch" | "browser_sandbox" | "node_modules" | "target"
+        )
+}
+
+fn relative_slash_path(root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(root).ok()?;
+    let mut parts = Vec::new();
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn walk_brain_artifacts(root: &Path, dir: &Path, depth: usize, out: &mut Vec<BrainArtifact>) {
+    if depth > MAX_ARTIFACT_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if !should_skip_artifact_dir(&name_str) {
+                walk_brain_artifacts(root, &entry_path, depth + 1, out);
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ARTIFACT_BYTES {
+            continue;
+        }
+        let is_md = entry_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !is_md {
+            continue;
+        }
+        let Some(rel_name) = relative_slash_path(root, &entry_path) else {
+            continue;
+        };
+        let modified = meta.modified().ok().map(|time| {
+            chrono::DateTime::<chrono::Utc>::from(time)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+        out.push(BrainArtifact {
+            name: rel_name,
+            path: entry_path,
+            size_bytes: meta.len(),
+            modified,
+        });
+    }
+}
+
+/// List non-empty Markdown artifacts (e.g. `implementation_plan.md`, `task.md`,
+/// `walkthrough.md`) stored inside `brain/<id>/` for an Antigravity session.
+pub(crate) fn list_brain_artifacts(path: &Path) -> Vec<BrainArtifact> {
+    let Some(dir) = conversation_dir_for(path) else {
+        return Vec::new();
+    };
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut artifacts = Vec::new();
+    walk_brain_artifacts(&dir, &dir, 0, &mut artifacts);
+    artifacts.sort_by(|left, right| {
+        artifact_priority(&left.name)
+            .cmp(&artifact_priority(&right.name))
+            .then_with(|| left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase()))
+    });
+    artifacts
 }
 
 /// Billing streams of every finished planner step. Antigravity reports
@@ -719,6 +1502,9 @@ pub(crate) fn transcript_usage(
 ) -> Result<Vec<crate::transcript_stats::TranscriptUsage>, String> {
     use crate::models::pricing::TokenCounts;
 
+    if is_fts_path(path) {
+        return Ok(Vec::new());
+    }
     let number = |step: &Value, key: &str| step.get(key).and_then(Value::as_u64).unwrap_or(0);
     let mut selected_model: Option<String> = None;
     let mut usage = Vec::new();
@@ -779,11 +1565,36 @@ struct TranscriptInfo {
     created: Option<String>,
     last_step: Option<String>,
     model: Option<String>,
+    fts_recovered: bool,
 }
 
 fn transcript_info(path: &Path) -> Option<TranscriptInfo> {
-    let steps = read_steps(path).ok()?;
+    if is_fts_path(path) {
+        let (messages, _) = parse_all_messages_with_report(path).ok()?;
+        return Some(TranscriptInfo {
+            first_prompt: first_user_prompt(&messages),
+            message_count: text_message_count(&messages),
+            created: None,
+            last_step: None,
+            model: None,
+            fts_recovered: true,
+        });
+    }
+    let (steps, _) = read_merged_steps(path).ok()?;
     let messages = step_messages(&steps);
+    if messages.is_empty() {
+        let (recovered_messages, recovered_report) = parse_all_messages_with_report(path).ok()?;
+        if recovered_report.used_fts_fallback && !recovered_messages.is_empty() {
+            return Some(TranscriptInfo {
+                first_prompt: first_user_prompt(&recovered_messages),
+                message_count: text_message_count(&recovered_messages),
+                created: None,
+                last_step: None,
+                model: None,
+                fts_recovered: true,
+            });
+        }
+    }
     Some(TranscriptInfo {
         first_prompt: first_user_prompt(&messages),
         message_count: text_message_count(&messages),
@@ -801,6 +1612,7 @@ fn transcript_info(path: &Path) -> Option<TranscriptInfo> {
             .rev()
             .find_map(|step| str_field(step, "model"))
             .map(str::to_string),
+        fts_recovered: false,
     })
 }
 
@@ -854,12 +1666,51 @@ fn session_entry(
         alias: None,
         tags: None,
         status: status_for(info.message_count),
+        fts_recovered: info.fts_recovered,
         ..Default::default()
     })
 }
 
+/// Conversations that have no JSONL transcript under `brain/<id>` yet still
+/// exist in `conversation_summaries.db`'s `conversations_fts` table.
+fn fts_fallback_entries(seen_ids: &HashSet<String>) -> Vec<(PathBuf, PathBuf)> {
+    let mut found: HashMap<String, (PathBuf, PathBuf, u64)> = HashMap::new();
+    for root in app_roots() {
+        let db_path = root.join(SUMMARIES_DB_FILE);
+        if !db_path.is_file() {
+            continue;
+        }
+        let modified = metadata_key(&db_path);
+        for id in cached_fts_conversation_ids(db_path.clone()) {
+            if seen_ids.contains(&id)
+                || !crate::paths::is_single_normal_component(&id)
+                || crate::metadata::validate_session_id(&id).is_err()
+            {
+                continue;
+            }
+            if found
+                .get(&id)
+                .is_none_or(|(_, _, existing)| modified > *existing)
+            {
+                let fts_path = fts_session_path(&db_path, &id);
+                found.insert(id, (root.clone(), fts_path, modified));
+            }
+        }
+    }
+    found
+        .into_values()
+        .map(|(root, path, _)| (root, path))
+        .collect()
+}
+
 pub(crate) fn load_all_sessions() -> Vec<SessionIndexEntry> {
-    let files = transcript_files();
+    let mut files = transcript_files();
+    let seen_ids: HashSet<String> = files
+        .iter()
+        .filter_map(|(_, transcript)| conversation_id_of(transcript))
+        .collect();
+    files.extend(fts_fallback_entries(&seen_ids));
+
     let summaries = load_summaries();
     let mut cache = transcripts_cache().lock();
     cache.reconcile(
@@ -873,6 +1724,9 @@ pub(crate) fn load_all_sessions() -> Vec<SessionIndexEntry> {
         .filter_map(|(root, transcript)| {
             let entry = cache.entries.get(transcript.to_string_lossy().as_ref())?;
             let info = entry.value.as_ref()?;
+            if is_fts_path(transcript) && info.message_count == 0 {
+                return None;
+            }
             let summary = conversation_id_of(transcript).and_then(|id| summaries.get(&id));
             session_entry(root, transcript, info, summary)
         })
@@ -884,9 +1738,11 @@ fn entry_project_id(entry: &SessionIndexEntry) -> &str {
 }
 
 /// Every conversation of every app root, billed from its transcript.
+/// FTS-recovered sessions carry no token counters, so they are skipped.
 pub(crate) fn usage_sessions() -> Vec<crate::transcript_stats::SessionRef> {
     load_all_sessions()
         .into_iter()
+        .filter(|entry| !entry.fts_recovered && !is_fts_path(Path::new(&entry.file_path)))
         .map(|entry| crate::transcript_stats::SessionRef {
             project_id: entry_project_id(&entry).to_string(),
             session_id: entry.session_id,
@@ -897,6 +1753,9 @@ pub(crate) fn usage_sessions() -> Vec<crate::transcript_stats::SessionRef> {
 }
 
 pub(crate) fn usage_session_for_file(path: &Path) -> Option<crate::transcript_stats::SessionRef> {
+    if is_fts_path(path) {
+        return None;
+    }
     let meta = extract_session_meta(path)?;
     Some(crate::transcript_stats::SessionRef {
         project_id: meta.project_id,
@@ -946,6 +1805,7 @@ pub fn rebuild_projects_cache() -> Result<Vec<ProjectEntry>, String> {
 pub fn invalidate_sessions_cache() {
     *transcripts_cache().lock() = TranscriptSnapshot::default();
     metadata_cache().lock().clear();
+    fts_ids_cache().lock().clear();
     crate::navigation::clear_cache();
 }
 
@@ -955,7 +1815,18 @@ pub fn invalidate_paths(paths: &[PathBuf]) {
     let mut cache = transcripts_cache().lock();
     for path in paths {
         crate::navigation::clear_cache_for_path(path);
-        cache.entries.retain(|cached, _| !Path::new(cached).starts_with(path));
+        if let Some(companion) = sibling_transcript(path) {
+            crate::state::clear_message_cache_for_path(&companion);
+            if let Some(logs_dir) = path.parent() {
+                cache
+                    .entries
+                    .retain(|cached, _| !Path::new(cached).starts_with(logs_dir));
+                continue;
+            }
+        }
+        cache
+            .entries
+            .retain(|cached, _| !Path::new(cached).starts_with(path));
     }
 }
 
@@ -1075,5 +1946,158 @@ mod tests {
             model_from_settings_change("changed setting `Model Selection` from None to None."),
             None
         );
+    }
+
+    #[test]
+    fn fts_path_round_trips_and_rejects_traversal() {
+        let db = Path::new("/home/me/.gemini/antigravity/conversation_summaries.db");
+        let path = fts_session_path(db, "conv-123");
+        assert!(is_fts_path(&path));
+        assert!(!is_cli_transcript(&path));
+        assert!(delete_cli_conversation(&path).is_err());
+        let (parsed_db, parsed_id) = parse_fts_path(&path).unwrap();
+        assert_eq!(parsed_db, db);
+        assert_eq!(parsed_id, "conv-123");
+        assert_eq!(conversation_id_of(&path).as_deref(), Some("conv-123"));
+
+        // Traversal or non-summaries DB names must be rejected.
+        assert!(parse_fts_path(Path::new("/home/me/other.db#conv-123")).is_none());
+        assert!(parse_fts_path(Path::new(
+            "/home/me/.gemini/antigravity/conversation_summaries.db#../evil"
+        ))
+        .is_none());
+        assert!(parse_fts_path(Path::new(
+            "/home/me/.gemini/antigravity/conversation_summaries.db#"
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn merges_full_and_companion_transcripts_by_step_index() {
+        let dir = std::env::temp_dir().join(format!("asv-ag-merge-{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(dir.clone());
+        let logs = dir.join("brain/conv-1/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let full = logs.join("transcript_full.jsonl");
+        let compact = logs.join("transcript.jsonl");
+        // Full has step 0, truncated step 1, a broken JSON line, and skips step 2 & 3 -> step 5.
+        fs::write(
+            &full,
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>hello</USER_REQUEST>\"}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"short...\",\"truncated_fields\":[\"content\"]}\n",
+                "{broken json line\n",
+                "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"content\":\"final\"}\n",
+            ),
+        )
+        .unwrap();
+        // Companion has intact step 1 content and recovers missing step 2.
+        fs::write(
+            &compact,
+            concat!(
+                "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"truncated\",\"truncated_fields\":[\"content\"]}\n",
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"content\":\"complete answer from companion\"}\n",
+                "{\"step_index\":2,\"type\":\"USER_INPUT\",\"content\":\"follow-up\",\"truncated_fields\":[\"content\"]}\n",
+            ),
+        )
+        .unwrap();
+
+        let (steps, report) = read_merged_steps(&full).unwrap();
+        assert!(report.used_companion);
+        assert_eq!(report.companion_recovered_steps, 2);
+        assert_eq!(report.malformed_lines, 1);
+        assert_eq!(report.truncated_steps, vec![2]);
+        assert_eq!(report.missing_step_ranges, vec![(3, 4)]);
+        assert_eq!(steps.len(), 4);
+
+        let messages = step_messages(&steps);
+        assert!(matches!(
+            &messages[0].content[0],
+            DisplayContentBlock::Text { text } if text == "hello"
+        ));
+        assert!(matches!(
+            &messages[1].content[0],
+            DisplayContentBlock::Text { text } if text == "complete answer from companion"
+        ));
+        assert!(matches!(
+            &messages[2].content[0],
+            DisplayContentBlock::Text { text } if text == "follow-up"
+        ));
+        assert!(matches!(
+            &messages[3].content[0],
+            DisplayContentBlock::Text { text } if text == "final"
+        ));
+    }
+
+    #[test]
+    fn recovers_dialogue_from_conversations_fts_and_lists_brain_artifacts() {
+        let dir = std::env::temp_dir().join(format!("asv-ag-fts-{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(dir.clone());
+        let brain = dir.join("brain/conv-fts");
+        let logs = brain.join(".system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        fs::create_dir_all(brain.join("scratch")).unwrap();
+        fs::write(brain.join("task.md"), "# Task\n- item 1\n").unwrap();
+        fs::write(brain.join("implementation_plan.md"), "# Plan\n").unwrap();
+        fs::write(brain.join("notes.md"), "extra notes\n").unwrap();
+        fs::write(brain.join("scratch/temp.md"), "ignored").unwrap();
+        fs::write(brain.join(".system_generated/hidden.md"), "ignored").unwrap();
+
+        let db_path = dir.join(SUMMARIES_DB_FILE);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE conversations_fts (
+                conversation_id TEXT,
+                chunk_index INTEGER,
+                chunk_first_step INTEGER,
+                user_step_byte_offsets BLOB,
+                agent_step_byte_offsets BLOB,
+                user_body TEXT,
+                agent_body TEXT
+            )",
+            [],
+        )
+        .unwrap();
+        let user_body = "第一问\n第二问";
+        let second_user_offset = "第一问\n".len();
+        let agent_body = "第一答\n第二答";
+        let second_agent_offset = "第一答\n".len();
+        let user_offsets = format!("[[0,0],[2,{second_user_offset}]]").into_bytes();
+        let agent_offsets = format!("[[1,0],[3,{second_agent_offset}]]").into_bytes();
+        conn.execute(
+            "INSERT INTO conversations_fts VALUES (?1, 0, 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params!["conv-fts", user_offsets, agent_offsets, user_body, agent_body],
+        )
+        .unwrap();
+        drop(conn);
+
+        let fts_path = fts_session_path(&db_path, "conv-fts");
+        let (messages, report) = parse_all_messages_with_report(&fts_path).unwrap();
+        assert!(report.used_fts_fallback);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[2].role, "user");
+        assert_eq!(messages[3].role, "assistant");
+        assert!(matches!(
+            &messages[0].content[0],
+            DisplayContentBlock::Text { text } if text == "第一问"
+        ));
+        assert!(matches!(
+            &messages[3].content[0],
+            DisplayContentBlock::Text { text } if text == "第二答"
+        ));
+
+        // Corrupt/empty JSONL under the same app root automatically falls back to FTS.
+        let empty_jsonl = logs.join("transcript_full.jsonl");
+        fs::write(&empty_jsonl, "").unwrap();
+        let (fallback_msgs, fallback_report) = parse_all_messages_with_report(&empty_jsonl).unwrap();
+        assert!(fallback_report.used_fts_fallback);
+        assert_eq!(fallback_msgs.len(), 4);
+
+        let artifacts = list_brain_artifacts(&fts_path);
+        let names: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["implementation_plan.md", "task.md", "notes.md"]);
     }
 }

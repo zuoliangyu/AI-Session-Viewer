@@ -23,6 +23,7 @@ import {
   CheckSquare,
   X,
   Wrench,
+  FileOutput,
 } from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 
@@ -30,6 +31,7 @@ import { api } from "../../services/api";
 import { SessionMetaEditor } from "./SessionMetaEditor";
 import { CloneToProviderDialog } from "./CloneToProviderDialog";
 import { RepairThinkingDialog } from "./RepairThinkingDialog";
+import { HandoffContextDialog } from "./HandoffContextDialog";
 import { ExportFormatMenu } from "./ExportFormatMenu";
 import { ScanProgressView } from "../common/ScanProgressView";
 import { ProjectSkillsPanel } from "../skills/ProjectSkillsPanel";
@@ -44,7 +46,7 @@ import { EmptyState, ErrorState } from "../common/StateViews";
 import { useShallow } from "zustand/react/shallow";
 import { PageHeader } from "../common/PageHeader";
 import { EscapeToClose } from "../common/EscapeToClose";
-import { isAntigravityIdeSession, sessionSupportsDelete, sessionSupportsResume, sourceDeletesPermanently, sourceSupportsDelete } from "../layout/sourceOptions";
+import { isAntigravityFtsSession, isAntigravityIdeSession, sessionSupportsDelete, sessionSupportsResume, sourceDeletesPermanently, sourceSupportsDelete } from "../layout/sourceOptions";
 import { antigravityGeminiDir } from "../../utils/sources";
 import { useKeyedCopyFeedback } from "../../hooks/useCopyFeedback";
 
@@ -91,7 +93,10 @@ export function SessionsPage() {
   // created; IDE conversations show both actions disabled with a hint.
   const canResume = (session: { filePath: string }) => sessionSupportsResume(source, session.filePath);
   const canDeleteSession = (session: { filePath: string }) => sessionSupportsDelete(source, session.filePath);
-  const isIdeSession = (session: { filePath: string }) => isAntigravityIdeSession(source, session.filePath);
+  const isFtsSession = (session: { filePath: string; ftsRecovered?: boolean }) =>
+    Boolean(session.ftsRecovered) || isAntigravityFtsSession(source, session.filePath);
+  const isIdeSession = (session: { filePath: string; ftsRecovered?: boolean }) =>
+    isAntigravityIdeSession(source, session.filePath) && !isFtsSession(session);
   const permanentDelete = sourceDeletesPermanently(source);
   const supportsBatchDelete = canDelete || permanentDelete;
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -101,6 +106,7 @@ export function SessionsPage() {
   const [editingSession, setEditingSession] = useState<string | null>(null);
   const [cloningSession, setCloningSession] = useState<SessionIndexEntry | null>(null);
   const [repairingSession, setRepairingSession] = useState<SessionIndexEntry | null>(null);
+  const [handoffSession, setHandoffSession] = useState<SessionIndexEntry | null>(null);
 
   const [showCleanDialog, setShowCleanDialog] = useState(false);
   const [cleanSelected, setCleanSelected] = useState<Set<string>>(new Set());
@@ -235,6 +241,12 @@ export function SessionsPage() {
         label: t("导出会话"), icon: Download, quick: true,
         run: (event) => setExportMenu({ session, rect: event.currentTarget.getBoundingClientRect() }),
       },
+      {
+        label: t("提取交接上下文"),
+        title: t("只读提取纯净脱敏上下文、产物文档与交接提炼提示词"),
+        icon: FileOutput,
+        run: () => setHandoffSession(session),
+      },
     ];
     if (canResume(session)) {
       // Codex refuses to resume an archived thread until it is unarchived.
@@ -264,6 +276,9 @@ export function SessionsPage() {
     if (isIdeSession(session)) actions.push(
       { label: t("IDE 会话，无法终端续聊"), icon: Play, title: t("这是 Antigravity IDE 创建的会话，agy CLI 无法续聊，请在 Antigravity IDE 中打开") },
       { label: t("IDE 会话，请在 IDE 中删除"), icon: Trash2, title: t("这是 Antigravity IDE 创建的会话，只能在 Antigravity IDE 中删除") },
+    );
+    if (isFtsSession(session) && !canResume(session)) actions.push(
+      { label: t("FTS 索引恢复，只读会话"), icon: AlertTriangle, title: t("原始转录文件缺失或损坏，当前内容从 conversation_summaries.db 只读恢复，无法续聊或删除") },
     );
     if (canDeleteSession(session)) actions.push({
       label: t("删除会话"), icon: Trash2, destructive: true,
@@ -668,6 +683,11 @@ export function SessionsPage() {
                         {t("已压缩")}
                       </span>
                     )}
+                    {isFtsSession(session) && (
+                      <span className="rounded bg-warning/15 px-1.5 py-0.5 text-warning" title={t("原始转录文件缺失或损坏，当前内容从 conversation_summaries.db 的 FTS 索引只读恢复")}>
+                        {t("FTS 索引恢复")}
+                      </span>
+                    )}
                     <div className="session-secondary">
                     {session.gitBranch && (
                       <span className="flex items-center gap-1">
@@ -768,6 +788,16 @@ export function SessionsPage() {
           filePath={repairingSession.filePath}
           title={sessionFilenameBase(repairingSession)}
           onClose={() => setRepairingSession(null)}
+        />
+      )}
+
+      {/* Read-only handoff context extraction */}
+      {handoffSession && (
+        <HandoffContextDialog
+          source={source}
+          filePath={handoffSession.filePath}
+          title={sessionFilenameBase(handoffSession)}
+          onClose={() => setHandoffSession(null)}
         />
       )}
 

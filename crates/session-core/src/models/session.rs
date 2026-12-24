@@ -102,4 +102,9 @@ pub struct SessionIndexEntry {
     /// bound until then.
     #[serde(default)]
     pub message_count_pending: bool,
+    /// Antigravity-only: the JSONL transcript was missing or unreadable, so
+    /// messages are recovered read-only from `conversation_summaries.db`'s
+    /// `conversations_fts` full-text index.
+    #[serde(default)]
+    pub fts_recovered: bool,
 }

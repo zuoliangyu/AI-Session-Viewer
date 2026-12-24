@@ -1,0 +1,1266 @@
+//! Read-only handoff context extraction for damaged, truncated, or long sessions.
+//!
+//! Produces a clean, slimmed, secret-redacted Markdown context bundle (with
+//! completeness report, Antigravity Brain Markdown artifacts, and an optional
+//! two-stage distillation prompt for generating `AGENTS.md`, `SKILL.md`, and
+//! `HANDOFF.md` in a fresh conversation).
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::export::{call_summary, image_label, single_line, SessionInfo};
+use crate::models::message::{DisplayContentBlock, DisplayMessage};
+use crate::paths::validate_session_file;
+use crate::provider::antigravity::{self, BrainArtifact, StepReadReport};
+use crate::provider::{codex, gemini, grok, omp};
+use crate::sources::Source;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Request payload shared by Tauri commands and web routes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffRequest {
+    pub source: String,
+    pub file_path: String,
+    /// Strip noisy terminal outputs, repeated errors, thinking blocks, and
+    /// outer XML wrappers while preserving user asks, conclusions, and tool summaries.
+    #[serde(default = "default_true")]
+    pub slim: bool,
+    /// Redact API keys, tokens, private keys, and credentials.
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+    /// Prepend the two-stage knowledge distillation prompt (`AGENTS.md` /
+    /// `SKILL.md` / `HANDOFF.md`) so the output can be handed directly to a new agent.
+    #[serde(default)]
+    pub include_prompt: bool,
+    /// Artifact names (relative paths under `brain/<id>/`) to embed.
+    /// `None` defaults to all discovered artifacts when rendering.
+    #[serde(default)]
+    pub include_artifacts: Option<Vec<String>>,
+    /// `false` returns only the completeness report and discovered artifacts;
+    /// `true` also renders the full Markdown handoff document.
+    #[serde(default)]
+    pub render: bool,
+}
+
+/// One underlying file or index read for this session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffSourceFile {
+    pub name: String,
+    /// `"transcript"` | `"companion"` | `"fts"` | `"artifact"`
+    pub kind: String,
+    pub size_bytes: u64,
+}
+
+/// Metadata of a Markdown artifact discovered alongside the session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffArtifactInfo {
+    pub name: String,
+    pub size_bytes: u64,
+    pub modified: Option<String>,
+}
+
+/// Completeness report and optional rendered Markdown handoff bundle.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffReport {
+    pub title: String,
+    pub source: String,
+    pub project: Option<String>,
+    pub session_id: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub models: Vec<String>,
+    pub message_count: usize,
+    pub turn_count: usize,
+    pub sources: Vec<HandoffSourceFile>,
+    pub merged_companion: bool,
+    pub companion_recovered_steps: usize,
+    pub used_fts_fallback: bool,
+    pub malformed_lines: usize,
+    pub truncated_steps: Vec<u64>,
+    pub missing_step_ranges: Vec<String>,
+    pub available_artifacts: Vec<HandoffArtifactInfo>,
+    pub included_artifacts: Vec<String>,
+    pub redacted_count: usize,
+    pub omitted_noise_blocks: usize,
+    pub output_bytes: usize,
+    pub markdown: Option<String>,
+}
+
+const HANDOFF_EXTRACTION_PROMPT: &str = r#"请基于下方由 AI-Session-Viewer 只读提取并脱敏的旧会话上下文与产物文档，将有效知识提炼为项目常驻规范、按需触发的 Skills 与交接文档。不要照搬流水账，严格按以下两阶段执行：
+
+### 阶段 1：先汇报拆解方案（暂不落盘）
+请按单一职责分类，先向我输出拟写入清单并等待确认：
+1. **数据源与完整性评估**：结合下方完整性报告，指出是否存在疑似截断、缺失步骤或仅由 FTS 索引恢复的区间，以及哪些关键上下文可能需要补充确认。
+2. **长期常驻规范（精简）**：每轮对话都需遵守的技术栈、目录约定与硬约束，建议写入项目根目录 `AGENTS.md`（若已存在则给出增量合并片段）。
+3. **按需触发的 Skills 草案列表**：把特定模块的开发规范、排障/部署流程和踩坑经验拆分为独立 Skills，拟写入 `<workspace>/.agents/skills/<skill-name>/SKILL.md`（跨项目通用的规范请单独标注，询问是否写入全局目录）。每个草案列出：目录名、一句话触发描述、核心步骤与禁止事项。
+4. **未完成进度交接**：拟写入项目根目录 `HANDOFF.md`（包含当前状态、已敲定决策、待办下一步与关键文件清单）。
+
+### 阶段 2：确认后落盘与校验
+待我回复确认后再正式创建或更新文件，并遵守：
+- 每个 `SKILL.md` 以 YAML frontmatter 开头，包含 `name`（小写字母加连字符，不超过 64 字符）和 `description`（第三人称写清触发条件并在末尾附简短排除条件，不超过 1,024 字符）。
+- 正文控制在 500 行以内，写成可执行的检查清单、操作步骤与禁止事项，避免空泛背景说明。
+
+---
+
+"#;
+
+/// Extract a completeness preview (`render: false`) or full handoff Markdown
+/// document (`render: true`) for any supported session source.
+pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport, String> {
+    let path = validate_session_file(&request.source, &request.file_path)?;
+    let kind = Source::parse(&request.source)?;
+
+    let (messages, step_report, artifacts) = load_session_bundle(kind, &path)?;
+    let info = SessionInfo::read(kind, &path, &messages);
+    let session_id = session_id_for(kind, &path);
+
+    let turn_count = messages
+        .iter()
+        .filter(|message| {
+            message.role == "user"
+                && message.content.iter().any(|block| {
+                    matches!(
+                        block,
+                        DisplayContentBlock::Text { .. } | DisplayContentBlock::Image { .. }
+                    )
+                })
+        })
+        .count();
+
+    let sources: Vec<HandoffSourceFile> = step_report
+        .sources
+        .iter()
+        .map(|item| HandoffSourceFile {
+            name: item.name.clone(),
+            kind: item.kind.to_string(),
+            size_bytes: item.size_bytes,
+        })
+        .collect();
+
+    let missing_step_ranges: Vec<String> = step_report
+        .missing_step_ranges
+        .iter()
+        .map(|(start, end)| {
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect();
+
+    let available_artifacts: Vec<HandoffArtifactInfo> = artifacts
+        .iter()
+        .map(|artifact| HandoffArtifactInfo {
+            name: artifact.name.clone(),
+            size_bytes: artifact.size_bytes,
+            modified: artifact.modified.clone(),
+        })
+        .collect();
+
+    let mut report = HandoffReport {
+        title: info.title.clone(),
+        source: info.source.to_string(),
+        project: info.project.clone(),
+        session_id,
+        started_at: info.started_at.clone(),
+        ended_at: info.ended_at.clone(),
+        models: info.models.clone(),
+        message_count: messages.len(),
+        turn_count,
+        sources,
+        merged_companion: step_report.used_companion,
+        companion_recovered_steps: step_report.companion_recovered_steps,
+        used_fts_fallback: step_report.used_fts_fallback,
+        malformed_lines: step_report.malformed_lines,
+        truncated_steps: step_report.truncated_steps.clone(),
+        missing_step_ranges,
+        available_artifacts,
+        included_artifacts: Vec::new(),
+        redacted_count: 0,
+        omitted_noise_blocks: 0,
+        output_bytes: 0,
+        markdown: None,
+    };
+
+    if !request.render {
+        return Ok(report);
+    }
+
+    let selected_artifacts: Vec<&BrainArtifact> = match &request.include_artifacts {
+        None => artifacts.iter().collect(),
+        Some(wanted) => {
+            let allow: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+            artifacts
+                .iter()
+                .filter(|artifact| allow.contains(artifact.name.as_str()))
+                .collect()
+        }
+    };
+    report.included_artifacts = selected_artifacts
+        .iter()
+        .map(|artifact| artifact.name.clone())
+        .collect();
+
+    let (prepared_messages, omitted_noise) = if request.slim {
+        slim_messages(messages)
+    } else {
+        (strip_image_refs(messages), 0)
+    };
+    report.omitted_noise_blocks = omitted_noise;
+
+    let mut redacted_total = 0usize;
+    let mut maybe_redact = |text: &str| -> String {
+        if request.redact_secrets {
+            let (cleaned, count) = redact_secrets(text);
+            redacted_total += count;
+            cleaned
+        } else {
+            text.to_string()
+        }
+    };
+
+    let safe_title = maybe_redact(&report.title);
+    let rendered_artifacts: Vec<(String, String)> = selected_artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let content = fs::read_to_string(&artifact.path).ok()?;
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some((artifact.name.clone(), maybe_redact(trimmed)))
+        })
+        .collect();
+
+    let mut dialogue_body = String::new();
+    for msg in &prepared_messages {
+        render_handoff_message(msg, request.slim, &mut maybe_redact, &mut dialogue_body);
+    }
+
+    report.redacted_count = redacted_total;
+
+    let mut out = String::new();
+    if request.include_prompt {
+        out.push_str(HANDOFF_EXTRACTION_PROMPT);
+    }
+
+    out.push_str(&format!("# {safe_title}\n\n"));
+    out.push_str("## 会话信息与完整性报告\n\n");
+    out.push_str(&format!("- 来源：{}\n", report.source));
+    if let Some(project) = &report.project {
+        out.push_str(&format!("- 项目：{project}\n"));
+    }
+    if let Some(id) = &report.session_id {
+        out.push_str(&format!("- 会话 ID：`{id}`\n"));
+    }
+    if !report.models.is_empty() {
+        out.push_str(&format!("- 模型：{}\n", report.models.join("、")));
+    }
+    if let (Some(start), Some(end)) = (&report.started_at, &report.ended_at) {
+        let range = if start == end {
+            start.clone()
+        } else {
+            format!("{start} 至 {end}")
+        };
+        out.push_str(&format!("- 时间：{range}\n"));
+    }
+    out.push_str(&format!(
+        "- 统计：{} 条原始消息（约 {} 轮提问）\n",
+        report.message_count, report.turn_count
+    ));
+    out.push_str(&format!(
+        "- 提取模式：{} | 敏感信息脱敏：{}\n",
+        if request.slim {
+            "瘦身交接（保留提问、结论与改动摘要）"
+        } else {
+            "完整内容"
+        },
+        if request.redact_secrets {
+            format!("已开启（替换 {} 处）", report.redacted_count)
+        } else {
+            "未开启".to_string()
+        }
+    ));
+    if report.omitted_noise_blocks > 0 {
+        out.push_str(&format!(
+            "- 降噪过滤：已省略或去重 {} 个冗长/重复输出块\n",
+            report.omitted_noise_blocks
+        ));
+    }
+    if !report.sources.is_empty() {
+        let formatted: Vec<String> = report
+            .sources
+            .iter()
+            .map(|src| format!("`{}` ({})", src.name, format_bytes(src.size_bytes)))
+            .collect();
+        out.push_str(&format!("- 读取数据来源：{}\n", formatted.join("、")));
+    }
+    if report.merged_companion {
+        out.push_str(&format!(
+            "- 双转录合并：已对齐合并 `transcript_full.jsonl` 与 `transcript.jsonl`（互补恢复 {} 步）\n",
+            report.companion_recovered_steps
+        ));
+    }
+    if report.used_fts_fallback {
+        out.push_str(
+            "- 兜底恢复：原始 JSONL 转录缺失或为空，当前内容从 `conversation_summaries.db`（`conversations_fts`）只读恢复（可能不含工具调用明细与原始时间戳）\n",
+        );
+    }
+    if report.malformed_lines > 0 {
+        out.push_str(&format!(
+            "- 异常行：跳过 {} 行无法解析的损坏 JSON 记录\n",
+            report.malformed_lines
+        ));
+    }
+    if !report.truncated_steps.is_empty() {
+        let steps_list: Vec<String> = report
+            .truncated_steps
+            .iter()
+            .take(20)
+            .map(u64::to_string)
+            .collect();
+        let suffix = if report.truncated_steps.len() > 20 {
+            format!(" 等共 {} 步", report.truncated_steps.len())
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- 疑似截断步骤：`step_index` {}{}\n",
+            steps_list.join(", "),
+            suffix
+        ));
+    }
+    if !report.missing_step_ranges.is_empty() {
+        let shown: Vec<&str> = report
+            .missing_step_ranges
+            .iter()
+            .take(15)
+            .map(String::as_str)
+            .collect();
+        let suffix = if report.missing_step_ranges.len() > 15 {
+            format!(" 等共 {} 处", report.missing_step_ranges.len())
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- 缺失或跳过的步骤区间：{}{}\n",
+            shown.join("、"),
+            suffix
+        ));
+    }
+
+    if !rendered_artifacts.is_empty() {
+        out.push_str("\n---\n\n## 现成产物文档（Artifacts）\n\n");
+        for (name, body) in &rendered_artifacts {
+            out.push_str(&format!("### `{name}`\n\n"));
+            out.push_str(body);
+            out.push_str("\n\n---\n\n");
+        }
+    } else {
+        out.push_str("\n---\n\n");
+    }
+
+    out.push_str("## 对话上下文\n\n");
+    if dialogue_body.trim().is_empty() {
+        out.push_str("*（未提取到可见对话正文）*\n");
+    } else {
+        out.push_str(&dialogue_body);
+    }
+
+    report.output_bytes = out.len();
+    report.markdown = Some(out);
+    Ok(report)
+}
+
+fn load_session_bundle(
+    kind: Source,
+    path: &Path,
+) -> Result<(Vec<DisplayMessage>, StepReadReport, Vec<BrainArtifact>), String> {
+    if kind == Source::Antigravity {
+        let (messages, report) = antigravity::parse_all_messages_with_report(path)?;
+        let artifacts = antigravity::list_brain_artifacts(path);
+        return Ok((messages, report, artifacts));
+    }
+    let messages = crate::sources::parse_all(kind.as_str(), path)?;
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("transcript")
+        .to_string();
+    let report = StepReadReport {
+        sources: vec![antigravity::SourceFileInfo {
+            name,
+            kind: "transcript",
+            size_bytes,
+        }],
+        ..StepReadReport::default()
+    };
+    Ok((messages, report, Vec::new()))
+}
+
+fn session_id_for(kind: Source, path: &Path) -> Option<String> {
+    match kind {
+        Source::Claude => path.file_stem()?.to_str().map(str::to_string),
+        Source::Codex => codex::extract_session_meta(path).map(|m| m.id),
+        Source::Grok => grok::extract_session_meta(path).map(|m| m.id),
+        Source::Omp => omp::extract_session_meta(path).map(|m| m.id),
+        Source::Gemini => gemini::extract_session_meta(path).map(|m| m.id),
+        Source::Antigravity => antigravity::extract_session_meta(path).map(|m| m.id),
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+// ── Slimming & noise reduction ──
+
+fn strip_image_refs(messages: Vec<DisplayMessage>) -> Vec<DisplayMessage> {
+    messages
+        .into_iter()
+        .map(|mut msg| {
+            msg.content = msg
+                .content
+                .into_iter()
+                .map(|block| match block {
+                    DisplayContentBlock::Image {
+                        media_type,
+                        byte_size,
+                        ..
+                    } => DisplayContentBlock::Image {
+                        media_type,
+                        byte_size,
+                        image_ref: None,
+                    },
+                    other => other,
+                })
+                .collect();
+            msg
+        })
+        .collect()
+}
+
+fn remove_xml_tag_block(text: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = text.to_string();
+    while let Some(start) = out.find(&open) {
+        let end = out[start..]
+            .find(&close)
+            .map_or(out.len(), |offset| start + offset + close.len());
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// Remove injected agent metadata/wrapper tags while keeping the real message text.
+pub(crate) fn strip_wrapper_noise(text: &str) -> String {
+    for inner_tag in ["USER_REQUEST", "user_query"] {
+        let open = format!("<{inner_tag}>");
+        let close = format!("</{inner_tag}>");
+        if let Some((_, rest)) = text.split_once(&open) {
+            let body = rest.split_once(&close).map_or(rest, |(body, _)| body);
+            return body.trim().to_string();
+        }
+    }
+    let mut cleaned = text.to_string();
+    for tag in [
+        "ADDITIONAL_METADATA",
+        "USER_SETTINGS_CHANGE",
+        "system-reminder",
+        "environment_context",
+        "user_info",
+    ] {
+        cleaned = remove_xml_tag_block(&cleaned, tag);
+    }
+    cleaned.trim().to_string()
+}
+
+fn looks_like_error_output(output: &str) -> bool {
+    let trimmed = output.trim_start();
+    trimmed.starts_with("[error]")
+        || trimmed.starts_with("Error:")
+        || trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("fatal:")
+}
+
+fn slim_messages(messages: Vec<DisplayMessage>) -> (Vec<DisplayMessage>, usize) {
+    let mut result = Vec::new();
+    let mut omitted = 0usize;
+    let mut seen_errors: HashSet<String> = HashSet::new();
+
+    for mut message in messages {
+        let is_dialogue = matches!(message.role.as_str(), "user" | "assistant");
+        let mut kept = Vec::new();
+        for block in message.content {
+            match block {
+                DisplayContentBlock::Image {
+                    media_type,
+                    byte_size,
+                    ..
+                } => kept.push(DisplayContentBlock::Image {
+                    media_type,
+                    byte_size,
+                    image_ref: None,
+                }),
+                DisplayContentBlock::Text { text } => {
+                    let cleaned = if message.role == "user" {
+                        strip_wrapper_noise(&text)
+                    } else {
+                        text.trim().to_string()
+                    };
+                    if cleaned.is_empty() {
+                        omitted += 1;
+                        continue;
+                    }
+                    // Deduplicate repeated standalone error notices (e.g. repeated API retries).
+                    if message.role == "assistant"
+                        && (cleaned.starts_with("⚠️ 错误：") || looks_like_error_output(&cleaned))
+                    {
+                        let key = single_line(&cleaned, 200);
+                        if !seen_errors.insert(key) {
+                            omitted += 1;
+                            continue;
+                        }
+                    }
+                    if is_dialogue {
+                        kept.push(DisplayContentBlock::Text { text: cleaned });
+                    } else {
+                        omitted += 1;
+                    }
+                }
+                DisplayContentBlock::ToolUse { id, name, input } => {
+                    kept.push(DisplayContentBlock::ToolUse {
+                        id,
+                        name,
+                        input: call_summary(&input),
+                    });
+                }
+                DisplayContentBlock::FunctionCall {
+                    name,
+                    arguments,
+                    call_id,
+                } => {
+                    kept.push(DisplayContentBlock::FunctionCall {
+                        name,
+                        arguments: call_summary(&arguments),
+                        call_id,
+                    });
+                }
+                DisplayContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error: true,
+                } => {
+                    let summary = single_line(&content, 300);
+                    if summary.is_empty() || !seen_errors.insert(summary.clone()) {
+                        omitted += 1;
+                    } else {
+                        kept.push(DisplayContentBlock::ToolResult {
+                            tool_use_id,
+                            content: summary,
+                            is_error: true,
+                        });
+                    }
+                }
+                DisplayContentBlock::FunctionCallOutput { call_id, output }
+                    if looks_like_error_output(&output) =>
+                {
+                    let summary = single_line(&output, 300);
+                    if summary.is_empty() || !seen_errors.insert(summary.clone()) {
+                        omitted += 1;
+                    } else {
+                        kept.push(DisplayContentBlock::ToolResult {
+                            tool_use_id: call_id,
+                            content: summary,
+                            is_error: true,
+                        });
+                    }
+                }
+                DisplayContentBlock::ToolResult { .. }
+                | DisplayContentBlock::FunctionCallOutput { .. }
+                | DisplayContentBlock::Thinking { .. }
+                | DisplayContentBlock::Reasoning { .. } => {
+                    omitted += 1;
+                }
+            }
+        }
+        if !kept.is_empty() {
+            message.content = kept;
+            result.push(message);
+        }
+    }
+
+    (result, omitted)
+}
+
+fn fenced(lang: &str, body: &str, out: &mut String) {
+    let longest = body
+        .split(|c: char| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat((longest + 1).max(3));
+    out.push_str(&fence);
+    out.push_str(lang);
+    out.push('\n');
+    out.push_str(body);
+    if !body.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&fence);
+    out.push_str("\n\n");
+}
+
+fn render_handoff_message(
+    msg: &DisplayMessage,
+    slim: bool,
+    redact: &mut impl FnMut(&str) -> String,
+    out: &mut String,
+) {
+    let heading = match msg.role.as_str() {
+        "user" => "### User",
+        "assistant" => "### Assistant",
+        "tool" => "### Tool",
+        "system" => "### System",
+        _ => "### Message",
+    };
+    out.push_str(heading);
+    if let Some(ts) = &msg.timestamp {
+        out.push_str(&format!(" · *{ts}*"));
+    }
+    if let Some(model) = &msg.model {
+        out.push_str(&format!(" · `{model}`"));
+    }
+    out.push_str("\n\n");
+
+    for block in &msg.content {
+        match block {
+            DisplayContentBlock::Image {
+                media_type,
+                byte_size,
+                ..
+            } => {
+                let label = image_label(media_type.as_deref(), *byte_size);
+                out.push_str(&format!("*[{label}]*\n\n"));
+            }
+            DisplayContentBlock::Text { text } => {
+                out.push_str(&redact(text));
+                out.push_str("\n\n");
+            }
+            DisplayContentBlock::Thinking { thinking } => {
+                let cleaned = redact(thinking);
+                out.push_str("> **Thinking**\n>\n");
+                for line in cleaned.lines() {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            DisplayContentBlock::Reasoning { text } => {
+                let cleaned = redact(text);
+                out.push_str("> **Reasoning**\n>\n");
+                for line in cleaned.lines() {
+                    out.push_str("> ");
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                out.push('\n');
+            }
+            DisplayContentBlock::ToolUse { name, input, .. } => {
+                let cleaned = redact(input);
+                if slim {
+                    if cleaned.is_empty() {
+                        out.push_str(&format!("> Tool `{name}`\n\n"));
+                    } else {
+                        out.push_str(&format!("> Tool `{name}`: {cleaned}\n\n"));
+                    }
+                } else {
+                    out.push_str(&format!("**Tool: `{name}`**\n\n"));
+                    fenced("json", &cleaned, out);
+                }
+            }
+            DisplayContentBlock::FunctionCall {
+                name, arguments, ..
+            } => {
+                let cleaned = redact(arguments);
+                if slim {
+                    if cleaned.is_empty() {
+                        out.push_str(&format!("> Tool `{name}`\n\n"));
+                    } else {
+                        out.push_str(&format!("> Tool `{name}`: {cleaned}\n\n"));
+                    }
+                } else {
+                    out.push_str(&format!("**Function: `{name}`**\n\n"));
+                    fenced("json", &cleaned, out);
+                }
+            }
+            DisplayContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                let cleaned = redact(content);
+                if slim {
+                    out.push_str(&format!("> Error: {cleaned}\n\n"));
+                } else {
+                    out.push_str(if *is_error {
+                        "**Tool Result (error)**\n\n"
+                    } else {
+                        "**Tool Result**\n\n"
+                    });
+                    fenced("", &cleaned, out);
+                }
+            }
+            DisplayContentBlock::FunctionCallOutput { output, .. } => {
+                let cleaned = redact(output);
+                out.push_str("**Function Output**\n\n");
+                fenced("", &cleaned, out);
+            }
+        }
+    }
+}
+
+// ── Secret redaction (pure std, zero extra dependencies) ──
+
+/// Redact PEM private keys, known provider API tokens, Bearer headers,
+/// URL credentials, and common secret env/config assignments.
+/// Returns `(redacted_text, replacement_count)`.
+pub(crate) fn redact_secrets(input: &str) -> (String, usize) {
+    let mut total = 0usize;
+    let (step1, c1) = redact_pem_blocks(input);
+    total += c1;
+    let (step2, c2) = redact_url_credentials(&step1);
+    total += c2;
+    let (step3, c3) = redact_bearer_tokens(&step2);
+    total += c3;
+    let (step4, c4) = redact_prefixed_tokens(&step3);
+    total += c4;
+    let (step5, c5) = redact_secret_assignments(&step4);
+    total += c5;
+    (step5, total)
+}
+
+fn redact_pem_blocks(input: &str) -> (String, usize) {
+    if !input.contains("PRIVATE KEY-----") {
+        return (input.to_string(), 0);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let mut count = 0usize;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin..];
+        let Some(close_rel) = after_begin[5..].find("-----") else {
+            out.push_str(&rest[..begin + 11]);
+            rest = &rest[begin + 11..];
+            continue;
+        };
+        let header_finish = 5 + close_rel + 5;
+        let header = &after_begin[..header_finish];
+        if !header.contains("PRIVATE KEY") || header.contains('\n') {
+            out.push_str(&rest[..begin + header_finish]);
+            rest = &rest[begin + header_finish..];
+            continue;
+        }
+        out.push_str(&rest[..begin]);
+        let body = &after_begin[header_finish..];
+        if let Some(end_marker) = body.find("-----END ") {
+            let tail = &body[end_marker..];
+            let block_end = tail
+                .find("PRIVATE KEY-----")
+                .map_or(body.len(), |offset| end_marker + offset + "PRIVATE KEY-----".len());
+            out.push_str("[REDACTED_PRIVATE_KEY]");
+            count += 1;
+            rest = &body[block_end..];
+        } else {
+            out.push_str("[REDACTED_PRIVATE_KEY]");
+            count += 1;
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    (out, count)
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn is_boundary_before(bytes: &[u8], index: usize) -> bool {
+    index == 0 || !is_token_char(bytes[index - 1])
+}
+
+fn is_placeholder_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    trimmed.starts_with('<')
+        || trimmed.starts_with("${")
+        || trimmed.starts_with("$ENV")
+        || trimmed.starts_with("[REDACTED")
+        || trimmed.chars().all(|c| c == '*' || c == 'x' || c == 'X' || c == '.')
+        || upper.starts_with("YOUR_")
+        || upper.starts_with("REPLACE_")
+        || upper.starts_with("EXAMPLE")
+        || upper.starts_with("DUMMY")
+        || upper.starts_with("TEST_KEY")
+        || matches!(
+            upper.as_str(),
+            "TRUE" | "FALSE" | "NULL" | "NONE" | "UNDEFINED" | "REDACTED" | "CHANGEME" | "TODO"
+        )
+}
+
+fn redact_url_credentials(input: &str) -> (String, usize) {
+    if !input.contains("://") || !input.contains('@') {
+        return (input.to_string(), 0);
+    }
+    const SCHEMES: [&str; 10] = [
+        "https://",
+        "http://",
+        "postgresql://",
+        "postgres://",
+        "mysql://",
+        "mongodb+srv://",
+        "mongodb://",
+        "redis://",
+        "amqp://",
+        "sftp://",
+    ];
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let Some(rel_sep) = rest.find("://") else {
+            out.push_str(rest);
+            break;
+        };
+        let sep_pos = cursor + rel_sep;
+        let scheme_match = SCHEMES.iter().find(|scheme| {
+            let prefix_len = scheme.len() - 3;
+            sep_pos >= prefix_len
+                && input.is_char_boundary(sep_pos - prefix_len)
+                && input[sep_pos - prefix_len..sep_pos + 3].eq_ignore_ascii_case(scheme)
+        });
+        if scheme_match.is_none() {
+            out.push_str(&input[cursor..sep_pos + 3]);
+            cursor = sep_pos + 3;
+            continue;
+        }
+        let authority_start = sep_pos + 3;
+        let authority_tail = &input[authority_start..];
+        let authority_end = authority_tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']'))
+            .unwrap_or(authority_tail.len());
+        let authority = &authority_tail[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            let userinfo = &authority[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':') {
+                let password = &userinfo[colon_pos + 1..];
+                if !password.is_empty() && !is_placeholder_value(password) {
+                    out.push_str(&input[cursor..authority_start + colon_pos + 1]);
+                    out.push_str("[REDACTED]");
+                    out.push_str(&authority[at_pos..]);
+                    count += 1;
+                    cursor = authority_start + authority_end;
+                    continue;
+                }
+            }
+        }
+        out.push_str(&input[cursor..authority_start + authority_end]);
+        cursor = authority_start + authority_end;
+    }
+    (out, count)
+}
+
+fn redact_bearer_tokens(input: &str) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        if i + 7 <= bytes.len()
+            && is_boundary_before(bytes, i)
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + 7)
+            && input[i..i + 7].eq_ignore_ascii_case("bearer ")
+        {
+            let mut tok_start = i + 7;
+            while tok_start < bytes.len() && bytes[tok_start] == b' ' {
+                tok_start += 1;
+            }
+            let mut tok_end = tok_start;
+            while tok_end < bytes.len()
+                && (bytes[tok_end].is_ascii_alphanumeric()
+                    || matches!(bytes[tok_end], b'_' | b'-' | b'.' | b'+' | b'/' | b'='))
+            {
+                tok_end += 1;
+            }
+            let token = &input[tok_start..tok_end];
+            if token.len() >= 20 && !is_placeholder_value(token) {
+                out.push_str(&input[i..tok_start]);
+                out.push_str("[REDACTED]");
+                count += 1;
+                i = tok_end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+fn match_prefixed_token(slice: &str) -> Option<usize> {
+    const PREFIXES: [(&str, usize); 19] = [
+        ("github_pat_", 30),
+        ("sk-ant-", 24),
+        ("sk-proj-", 24),
+        ("sk-live-", 24),
+        ("sk-test-", 24),
+        ("sk-", 24),
+        ("ghp_", 24),
+        ("gho_", 24),
+        ("ghu_", 24),
+        ("ghs_", 24),
+        ("ghr_", 24),
+        ("AIza", 35),
+        ("xoxb-", 24),
+        ("xoxp-", 24),
+        ("xoxa-", 24),
+        ("xoxr-", 24),
+        ("xoxs-", 24),
+        ("glpat-", 24),
+        ("hf_", 24),
+    ];
+    let bytes = slice.as_bytes();
+    for (prefix, min_len) in PREFIXES {
+        if slice.starts_with(prefix) {
+            let mut end = prefix.len();
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            if end >= min_len {
+                let candidate = &slice[..end];
+                let body = &candidate[prefix.len()..];
+                if !is_placeholder_value(body)
+                    && body.bytes().any(|b| b.is_ascii_digit())
+                    && body.bytes().any(|b| b.is_ascii_alphabetic())
+                {
+                    return Some(end);
+                }
+            }
+        }
+    }
+    // AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars.
+    if (slice.starts_with("AKIA") || slice.starts_with("ASIA")) && bytes.len() >= 20 {
+        let end = bytes[4..]
+            .iter()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            .count()
+            + 4;
+        if end == 20 && (bytes.len() == 20 || !is_token_char(bytes[20])) {
+            return Some(20);
+        }
+    }
+    // JWT tokens: eyJ<header>.eyJ<payload>.<sig>
+    if slice.starts_with("eyJ") {
+        let mut end = 0usize;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+        {
+            end += 1;
+        }
+        let candidate = &slice[..end];
+        let mut parts = candidate.split('.');
+        if let (Some(h), Some(p), Some(s), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if h.len() >= 10 && p.starts_with("eyJ") && p.len() >= 10 && s.len() >= 10 {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
+fn redact_prefixed_tokens(input: &str) -> (String, usize) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        if is_boundary_before(bytes, i) && input.is_char_boundary(i) {
+            if let Some(len) = match_prefixed_token(&input[i..]) {
+                out.push_str("[REDACTED]");
+                count += 1;
+                i += len;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+fn is_secret_key_name(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase().replace('-', "_");
+    const SUFFIXES: [&str; 11] = [
+        "API_KEY",
+        "API_SECRET",
+        "SECRET_KEY",
+        "ACCESS_TOKEN",
+        "REFRESH_TOKEN",
+        "AUTH_TOKEN",
+        "BEARER_TOKEN",
+        "PRIVATE_KEY",
+        "CLIENT_SECRET",
+        "PASSWORD",
+        "PASSWD",
+    ];
+    SUFFIXES.iter().any(|suffix| {
+        upper == *suffix
+            || (upper.ends_with(suffix)
+                && upper[..upper.len() - suffix.len()].ends_with('_'))
+    })
+}
+
+fn redact_secret_assignments(input: &str) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut count = 0usize;
+    for (line_idx, line) in input.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let (redacted_line, line_hits) = redact_secret_assignment_line(line);
+        count += line_hits;
+        out.push_str(&redacted_line);
+    }
+    (out, count)
+}
+
+fn redact_secret_assignment_line(line: &str) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let key_start = i;
+            let mut key_end = i;
+            while key_end < bytes.len()
+                && (bytes[key_end].is_ascii_alphanumeric() || matches!(bytes[key_end], b'_' | b'-'))
+            {
+                key_end += 1;
+            }
+            let key = &line[key_start..key_end];
+            if is_secret_key_name(key) {
+                let mut sep = key_end;
+                // Optional closing quote for JSON keys like `"api_key": "..."`.
+                if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
+                    sep += 1;
+                }
+                while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+                    sep += 1;
+                }
+                if sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
+                    let mut val_start = sep + 1;
+                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
+                        val_start += 1;
+                    }
+                    if val_start < bytes.len() {
+                        let quote = match bytes[val_start] {
+                            b'"' | b'\'' => Some(bytes[val_start]),
+                            _ => None,
+                        };
+                        let content_start = if quote.is_some() {
+                            val_start + 1
+                        } else {
+                            val_start
+                        };
+                        let mut content_end = content_start;
+                        if let Some(q) = quote {
+                            while content_end < bytes.len() && bytes[content_end] != q {
+                                content_end += 1;
+                            }
+                        } else {
+                            while content_end < bytes.len()
+                                && !bytes[content_end].is_ascii_whitespace()
+                                && !matches!(bytes[content_end], b',' | b';' | b')' | b'}' | b']')
+                            {
+                                content_end += 1;
+                            }
+                        }
+                        if line.is_char_boundary(content_start)
+                            && line.is_char_boundary(content_end)
+                        {
+                            let raw_val = &line[content_start..content_end];
+                            if raw_val.len() >= 8
+                                && !is_placeholder_value(raw_val)
+                                && !raw_val.starts_with('$')
+                                && !raw_val.contains(' ')
+                            {
+                                out.push_str(&line[key_start..content_start]);
+                                out.push_str("[REDACTED]");
+                                count += 1;
+                                i = content_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push_str(key);
+            i = key_end;
+            continue;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    (out, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_common_secret_patterns_without_false_positives() {
+        let sample = concat!(
+            "OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop\n",
+            "GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop1234\n",
+            "Authorization: Bearer abcdef1234567890ghijklmnop\n",
+            "DATABASE_URL=postgres://admin:S3cr3tP4ss!@db.example.com:5432/app\n",
+            "AWS_KEY=AKIAIOSFODNN7EXAMPLE\n",
+            "\"client_secret\": \"my_super_secret_98765\"\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\n",
+            "SAFE_PLACEHOLDER_API_KEY=<YOUR_API_KEY>\n",
+            "PASSWORD=null\n",
+            "normal url https://example.com/docs and identifier sk-short\n",
+        );
+
+        let (redacted, hits) = redact_secrets(sample);
+        assert!(hits >= 7, "expected >= 7 redactions, got {hits}: {redacted}");
+        assert!(!redacted.contains("sk-proj-1234567890"));
+        assert!(!redacted.contains("ghp_1234567890"));
+        assert!(!redacted.contains("abcdef1234567890ghijklmnop"));
+        assert!(!redacted.contains("S3cr3tP4ss!"));
+        assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!redacted.contains("my_super_secret_98765"));
+        assert!(!redacted.contains("MIIEpAIBAAKCAQEAtest"));
+        assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
+        assert!(redacted.contains("postgres://admin:[REDACTED]@db.example.com:5432/app"));
+        // Placeholders and normal prose remain untouched.
+        assert!(redacted.contains("<YOUR_API_KEY>"));
+        assert!(redacted.contains("PASSWORD=null"));
+        assert!(redacted.contains("https://example.com/docs"));
+        assert!(redacted.contains("sk-short"));
+    }
+
+    #[test]
+    fn slimming_strips_wrappers_noise_and_duplicate_errors() {
+        let messages = vec![
+            DisplayMessage {
+                uuid: Some("1".into()),
+                parent_uuid: None,
+                role: "user".into(),
+                timestamp: None,
+                model: None,
+                content: vec![DisplayContentBlock::Text {
+                    text: "<USER_REQUEST>\n实现 handoff 提取\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>".into(),
+                }],
+            },
+            DisplayMessage {
+                uuid: Some("2".into()),
+                parent_uuid: None,
+                role: "assistant".into(),
+                timestamp: None,
+                model: Some("gemini-4".into()),
+                content: vec![
+                    DisplayContentBlock::Thinking {
+                        thinking: "verbose internal thought".into(),
+                    },
+                    DisplayContentBlock::Text {
+                        text: "已完成方案设计".into(),
+                    },
+                    DisplayContentBlock::FunctionCall {
+                        name: "run_command".into(),
+                        arguments: "{\"CommandLine\":\"cargo test\"}".into(),
+                        call_id: "c1".into(),
+                    },
+                ],
+            },
+            DisplayMessage {
+                uuid: Some("3".into()),
+                parent_uuid: None,
+                role: "tool".into(),
+                timestamp: None,
+                model: None,
+                content: vec![
+                    DisplayContentBlock::FunctionCallOutput {
+                        call_id: "c1".into(),
+                        output: "huge ok stdout...".into(),
+                    },
+                    DisplayContentBlock::ToolResult {
+                        tool_use_id: "c2".into(),
+                        content: "compile error: missing field".into(),
+                        is_error: true,
+                    },
+                    DisplayContentBlock::ToolResult {
+                        tool_use_id: "c3".into(),
+                        content: "compile error: missing field".into(),
+                        is_error: true,
+                    },
+                ],
+            },
+        ];
+
+        let (slimmed, omitted) = slim_messages(messages);
+        assert_eq!(omitted, 3); // thinking + ok output + duplicate error
+        assert_eq!(slimmed.len(), 3);
+        assert!(matches!(
+            &slimmed[0].content[0],
+            DisplayContentBlock::Text { text } if text == "实现 handoff 提取"
+        ));
+        assert_eq!(slimmed[1].content.len(), 2);
+        assert!(matches!(
+            &slimmed[1].content[1],
+            DisplayContentBlock::FunctionCall { arguments, .. } if arguments == "cargo test"
+        ));
+        assert_eq!(slimmed[2].content.len(), 1);
+    }
+
+    #[test]
+    fn redaction_handles_multibyte_utf8_safely() {
+        let text = "中文前缀：API_KEY=super_secret_123456 中文后缀 Bearer 中文不是token";
+        let (out, hits) = redact_secrets(text);
+        assert_eq!(hits, 1);
+        assert!(out.contains("中文前缀：API_KEY=[REDACTED] 中文后缀 Bearer 中文不是token"));
+    }
+}

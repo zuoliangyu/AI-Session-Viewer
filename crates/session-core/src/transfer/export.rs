@@ -764,19 +764,24 @@ fn plan_antigravity(selection: &SourceSelection, omissions: &mut Omissions) -> R
         antigravity::get_projects()?,
         antigravity::get_sessions,
         |session| {
-            // brain/<id>/.system_generated/logs/transcript_full.jsonl
+            // brain/<id>/.system_generated/logs/transcript_full.jsonl (or FTS fallback)
             let transcript = Path::new(&session.file_path);
-            let Some(brain_dir) = transcript.ancestors().nth(3) else {
+            let Some(brain_dir) = antigravity::conversation_dir_for(transcript) else {
                 return Vec::new();
             };
-            let mut files = walk_files(brain_dir);
-            // Links cannot be archived; planning them reports that.
-            files.extend(
-                skipped_entries(brain_dir)
-                    .into_iter()
-                    .filter(|(_, reason)| *reason == OmissionReason::Unsupported)
-                    .map(|(path, _)| path),
-            );
+            let mut files = if brain_dir.is_dir() {
+                let mut found = walk_files(&brain_dir);
+                // Links cannot be archived; planning them reports that.
+                found.extend(
+                    skipped_entries(&brain_dir)
+                        .into_iter()
+                        .filter(|(_, reason)| *reason == OmissionReason::Unsupported)
+                        .map(|(path, _)| path),
+                );
+                found
+            } else {
+                Vec::new()
+            };
             if let (Some(app_root), Some(id)) = (
                 brain_dir.parent().and_then(Path::parent),
                 brain_dir.file_name().and_then(|name| name.to_str()),

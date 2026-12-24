@@ -328,6 +328,10 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
         .route("/api/trajectory", get(routes::trajectory::get_trajectory))
         .route("/api/export", get(routes::export::export_session))
         .route(
+            "/api/export/handoff",
+            post(routes::export::extract_handoff_context),
+        )
+        .route(
             "/api/scan-progress",
             get(routes::progress::get_scan_progress),
         )

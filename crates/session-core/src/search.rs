@@ -725,6 +725,9 @@ pub(crate) fn open_transcript(source: Source, path: &Path) -> Result<Box<dyn Buf
     if source == Source::Codex {
         return codex::open_rollout(path);
     }
+    if source == Source::Antigravity && !antigravity::is_fts_path(path) {
+        return antigravity::open_transcript_for_search(path);
+    }
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     Ok(Box::new(BufReader::new(file)))
 }
@@ -755,8 +758,15 @@ fn may_match(
         Verdict::Skip => false,
         Verdict::Parse => true,
         // A file damaged halfway can still have readable messages before that.
-        Verdict::Scan => open_transcript(candidate.source, &candidate.path)
-            .is_ok_and(|reader| query.raw.may_match(reader, ticket).unwrap_or(true)),
+        Verdict::Scan => {
+            if candidate.source == Source::Antigravity && antigravity::is_fts_path(&candidate.path)
+            {
+                true
+            } else {
+                open_transcript(candidate.source, &candidate.path)
+                    .is_ok_and(|reader| query.raw.may_match(reader, ticket).unwrap_or(true))
+            }
+        }
     }
 }
 
