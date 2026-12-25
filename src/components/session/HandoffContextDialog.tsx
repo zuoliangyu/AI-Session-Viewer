@@ -176,7 +176,8 @@ export function HandoffContextDialog({ source, filePath, title, onClose }: Props
     try {
       const report = await ensureRendered();
       if (!report?.markdown) return;
-      const saved = await saveExport(report.markdown, `${title}_handoff`, "markdown");
+      // The report's title is redacted like the document; the `title` prop is not.
+      const saved = await saveExport(report.markdown, report.title, "markdown", "_handoff");
       if (saved) {
         setSavedNotice(true);
         setTimeout(() => setSavedNotice(false), 2500);
@@ -365,6 +366,9 @@ export function HandoffContextDialog({ source, filePath, title, onClose }: Props
                 <span className="font-medium block">{t("敏感信息脱敏")}</span>
                 <span className="text-xs text-muted-foreground block">
                   {t("自动替换常见 API Key、Token、Bearer 凭据、私钥块与连接串密码")}
+                </span>
+                <span className="text-xs text-warning block">
+                  {t("自动脱敏可能有遗漏，分享前请检查。")}
                 </span>
               </span>
             </label>

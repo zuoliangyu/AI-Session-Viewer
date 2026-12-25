@@ -1444,6 +1444,7 @@
   "过滤冗长终端输出、重复报错、思考过程与外层 XML 包装，保留提问、关键结论与工具变动摘要": "Strip verbose tool outputs, duplicate errors, thinking drafts, and XML wrappers while keeping user asks, conclusions, and tool summaries",
   "敏感信息脱敏": "Redact secrets",
   "自动替换常见 API Key、Token、Bearer 凭据、私钥块与连接串密码": "Mask common API keys, tokens, Bearer credentials, private key blocks, and URL passwords",
+  "自动脱敏可能有遗漏，分享前请检查。": "Automatic redaction can miss secrets. Check the output before sharing it.",
   "附带交接提炼提示词": "Include distillation prompt",
   "在文档开头拼入两阶段提炼指令，直接喂给新对话生成 AGENTS.md、SKILL.md 与 HANDOFF.md": "Prepend a two-stage prompt so a new conversation can distill AGENTS.md, SKILL.md, and HANDOFF.md",
   "附带现成产物文档（{{selected}}/{{total}}）": "Include session artifacts ({{selected}}/{{total}})",

@@ -235,6 +235,8 @@ pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport,
     };
 
     let safe_title = maybe_redact(&report.title);
+    // The UI names the saved file after this title.
+    report.title = safe_title.clone();
     let rendered_artifacts: Vec<(String, String)> = selected_artifacts
         .iter()
         .filter_map(|artifact| {
@@ -917,28 +919,35 @@ fn redact_json_value(value: &mut serde_json::Value, depth: usize) -> usize {
     match value {
         serde_json::Value::Object(map) => {
             let mut count = 0usize;
-            for (key, val) in map {
-                if is_secret_key_name(key) {
-                    if let serde_json::Value::String(s) = val {
-                        if s.len() >= 8
-                            && !is_placeholder_value(s)
-                            && !s.starts_with('$')
-                            && !s.contains(' ')
-                        {
-                            *s = "[REDACTED]".to_string();
-                            count += 1;
-                            continue;
-                        }
-                    }
+            for (key, mut val) in std::mem::take(map) {
+                if is_secret_key_name(&key) && is_secret_json_scalar(&val) {
+                    val = serde_json::Value::String("[REDACTED]".to_string());
+                    count += 1;
+                } else {
+                    count += redact_json_value(&mut val, depth);
                 }
-                count += redact_json_value(val, depth);
+                // A credential can be the key itself, e.g. `{"ghp_...": "alice"}`.
+                let (safe_key, key_hits) = redact_text_secrets(&key);
+                count += key_hits;
+                // Two redacted keys must not overwrite each other.
+                let mut unique_key = safe_key.clone();
+                let mut n = 2usize;
+                while map.contains_key(&unique_key) {
+                    unique_key = format!("{safe_key}_{n}");
+                    n += 1;
+                }
+                map.insert(unique_key, val);
             }
             count
         }
-        serde_json::Value::Array(items) => items
-            .iter_mut()
-            .map(|item| redact_json_value(item, depth))
-            .sum(),
+        serde_json::Value::Array(items) => {
+            let split_keys = redact_split_pem(items);
+            split_keys
+                + items
+                    .iter_mut()
+                    .map(|item| redact_json_value(item, depth))
+                    .sum::<usize>()
+        }
         serde_json::Value::String(text) => {
             if let Some((cleaned, hits)) = try_redact_json(text, depth + 1) {
                 if hits > 0 {
@@ -954,6 +963,82 @@ fn redact_json_value(value: &mut serde_json::Value, depth: usize) -> usize {
         }
         _ => 0,
     }
+}
+
+/// Whether the value of a secret-named JSON key is worth masking.
+fn is_secret_json_scalar(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => {
+            s.len() >= 8 && !is_placeholder_value(s) && !s.starts_with('$') && !s.contains(' ')
+        }
+        serde_json::Value::Number(number) => number.to_string().len() >= 8,
+        _ => false,
+    }
+}
+
+/// Where a private key starts in `text` when its END marker is not in `text`.
+fn unclosed_pem_start(text: &str) -> Option<usize> {
+    const BEGIN: &str = "-----BEGIN ";
+    let start = text.rfind(BEGIN)?;
+    let label = &text[start + BEGIN.len()..];
+    let label_len = label.find("-----")?;
+    let is_private_key =
+        label[..label_len].contains("PRIVATE KEY") && !label[..label_len].contains('\n');
+    (is_private_key && !label[label_len..].contains("-----END ")).then_some(start)
+}
+
+/// End offset of a private key END marker in `text`.
+fn pem_end(text: &str) -> Option<usize> {
+    const TAIL: &str = "PRIVATE KEY-----";
+    let end = text.find("-----END ")?;
+    text[end..].find(TAIL).map(|offset| end + offset + TAIL.len())
+}
+
+/// Redact private keys stored as an array of lines. Without an END marker only
+/// the following base64-looking lines are treated as part of the key.
+fn redact_split_pem(items: &mut Vec<serde_json::Value>) -> usize {
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < items.len() {
+        let Some(start) = items[index].as_str().and_then(unclosed_pem_start) else {
+            index += 1;
+            continue;
+        };
+        let following: Vec<&str> = items[index + 1..]
+            .iter()
+            .map_while(serde_json::Value::as_str)
+            .collect();
+        let closing = following
+            .iter()
+            .enumerate()
+            .find_map(|(offset, line)| pem_end(line).map(|end| (offset, end)));
+        let (consumed, rest) = match closing {
+            Some((offset, end)) => (offset + 1, following[offset][end..].to_string()),
+            None => {
+                let body_lines = following
+                    .iter()
+                    .take_while(|line| {
+                        let line = line.trim();
+                        !line.is_empty()
+                            && line.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+                            })
+                    })
+                    .count();
+                (body_lines, String::new())
+            }
+        };
+        let before = items[index]
+            .as_str()
+            .map(|text| text[..start].to_string())
+            .unwrap_or_default();
+        items[index] = serde_json::Value::String(format!("{before}[REDACTED_PRIVATE_KEY]"));
+        let tail = (!rest.trim().is_empty()).then_some(serde_json::Value::String(rest));
+        drop(items.splice(index + 1..index + 1 + consumed, tail));
+        count += 1;
+        index += 1;
+    }
+    count
 }
 
 fn redact_pem_blocks(input: &str) -> (String, usize) {
@@ -1761,6 +1846,35 @@ mod tests {
             parsed_inner["win_path"].as_str(),
             Some(r"C:\new_folder\npassword_file")
         );
+    }
+
+    #[test]
+    fn redacts_json_numbers_secret_keys_and_split_private_keys() {
+        let (out, hits) = redact_secrets(r#"{"db":{"password":1357924680},"password":1234}"#);
+        assert_eq!(hits, 1);
+        assert_eq!(out, r#"{"db":{"password":"[REDACTED]"},"password":1234}"#);
+
+        // Credentials used as keys are masked without dropping either entry.
+        let first = ["ghp_", "1234567890abcdefghijklmnop1234"].concat();
+        let second = ["ghp_", "abcdefghijklmnop12345678901234"].concat();
+        let (out, hits) = redact_secrets(&format!(r#"{{"{first}":"alice","{second}":"bob"}}"#));
+        assert_eq!(hits, 2);
+        assert_eq!(out, r#"{"[REDACTED]":"alice","[REDACTED]_2":"bob"}"#);
+
+        let (out, hits) = redact_secrets(
+            r#"["a","-----BEGIN PRIVATE KEY-----","MIIEvQIBADAN","-----END PRIVATE KEY-----","b"]"#,
+        );
+        assert_eq!(hits, 1);
+        assert_eq!(out, r#"["a","[REDACTED_PRIVATE_KEY]","b"]"#);
+
+        // Without an END marker, ordinary entries after the key are kept.
+        let (out, hits) =
+            redact_secrets(r#"["-----BEGIN RSA PRIVATE KEY-----","MIIEpAIBAAKC","next step",3]"#);
+        assert_eq!(hits, 1);
+        assert_eq!(out, r#"["[REDACTED_PRIVATE_KEY]","next step",3]"#);
+
+        let public = r#"["-----BEGIN PUBLIC KEY-----","MIIBIjANBg","-----END PUBLIC KEY-----"]"#;
+        assert_eq!(redact_secrets(public), (public.to_string(), 0));
     }
 
     #[test]

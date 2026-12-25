@@ -28,18 +28,18 @@ export const FORMAT_LABEL: Record<SaveFormat, string> = {
   csv: "CSV",
 };
 
-/** 把会话标题清洗成可作为文件名的安全字符串。 */
-export function sanitizeFilename(base: string): string {
+/** 把会话标题清洗成可作为文件名的安全字符串；标题过长时只截标题，保留 `suffix`。 */
+export function sanitizeFilename(base: string, suffix = ""): string {
   const cleaned = base
     // eslint-disable-next-line no-control-regex
     .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_")
     .replace(/\s+/g, " ")
     .trim();
-  return (cleaned || "session").slice(0, 60);
+  return (cleaned || "session").slice(0, 60 - suffix.length) + suffix;
 }
 
-function filenameFor(base: string, format: SaveFormat): string {
-  return `${sanitizeFilename(base)}.${EXT[format]}`;
+function filenameFor(base: string, format: SaveFormat, suffix = ""): string {
+  return `${sanitizeFilename(base, suffix)}.${EXT[format]}`;
 }
 
 /** 同名去重：collision 时追加 _2 / _3 … */
@@ -48,7 +48,7 @@ function dedupName(base: string, format: ExportFormat, used: Set<string>): strin
   let n = 1;
   while (used.has(name)) {
     n += 1;
-    name = filenameFor(`${base}_${n}`, format);
+    name = filenameFor(base, format, `_${n}`);
   }
   used.add(name);
   return name;
@@ -70,14 +70,16 @@ function browserDownload(content: string, filename: string, format: SaveFormat) 
  * 保存单个导出内容。
  * - Tauri：弹保存对话框选路径 → 后端写文件。
  * - Web：构造 Blob 触发浏览器下载。
+ * `suffix` 接在文件名末尾，标题过长时也会保留。
  * 返回是否真正保存（Tauri 下用户取消对话框时返回 false）。
  */
 export async function saveExport(
   content: string,
   filenameBase: string,
   format: SaveFormat,
+  suffix = "",
 ): Promise<boolean> {
-  const filename = filenameFor(filenameBase, format);
+  const filename = filenameFor(filenameBase, format, suffix);
 
   if (__IS_TAURI__) {
     const { save } = await import("@tauri-apps/plugin-dialog");
