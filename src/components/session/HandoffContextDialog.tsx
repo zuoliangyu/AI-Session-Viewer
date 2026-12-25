@@ -6,6 +6,7 @@ import {
   Loader2,
   CheckCircle2,
   AlertTriangle,
+  Info,
   Copy,
   Check,
   Download,
@@ -312,7 +313,13 @@ export function HandoffContextDialog({ source, filePath, title, onClose }: Props
                     </span>
                   </div>
                 )}
-                {!hasWarnings && (
+                {!hasWarnings && preview.integrityChecked === false && (
+                  <div className="flex items-start gap-1.5 text-muted-foreground">
+                    <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>{t("未能完成底层逐行完整性检查，无法确认是否存在损坏行。")}</span>
+                  </div>
+                )}
+                {!hasWarnings && preview.integrityChecked !== false && (
                   <div className="flex items-center gap-1.5 text-success">
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                     <span>{t("转录日志完整，未发现损坏行或截断步骤。")}</span>

@@ -588,6 +588,8 @@ export interface HandoffReport {
   mergedCompanion: boolean;
   companionRecoveredSteps: number;
   usedFtsFallback: boolean;
+  /** Whether the underlying transcript was scanned line-by-line for corruption. */
+  integrityChecked?: boolean;
   malformedLines: number;
   truncatedSteps: number[];
   missingStepRanges: string[];

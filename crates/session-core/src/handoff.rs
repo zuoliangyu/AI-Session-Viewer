@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -85,6 +86,8 @@ pub struct HandoffReport {
     pub merged_companion: bool,
     pub companion_recovered_steps: usize,
     pub used_fts_fallback: bool,
+    /// Whether the underlying transcript was actually scanned for malformed/corrupt lines.
+    pub integrity_checked: bool,
     pub malformed_lines: usize,
     pub truncated_steps: Vec<u64>,
     pub missing_step_ranges: Vec<String>,
@@ -120,7 +123,7 @@ pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport,
     let path = validate_session_file(&request.source, &request.file_path)?;
     let kind = Source::parse(&request.source)?;
 
-    let (messages, step_report, artifacts) = load_session_bundle(kind, &path)?;
+    let (messages, step_report, integrity_checked, artifacts) = load_session_bundle(kind, &path)?;
     let info = SessionInfo::read(kind, &path, &messages);
     let session_id = session_id_for(kind, &path);
 
@@ -182,6 +185,7 @@ pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport,
         merged_companion: step_report.used_companion,
         companion_recovered_steps: step_report.companion_recovered_steps,
         used_fts_fallback: step_report.used_fts_fallback,
+        integrity_checked,
         malformed_lines: step_report.malformed_lines,
         truncated_steps: step_report.truncated_steps.clone(),
         missing_step_ranges,
@@ -317,6 +321,9 @@ pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport,
             "- 兜底恢复：原始 JSONL 转录缺失或为空，当前内容从 `conversation_summaries.db`（`conversations_fts`）只读恢复（可能不含工具调用明细与原始时间戳）\n",
         );
     }
+    if !report.integrity_checked && !report.used_fts_fallback {
+        out.push_str("- 完整性检查：未能完成底层逐行完整性扫描\n");
+    }
     if report.malformed_lines > 0 {
         out.push_str(&format!(
             "- 异常行：跳过 {} 行无法解析的损坏 JSON 记录\n",
@@ -383,14 +390,97 @@ pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport,
     Ok(report)
 }
 
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if first.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if last.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn count_malformed_jsonl_lines(mut reader: impl BufRead) -> Result<usize, std::io::Error> {
+    let mut buf = Vec::new();
+    let mut malformed = 0usize;
+    loop {
+        buf.clear();
+        let read = reader.read_until(b'\n', &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = trim_ascii_bytes(&buf);
+        if trimmed.is_empty() {
+            continue;
+        }
+        match std::str::from_utf8(trimmed) {
+            Ok(line) => {
+                let line = line.trim_start_matches('\u{feff}').trim();
+                if !line.is_empty()
+                    && serde_json::from_str::<serde::de::IgnoredAny>(line).is_err()
+                {
+                    malformed += 1;
+                }
+            }
+            Err(_) => malformed += 1,
+        }
+    }
+    Ok(malformed)
+}
+
+fn inspect_transcript_integrity(kind: Source, path: &Path) -> (bool, usize) {
+    if kind == Source::Gemini
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return match fs::read(path) {
+            Ok(bytes) => {
+                let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+                let bad = usize::from(
+                    serde_json::from_slice::<serde::de::IgnoredAny>(slice).is_err(),
+                );
+                (true, bad)
+            }
+            Err(_) => (false, 0),
+        };
+    }
+    if kind == Source::Codex {
+        return match codex::open_rollout(path) {
+            Ok(reader) => match count_malformed_jsonl_lines(reader) {
+                Ok(malformed) => (true, malformed),
+                Err(_) => (false, 0),
+            },
+            Err(_) => (false, 0),
+        };
+    }
+    match fs::File::open(path) {
+        Ok(file) => match count_malformed_jsonl_lines(BufReader::new(file)) {
+            Ok(malformed) => (true, malformed),
+            Err(_) => (false, 0),
+        },
+        Err(_) => (false, 0),
+    }
+}
+
 fn load_session_bundle(
     kind: Source,
     path: &Path,
-) -> Result<(Vec<DisplayMessage>, StepReadReport, Vec<BrainArtifact>), String> {
+) -> Result<(Vec<DisplayMessage>, StepReadReport, bool, Vec<BrainArtifact>), String> {
     if kind == Source::Antigravity {
         let (messages, report) = antigravity::parse_all_messages_with_report(path)?;
         let artifacts = antigravity::list_brain_artifacts(path);
-        return Ok((messages, report, artifacts));
+        let checked = !antigravity::is_fts_path(path);
+        return Ok((messages, report, checked, artifacts));
     }
     let messages = crate::sources::parse_all(kind.as_str(), path)?;
     let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -399,15 +489,17 @@ fn load_session_bundle(
         .and_then(|n| n.to_str())
         .unwrap_or("transcript")
         .to_string();
+    let (integrity_checked, malformed_lines) = inspect_transcript_integrity(kind, path);
     let report = StepReadReport {
         sources: vec![antigravity::SourceFileInfo {
             name,
             kind: "transcript",
             size_bytes,
         }],
+        malformed_lines,
         ..StepReadReport::default()
     };
-    Ok((messages, report, Vec::new()))
+    Ok((messages, report, integrity_checked, Vec::new()))
 }
 
 fn session_id_for(kind: Source, path: &Path) -> Option<String> {
@@ -461,12 +553,24 @@ fn strip_image_refs(messages: Vec<DisplayMessage>) -> Vec<DisplayMessage> {
 fn remove_xml_tag_block(text: &str, tag: &str) -> String {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
-    let mut out = text.to_string();
-    while let Some(start) = out.find(&open) {
-        let end = out[start..]
-            .find(&close)
-            .map_or(out.len(), |offset| start + offset + close.len());
-        out.replace_range(start..end, "");
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let Some(rel_start) = rest.find(&open) else {
+            out.push_str(rest);
+            break;
+        };
+        let start = cursor + rel_start;
+        let after_open = start + open.len();
+        let Some(rel_close) = text[after_open..].find(&close) else {
+            // Unclosed tag (e.g. a user mentioning `<system-reminder>` in prose):
+            // keep the remaining original text intact.
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&text[cursor..start]);
+        cursor = after_open + rel_close + close.len();
     }
     out
 }
@@ -477,8 +581,9 @@ pub(crate) fn strip_wrapper_noise(text: &str) -> String {
         let open = format!("<{inner_tag}>");
         let close = format!("</{inner_tag}>");
         if let Some((_, rest)) = text.split_once(&open) {
-            let body = rest.split_once(&close).map_or(rest, |(body, _)| body);
-            return body.trim().to_string();
+            if let Some((body, _)) = rest.split_once(&close) {
+                return body.trim().to_string();
+            }
         }
     }
     let mut cleaned = text.to_string();
@@ -933,8 +1038,14 @@ fn redact_bearer_tokens(input: &str) -> (String, usize) {
 }
 
 fn match_prefixed_token(slice: &str) -> Option<usize> {
-    const PREFIXES: [(&str, usize); 19] = [
+    const PREFIXES: [(&str, usize); 28] = [
         ("github_pat_", 30),
+        ("sk_live_", 24),
+        ("sk_test_", 24),
+        ("rk_live_", 24),
+        ("rk_test_", 24),
+        ("pk_live_", 24),
+        ("whsec_", 24),
         ("sk-ant-", 24),
         ("sk-proj-", 24),
         ("sk-live-", 24),
@@ -952,6 +1063,9 @@ fn match_prefixed_token(slice: &str) -> Option<usize> {
         ("xoxr-", 24),
         ("xoxs-", 24),
         ("glpat-", 24),
+        ("npm_", 24),
+        ("pypi-", 24),
+        ("sbp_", 24),
         ("hf_", 24),
     ];
     let bytes = slice.as_bytes();
@@ -973,6 +1087,19 @@ fn match_prefixed_token(slice: &str) -> Option<usize> {
                     return Some(end);
                 }
             }
+        }
+    }
+    // SendGrid API keys: SG.<id>.<secret>
+    if slice.starts_with("SG.") {
+        let mut end = 3usize;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+        {
+            end += 1;
+        }
+        let candidate = &slice[..end];
+        if candidate.len() >= 30 && candidate.matches('.').count() == 2 {
+            return Some(end);
         }
     }
     // AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars.
@@ -1028,25 +1155,56 @@ fn redact_prefixed_tokens(input: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Normalize camelCase, PascalCase, kebab-case, and snake_case keys into
+/// `SCREAMING_SNAKE_CASE` so `apiKey`, `accessToken`, `clientSecret`, and
+/// `x-api-key` match the same secret suffix table as `API_KEY`.
+fn normalize_key_to_screaming_snake(key: &str) -> String {
+    let bytes = key.as_bytes();
+    let mut out = String::with_capacity(key.len() + 4);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'-' {
+            out.push('_');
+            continue;
+        }
+        if b.is_ascii_uppercase() && idx > 0 {
+            let prev = bytes[idx - 1];
+            let next_is_lower = bytes.get(idx + 1).is_some_and(u8::is_ascii_lowercase);
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_is_lower)
+            {
+                out.push('_');
+            }
+        }
+        out.push(b.to_ascii_uppercase() as char);
+    }
+    out
+}
+
 fn is_secret_key_name(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase().replace('-', "_");
-    const SUFFIXES: [&str; 11] = [
+    let upper = normalize_key_to_screaming_snake(key);
+    const SUFFIXES: [&str; 15] = [
         "API_KEY",
         "API_SECRET",
         "SECRET_KEY",
-        "ACCESS_TOKEN",
-        "REFRESH_TOKEN",
-        "AUTH_TOKEN",
-        "BEARER_TOKEN",
+        "SECRET_ACCESS_KEY",
+        "ACCESS_KEY",
         "PRIVATE_KEY",
-        "CLIENT_SECRET",
+        "SIGNING_KEY",
+        "ENCRYPTION_KEY",
+        "SECRET",
+        "TOKEN",
         "PASSWORD",
         "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "PASSPHRASE",
     ];
     SUFFIXES.iter().any(|suffix| {
         upper == *suffix
-            || (upper.ends_with(suffix)
-                && upper[..upper.len() - suffix.len()].ends_with('_'))
+            || (upper.len() > suffix.len()
+                && upper.ends_with(suffix)
+                && upper.as_bytes()[upper.len() - suffix.len() - 1] == b'_')
     })
 }
 
@@ -1062,6 +1220,13 @@ fn redact_secret_assignments(input: &str) -> (String, usize) {
         out.push_str(&redacted_line);
     }
     (out, count)
+}
+
+#[derive(Clone, Copy)]
+enum ValueQuote {
+    None,
+    Plain(u8),
+    Escaped(u8),
 }
 
 fn redact_secret_assignment_line(line: &str) -> (String, usize) {
@@ -1081,8 +1246,14 @@ fn redact_secret_assignment_line(line: &str) -> (String, usize) {
             let key = &line[key_start..key_end];
             if is_secret_key_name(key) {
                 let mut sep = key_end;
-                // Optional closing quote for JSON keys like `"api_key": "..."`.
-                if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
+                // Optional closing quote for JSON keys (`"api_key": "..."`) or
+                // escaped JSON keys inside tool payloads (`\"api_key\":\"...\"`).
+                if sep + 1 < bytes.len()
+                    && bytes[sep] == b'\\'
+                    && matches!(bytes[sep + 1], b'"' | b'\'')
+                {
+                    sep += 2;
+                } else if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
                     sep += 1;
                 }
                 while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
@@ -1094,26 +1265,59 @@ fn redact_secret_assignment_line(line: &str) -> (String, usize) {
                         val_start += 1;
                     }
                     if val_start < bytes.len() {
-                        let quote = match bytes[val_start] {
-                            b'"' | b'\'' => Some(bytes[val_start]),
-                            _ => None,
-                        };
-                        let content_start = if quote.is_some() {
-                            val_start + 1
+                        let (quote, content_start) = if val_start + 1 < bytes.len()
+                            && bytes[val_start] == b'\\'
+                            && matches!(bytes[val_start + 1], b'"' | b'\'')
+                        {
+                            (ValueQuote::Escaped(bytes[val_start + 1]), val_start + 2)
+                        } else if matches!(bytes[val_start], b'"' | b'\'') {
+                            (ValueQuote::Plain(bytes[val_start]), val_start + 1)
                         } else {
-                            val_start
+                            (ValueQuote::None, val_start)
                         };
                         let mut content_end = content_start;
-                        if let Some(q) = quote {
-                            while content_end < bytes.len() && bytes[content_end] != q {
-                                content_end += 1;
+                        match quote {
+                            ValueQuote::Escaped(q) => {
+                                while content_end < bytes.len() {
+                                    if bytes[content_end] == b'\\' {
+                                        if content_end + 1 < bytes.len()
+                                            && bytes[content_end + 1] == q
+                                        {
+                                            break;
+                                        }
+                                        content_end +=
+                                            if content_end + 1 < bytes.len() { 2 } else { 1 };
+                                        continue;
+                                    }
+                                    if bytes[content_end] == q {
+                                        break;
+                                    }
+                                    content_end += 1;
+                                }
                             }
-                        } else {
-                            while content_end < bytes.len()
-                                && !bytes[content_end].is_ascii_whitespace()
-                                && !matches!(bytes[content_end], b',' | b';' | b')' | b'}' | b']')
-                            {
-                                content_end += 1;
+                            ValueQuote::Plain(q) => {
+                                while content_end < bytes.len() {
+                                    if bytes[content_end] == b'\\' && content_end + 1 < bytes.len()
+                                    {
+                                        content_end += 2;
+                                        continue;
+                                    }
+                                    if bytes[content_end] == q {
+                                        break;
+                                    }
+                                    content_end += 1;
+                                }
+                            }
+                            ValueQuote::None => {
+                                while content_end < bytes.len()
+                                    && !bytes[content_end].is_ascii_whitespace()
+                                    && !matches!(
+                                        bytes[content_end],
+                                        b',' | b';' | b')' | b'}' | b']' | b'"' | b'\'' | b'\\'
+                                    )
+                                {
+                                    content_end += 1;
+                                }
                             }
                         }
                         if line.is_char_boundary(content_start)
@@ -1254,6 +1458,68 @@ mod tests {
             DisplayContentBlock::FunctionCall { arguments, .. } if arguments == "cargo test"
         ));
         assert_eq!(slimmed[2].content.len(), 1);
+    }
+
+    #[test]
+    fn redacts_camel_case_aws_jwt_npm_stripe_and_escaped_json_secrets() {
+        let npm_tok = ["npm_", "1234567890abcdefghijklmno"].concat();
+        let stripe_live = ["sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUv1234"].concat();
+        let stripe_test = ["sk_", "test_", "51AbCdEfGhIjKlMnOpQrStUv5678"].concat();
+        let sample = format!(concat!(
+            "{{\"apiKey\": \"my_camel_api_key_98765\", \"accessToken\": \"my_access_tok_54321\", \"clientSecret\": \"my_client_sec_11223\"}}\n",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
+            "JWT_SECRET=super_jwt_signing_secret_999\n",
+            "NPM_TOKEN={npm_tok}\n",
+            "STRIPE_LIVE={stripe_live}\n",
+            "STRIPE_TEST={stripe_test}\n",
+            "raw tool payload: {{\\\"api_key\\\":\\\"escaped_secret_val_42\\\",\\\"clientSecret\\\":\\\"escaped_client_9999\\\"}}\n",
+            "safe counters: max_tokens=12345678, tokenCount=99999999\n",
+        ));
+
+        let (redacted, hits) = redact_secrets(&sample);
+        assert!(hits >= 10, "expected >= 10 redactions, got {hits}: {redacted}");
+        for leaked in [
+            "my_camel_api_key_98765",
+            "my_access_tok_54321",
+            "my_client_sec_11223",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "super_jwt_signing_secret_999",
+            npm_tok.as_str(),
+            stripe_live.as_str(),
+            stripe_test.as_str(),
+            "escaped_secret_val_42",
+            "escaped_client_9999",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked `{leaked}` in:\n{redacted}");
+        }
+        assert!(redacted.contains(r#"{\"api_key\":\"[REDACTED]\",\"clientSecret\":\"[REDACTED]\"}"#));
+        assert!(redacted.contains("max_tokens=12345678"));
+        assert!(redacted.contains("tokenCount=99999999"));
+    }
+
+    #[test]
+    fn strip_wrapper_noise_keeps_text_when_xml_tags_are_unclosed() {
+        let unclosed_reminder = "为什么 prompt 里会出现 <system-reminder>？帮我排查一下";
+        assert_eq!(strip_wrapper_noise(unclosed_reminder), unclosed_reminder);
+
+        let unclosed_req = "提问里提到了 <USER_REQUEST> 但没有闭合标签，后面的字不能丢";
+        assert_eq!(strip_wrapper_noise(unclosed_req), unclosed_req);
+
+        let closed = "前文<system-reminder>隐藏内容</system-reminder>后文";
+        assert_eq!(strip_wrapper_noise(closed), "前文后文");
+    }
+
+    #[test]
+    fn integrity_counter_skips_invalid_utf8_and_broken_json_without_stopping() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"ok\":1}\n");
+        raw.extend_from_slice(b"\xff\xfe\xfd broken utf8\n");
+        raw.extend_from_slice(b"{not json\n");
+        raw.extend_from_slice(b"   \n");
+        raw.extend_from_slice(b"{\"ok\":2}\n");
+
+        let malformed = count_malformed_jsonl_lines(std::io::Cursor::new(raw)).unwrap();
+        assert_eq!(malformed, 2);
     }
 
     #[test]

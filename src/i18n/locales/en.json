@@ -1439,6 +1439,7 @@
   "合并后仍有 {{count}} 步包含截断字段：{{steps}}": "{{count}} merged steps still carry truncated fields: {{steps}}",
   "检测到缺失或跳过的步骤区间：{{ranges}}": "Missing or skipped step ranges detected: {{ranges}}",
   "转录日志完整，未发现损坏行或截断步骤。": "Transcript is intact; no malformed lines or truncated steps found.",
+  "未能完成底层逐行完整性检查，无法确认是否存在损坏行。": "Could not run a line-by-line integrity scan; transcript completeness could not be verified.",
   "瘦身过滤噪声": "Slim & denoise",
   "过滤冗长终端输出、重复报错、思考过程与外层 XML 包装，保留提问、关键结论与工具变动摘要": "Strip verbose tool outputs, duplicate errors, thinking drafts, and XML wrappers while keeping user asks, conclusions, and tool summaries",
   "敏感信息脱敏": "Redact secrets",
