@@ -81,6 +81,32 @@ pub(crate) fn group_projects(
         .collect()
 }
 
+/// Call `visit` with `(0-based line index, trimmed UTF-8 line)` for every
+/// non-empty valid UTF-8 line in `reader`, skipping invalid UTF-8 lines
+/// without stopping early (consistent with Claude/Codex/Antigravity parsers).
+pub(crate) fn for_each_utf8_line(
+    mut reader: impl std::io::BufRead,
+    mut visit: impl FnMut(usize, &str),
+) -> std::io::Result<()> {
+    let mut buffer = Vec::new();
+    let mut index = 0usize;
+    loop {
+        buffer.clear();
+        let read = reader.read_until(b'\n', &mut buffer)?;
+        if read == 0 {
+            return Ok(());
+        }
+        let current = index;
+        index += 1;
+        if let Ok(raw) = std::str::from_utf8(&buffer) {
+            let trimmed = raw.trim_start_matches('\u{feff}').trim();
+            if !trimmed.is_empty() {
+                visit(current, trimmed);
+            }
+        }
+    }
+}
+
 /// Only the sessions that are not valid (empty or corrupt).
 pub(crate) fn invalid_only(sessions: Vec<SessionIndexEntry>) -> Vec<SessionIndexEntry> {
     sessions

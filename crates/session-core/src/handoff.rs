@@ -569,7 +569,14 @@ fn remove_xml_tag_block(text: &str, tag: &str) -> String {
             out.push_str(rest);
             break;
         };
-        out.push_str(&text[cursor..start]);
+        // If another `<tag>` opens before `</tag>`, treat the earlier one as a
+        // bare mention in user prose and strip only from the innermost `<tag>`.
+        let inner = &text[after_open..after_open + rel_close];
+        let effective_start = match inner.rfind(&open) {
+            Some(inner_open) => after_open + inner_open,
+            None => start,
+        };
+        out.push_str(&text[cursor..effective_start]);
         cursor = after_open + rel_close + close.len();
     }
     out
@@ -581,7 +588,7 @@ pub(crate) fn strip_wrapper_noise(text: &str) -> String {
         let open = format!("<{inner_tag}>");
         let close = format!("</{inner_tag}>");
         if let Some((_, rest)) = text.split_once(&open) {
-            if let Some((body, _)) = rest.split_once(&close) {
+            if let Some((body, _)) = rest.rsplit_once(&close) {
                 return body.trim().to_string();
             }
         }
@@ -909,8 +916,23 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
 }
 
+/// Whether `bytes[..end]` ends with an unescaped `\n`, `\r`, or `\t` JSON
+/// escape sequence (an odd number of backslashes preceding `n`, `r`, or `t`).
+fn ends_with_escaped_ws(bytes: &[u8], end: usize) -> bool {
+    if end < 2 || !matches!(bytes[end - 1], b'n' | b'r' | b't') {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut pos = end - 1;
+    while pos > 0 && bytes[pos - 1] == b'\\' {
+        backslashes += 1;
+        pos -= 1;
+    }
+    backslashes & 1 == 1
+}
+
 fn is_boundary_before(bytes: &[u8], index: usize) -> bool {
-    index == 0 || !is_token_char(bytes[index - 1])
+    index == 0 || !is_token_char(bytes[index - 1]) || ends_with_escaped_ws(bytes, index)
 }
 
 fn is_placeholder_value(val: &str) -> bool {
@@ -975,7 +997,9 @@ fn redact_url_credentials(input: &str) -> (String, usize) {
         let authority_start = sep_pos + 3;
         let authority_tail = &input[authority_start..];
         let authority_end = authority_tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '\\' | ')' | '>' | ']')
+            })
             .unwrap_or(authority_tail.len());
         let authority = &authority_tail[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
@@ -1007,27 +1031,41 @@ fn redact_bearer_tokens(input: &str) -> (String, usize) {
         if i + 7 <= bytes.len()
             && is_boundary_before(bytes, i)
             && input.is_char_boundary(i)
-            && input.is_char_boundary(i + 7)
-            && input[i..i + 7].eq_ignore_ascii_case("bearer ")
+            && input.is_char_boundary(i + 6)
+            && input[i..i + 6].eq_ignore_ascii_case("bearer")
         {
-            let mut tok_start = i + 7;
-            while tok_start < bytes.len() && bytes[tok_start] == b' ' {
-                tok_start += 1;
+            let mut tok_start = i + 6;
+            let mut has_ws = false;
+            while tok_start < bytes.len() {
+                if matches!(bytes[tok_start], b' ' | b'\t') {
+                    tok_start += 1;
+                    has_ws = true;
+                } else if tok_start + 1 < bytes.len()
+                    && bytes[tok_start] == b'\\'
+                    && bytes[tok_start + 1] == b't'
+                {
+                    tok_start += 2;
+                    has_ws = true;
+                } else {
+                    break;
+                }
             }
-            let mut tok_end = tok_start;
-            while tok_end < bytes.len()
-                && (bytes[tok_end].is_ascii_alphanumeric()
-                    || matches!(bytes[tok_end], b'_' | b'-' | b'.' | b'+' | b'/' | b'='))
-            {
-                tok_end += 1;
-            }
-            let token = &input[tok_start..tok_end];
-            if token.len() >= 20 && !is_placeholder_value(token) {
-                out.push_str(&input[i..tok_start]);
-                out.push_str("[REDACTED]");
-                count += 1;
-                i = tok_end;
-                continue;
+            if has_ws {
+                let mut tok_end = tok_start;
+                while tok_end < bytes.len()
+                    && (bytes[tok_end].is_ascii_alphanumeric()
+                        || matches!(bytes[tok_end], b'_' | b'-' | b'.' | b'+' | b'/' | b'='))
+                {
+                    tok_end += 1;
+                }
+                let token = &input[tok_start..tok_end];
+                if token.len() >= 20 && !is_placeholder_value(token) {
+                    out.push_str(&input[i..tok_start]);
+                    out.push_str("[REDACTED]");
+                    count += 1;
+                    i = tok_end;
+                    continue;
+                }
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -1229,12 +1267,36 @@ enum ValueQuote {
     Escaped(u8),
 }
 
+fn skip_inline_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() {
+        if matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        } else if pos + 1 < bytes.len() && bytes[pos] == b'\\' && bytes[pos + 1] == b't' {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
 fn redact_secret_assignment_line(line: &str) -> (String, usize) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut count = 0usize;
     while i < bytes.len() {
+        // Consume JSON escape pairs (`\n`, `\r`, `\t`, `\\`) as separators so
+        // `user: x\npassword: secret` reads key `password` instead of `npassword`,
+        // while keeping an escaped backslash before `n` (`\\n...`) intact.
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'\\' | b'n' | b'r' | b't')
+        {
+            out.push_str(&line[i..i + 2]);
+            i += 2;
+            continue;
+        }
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let key_start = i;
             let mut key_end = i;
@@ -1256,14 +1318,9 @@ fn redact_secret_assignment_line(line: &str) -> (String, usize) {
                 } else if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
                     sep += 1;
                 }
-                while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
-                    sep += 1;
-                }
+                sep = skip_inline_ws(bytes, sep);
                 if sep < bytes.len() && matches!(bytes[sep], b'=' | b':') {
-                    let mut val_start = sep + 1;
-                    while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-                        val_start += 1;
-                    }
+                    let val_start = skip_inline_ws(bytes, sep + 1);
                     if val_start < bytes.len() {
                         let (quote, content_start) = if val_start + 1 < bytes.len()
                             && bytes[val_start] == b'\\'
@@ -1281,7 +1338,8 @@ fn redact_secret_assignment_line(line: &str) -> (String, usize) {
                                 while content_end < bytes.len() {
                                     if bytes[content_end] == b'\\' {
                                         if content_end + 1 < bytes.len()
-                                            && bytes[content_end + 1] == q
+                                            && (bytes[content_end + 1] == q
+                                                || matches!(bytes[content_end + 1], b'n' | b'r'))
                                         {
                                             break;
                                         }
@@ -1299,6 +1357,9 @@ fn redact_secret_assignment_line(line: &str) -> (String, usize) {
                                 while content_end < bytes.len() {
                                     if bytes[content_end] == b'\\' && content_end + 1 < bytes.len()
                                     {
+                                        if matches!(bytes[content_end + 1], b'n' | b'r') {
+                                            break;
+                                        }
                                         content_end += 2;
                                         continue;
                                     }
@@ -1499,12 +1560,49 @@ mod tests {
     }
 
     #[test]
+    fn redacts_secrets_after_json_escaped_newlines_and_tabs() {
+        let ghp_tok = ["ghp_", "1234567890abcdefghijklmnop1234"].concat();
+        let aws_id = ["AKIA", "IOSFODNN7EXAMPLE"].concat();
+        let sample = [
+            r#"{"content":"user: x\npassword: hunter2secret\ntoken=env_tok_987654321\r\napi_key:\tmy_tab_key_556677"}"#.to_string(),
+            format!(r#"{{"keys":"header:\n{ghp_tok}\n\t{aws_id}\nBearer abcdef1234567890ghijklmnop"}}"#),
+            r#"{"db":"postgres://admin:S3cr3tP4ss!@db.example.com\ncontact=ops@example.com"}"#.to_string(),
+            r#"{"win_path":"C:\\new_folder\\npassword_file"}"#.to_string(),
+        ]
+        .join("\n");
+
+        let (redacted, hits) = redact_secrets(&sample);
+        assert!(hits >= 7, "expected >= 7 redactions, got {hits}:\n{redacted}");
+        for leaked in [
+            "hunter2secret",
+            "env_tok_987654321",
+            "my_tab_key_556677",
+            ghp_tok.as_str(),
+            aws_id.as_str(),
+            "abcdef1234567890ghijklmnop",
+            "S3cr3tP4ss!",
+        ] {
+            assert!(!redacted.contains(leaked), "leaked `{leaked}` in:\n{redacted}");
+        }
+        assert!(redacted.contains(r#"\npassword: [REDACTED]\ntoken=[REDACTED]\r\napi_key:\t[REDACTED]"#));
+        assert!(redacted.contains(r#"\n[REDACTED]\n\t[REDACTED]\nBearer [REDACTED]"#));
+        assert!(redacted.contains(r#"postgres://admin:[REDACTED]@db.example.com\ncontact=ops@example.com"#));
+        assert!(redacted.contains(r#"C:\\new_folder\\npassword_file"#));
+    }
+
+    #[test]
     fn strip_wrapper_noise_keeps_text_when_xml_tags_are_unclosed() {
         let unclosed_reminder = "为什么 prompt 里会出现 <system-reminder>？帮我排查一下";
         assert_eq!(strip_wrapper_noise(unclosed_reminder), unclosed_reminder);
 
         let unclosed_req = "提问里提到了 <USER_REQUEST> 但没有闭合标签，后面的字不能丢";
         assert_eq!(strip_wrapper_noise(unclosed_req), unclosed_req);
+
+        let mention_before_block = "为什么 prompt 里有 <system-reminder>？帮我看看\n<system-reminder>injected</system-reminder>结尾";
+        assert_eq!(
+            strip_wrapper_noise(mention_before_block),
+            "为什么 prompt 里有 <system-reminder>？帮我看看\n结尾"
+        );
 
         let closed = "前文<system-reminder>隐藏内容</system-reminder>后文";
         assert_eq!(strip_wrapper_noise(closed), "前文后文");
