@@ -1465,16 +1465,17 @@ mod tests {
         let npm_tok = ["npm_", "1234567890abcdefghijklmno"].concat();
         let stripe_live = ["sk_", "live_", "51AbCdEfGhIjKlMnOpQrStUv1234"].concat();
         let stripe_test = ["sk_", "test_", "51AbCdEfGhIjKlMnOpQrStUv5678"].concat();
-        let sample = format!(concat!(
-            "{{\"apiKey\": \"my_camel_api_key_98765\", \"accessToken\": \"my_access_tok_54321\", \"clientSecret\": \"my_client_sec_11223\"}}\n",
-            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n",
-            "JWT_SECRET=super_jwt_signing_secret_999\n",
-            "NPM_TOKEN={npm_tok}\n",
-            "STRIPE_LIVE={stripe_live}\n",
-            "STRIPE_TEST={stripe_test}\n",
-            "raw tool payload: {{\\\"api_key\\\":\\\"escaped_secret_val_42\\\",\\\"clientSecret\\\":\\\"escaped_client_9999\\\"}}\n",
-            "safe counters: max_tokens=12345678, tokenCount=99999999\n",
-        ));
+        let sample = [
+            "{\"apiKey\": \"my_camel_api_key_98765\", \"accessToken\": \"my_access_tok_54321\", \"clientSecret\": \"my_client_sec_11223\"}".to_string(),
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+            "JWT_SECRET=super_jwt_signing_secret_999".to_string(),
+            format!("NPM_TOKEN={npm_tok}"),
+            format!("STRIPE_LIVE={stripe_live}"),
+            format!("STRIPE_TEST={stripe_test}"),
+            "raw tool payload: {\\\"api_key\\\":\\\"escaped_secret_val_42\\\",\\\"clientSecret\\\":\\\"escaped_client_9999\\\"}".to_string(),
+            "safe counters: max_tokens=12345678, tokenCount=99999999".to_string(),
+        ]
+        .join("\n");
 
         let (redacted, hits) = redact_secrets(&sample);
         assert!(hits >= 10, "expected >= 10 redactions, got {hits}: {redacted}");
