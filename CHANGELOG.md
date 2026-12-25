@@ -9,7 +9,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 ### Added
 
 - **Antigravity 双转录合并、FTS 兜底与产物读取**：按 `step_index` 对齐合并 `transcript_full.jsonl` 与 `transcript.jsonl`（优先保留未截断字段并补齐缺失步骤）；JSONL 缺失或为空时，只读查询 `conversation_summaries.db`（WAL 锁冲突时自动以临时副本只读查询）的 `conversations_fts` 索引还原对话，并自动纳入会话列表标注「FTS 索引恢复」；支持扫描 `brain/<id>/` 下的现成 Markdown 产物文档。
-- **提取交接上下文**：全部六种数据源在会话卡片和消息页「⋯」菜单中新增只读「提取交接上下文」弹窗，展示数据源与完整性报告（双日志合并、FTS 兜底、损坏行、截断/缺失步骤区间），支持勾选 Antigravity 产物文档、瘦身过滤噪声与重复报错、自动脱敏 API Key / Token / 私钥 / URL 密码，以及可选附带两阶段提炼提示词（`AGENTS.md` / `SKILL.md` / `HANDOFF.md`），一键复制或保存为 `.md`（新增 Web API `POST /api/export/handoff`）。
+- **提取交接上下文**：全部六种数据源在会话卡片和消息页「⋯」菜单中新增只读「提取交接上下文」弹窗，展示数据源与完整性报告（双日志合并、FTS 兜底、损坏行、截断/缺失步骤区间），支持勾选 Antigravity 产物文档、瘦身过滤噪声与重复报错、自动脱敏 API Key / Token / 私钥 / URL 密码，以及可选附带两阶段提炼提示词（`AGENTS.md` / `SKILL.md` / `HANDOFF.md`），一键复制或保存为 `.md`（新增 Web API `POST /api/export/handoff`）。自动脱敏可能有遗漏，分享前请检查。
+
+### Fixed
+
+- 批量导出会话时，如果多个会话标题的前 60 个字符相同，导出会卡死；现在会正常追加 `_2`、`_3` 区分文件名。
 
 ---
 

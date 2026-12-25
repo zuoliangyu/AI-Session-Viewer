@@ -30,6 +30,7 @@ const checks = [
   "check-tool-calls.mjs",
   "check-workspace-tools.mjs",
   "check-project-groups.mjs",
+  "check-export-filenames.mjs",
   "check-release-assets.mjs",
 ];
 
