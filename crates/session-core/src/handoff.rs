@@ -852,10 +852,24 @@ fn render_handoff_message(
 
 // ── Secret redaction (pure std, zero extra dependencies) ──
 
+const MAX_JSON_REDACT_DEPTH: usize = 6;
+
 /// Redact PEM private keys, known provider API tokens, Bearer headers,
 /// URL credentials, and common secret env/config assignments.
+///
+/// When `input` is a valid JSON object or array (such as tool arguments when
+/// `slim` is disabled, including double-encoded JSON strings in Antigravity
+/// transcripts), parses it recursively so arbitrarily nested JSON string
+/// escapes (`\\n`, `\\\"`, etc.) are decoded cleanly before redaction.
 /// Returns `(redacted_text, replacement_count)`.
 pub(crate) fn redact_secrets(input: &str) -> (String, usize) {
+    if let Some(redacted) = try_redact_json(input, 0) {
+        return redacted;
+    }
+    redact_text_secrets(input)
+}
+
+fn redact_text_secrets(input: &str) -> (String, usize) {
     let mut total = 0usize;
     let (step1, c1) = redact_pem_blocks(input);
     total += c1;
@@ -868,6 +882,78 @@ pub(crate) fn redact_secrets(input: &str) -> (String, usize) {
     let (step5, c5) = redact_secret_assignments(&step4);
     total += c5;
     (step5, total)
+}
+
+fn try_redact_json(input: &str, depth: usize) -> Option<(String, usize)> {
+    if depth >= MAX_JSON_REDACT_DEPTH {
+        return None;
+    }
+    let trimmed = input.trim();
+    let looks_structured = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if !looks_structured {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let hits = redact_json_value(&mut value, depth);
+    if hits == 0 {
+        return Some((input.to_string(), 0));
+    }
+    let serialized = if trimmed.contains('\n') {
+        serde_json::to_string_pretty(&value).ok()?
+    } else {
+        serde_json::to_string(&value).ok()?
+    };
+    let lead_len = input.len() - input.trim_start().len();
+    let trail_len = input.len() - input.trim_end().len();
+    let mut out = String::with_capacity(lead_len + serialized.len() + trail_len);
+    out.push_str(&input[..lead_len]);
+    out.push_str(&serialized);
+    out.push_str(&input[input.len() - trail_len..]);
+    Some((out, hits))
+}
+
+fn redact_json_value(value: &mut serde_json::Value, depth: usize) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut count = 0usize;
+            for (key, val) in map {
+                if is_secret_key_name(key) {
+                    if let serde_json::Value::String(s) = val {
+                        if s.len() >= 8
+                            && !is_placeholder_value(s)
+                            && !s.starts_with('$')
+                            && !s.contains(' ')
+                        {
+                            *s = "[REDACTED]".to_string();
+                            count += 1;
+                            continue;
+                        }
+                    }
+                }
+                count += redact_json_value(val, depth);
+            }
+            count
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .map(|item| redact_json_value(item, depth))
+            .sum(),
+        serde_json::Value::String(text) => {
+            if let Some((cleaned, hits)) = try_redact_json(text, depth + 1) {
+                if hits > 0 {
+                    *text = cleaned;
+                }
+                return hits;
+            }
+            let (cleaned, hits) = redact_text_secrets(text);
+            if hits > 0 {
+                *text = cleaned;
+            }
+            hits
+        }
+        _ => 0,
+    }
 }
 
 fn redact_pem_blocks(input: &str) -> (String, usize) {
@@ -1335,38 +1421,62 @@ fn redact_secret_assignment_line(line: &str) -> (String, usize) {
                         let mut content_end = content_start;
                         match quote {
                             ValueQuote::Escaped(q) => {
+                                let mut found_close = false;
+                                let mut first_escaped_break: Option<usize> = None;
                                 while content_end < bytes.len() {
                                     if bytes[content_end] == b'\\' {
                                         if content_end + 1 < bytes.len()
-                                            && (bytes[content_end + 1] == q
-                                                || matches!(bytes[content_end + 1], b'n' | b'r'))
+                                            && bytes[content_end + 1] == q
                                         {
+                                            found_close = true;
                                             break;
+                                        }
+                                        if first_escaped_break.is_none()
+                                            && content_end + 1 < bytes.len()
+                                            && matches!(bytes[content_end + 1], b'n' | b'r')
+                                        {
+                                            first_escaped_break = Some(content_end);
                                         }
                                         content_end +=
                                             if content_end + 1 < bytes.len() { 2 } else { 1 };
                                         continue;
                                     }
                                     if bytes[content_end] == q {
+                                        // Unescaped outer quote reached before matching `\"`.
                                         break;
                                     }
                                     content_end += 1;
                                 }
+                                if !found_close {
+                                    if let Some(pos) = first_escaped_break {
+                                        content_end = pos;
+                                    }
+                                }
                             }
                             ValueQuote::Plain(q) => {
+                                let mut found_close = false;
+                                let mut first_escaped_break: Option<usize> = None;
                                 while content_end < bytes.len() {
                                     if bytes[content_end] == b'\\' && content_end + 1 < bytes.len()
                                     {
-                                        if matches!(bytes[content_end + 1], b'n' | b'r') {
-                                            break;
+                                        if first_escaped_break.is_none()
+                                            && matches!(bytes[content_end + 1], b'n' | b'r')
+                                        {
+                                            first_escaped_break = Some(content_end);
                                         }
                                         content_end += 2;
                                         continue;
                                     }
                                     if bytes[content_end] == q {
+                                        found_close = true;
                                         break;
                                     }
                                     content_end += 1;
+                                }
+                                if !found_close {
+                                    if let Some(pos) = first_escaped_break {
+                                        content_end = pos;
+                                    }
                                 }
                             }
                             ValueQuote::None => {
@@ -1588,6 +1698,69 @@ mod tests {
         assert!(redacted.contains(r#"\n[REDACTED]\n\t[REDACTED]\nBearer [REDACTED]"#));
         assert!(redacted.contains(r#"postgres://admin:[REDACTED]@db.example.com\ncontact=ops@example.com"#));
         assert!(redacted.contains(r#"C:\\new_folder\\npassword_file"#));
+    }
+
+    #[test]
+    fn redacts_quoted_secrets_containing_escaped_newlines_and_nested_json_payloads() {
+        // Standalone JSON strings with `\n` inside secret values.
+        let (r1, h1) = redact_secrets(r#"{"password": "p@ss\nw0rd-very-secret"}"#);
+        assert_eq!(h1, 1);
+        assert_eq!(r1, r#"{"password":"[REDACTED]"}"#);
+
+        let (r2, h2) = redact_secrets(r#"{"password": "abcdefgh\nijklmnop"}"#);
+        assert_eq!(h2, 1);
+        assert_eq!(r2, r#"{"password":"[REDACTED]"}"#);
+
+        // Non-JSON text (prose / truncated JSON) exercises Plain and Escaped quote scanners directly.
+        let prose = [
+            r#"note: {"password": "p@ss\nw0rd-very-secret"}"#,
+            r#"note: {"password": "abcdefgh\nijklmnop"}"#,
+            r#"escaped: {\"password\":\"p@ss\nw0rd-very-secret\"}"#,
+            r#"unclosed plain: {"content":"TOKEN='unclosed_secret_123\nOTHER=hello"}"#,
+            r#"unclosed escaped: {"content":"TOKEN=\"unclosed_secret_456\nOTHER=hello"}"#,
+        ]
+        .join("\n");
+        let (redacted_prose, prose_hits) = redact_secrets(&prose);
+        assert_eq!(prose_hits, 5, "unexpected hits in:\n{redacted_prose}");
+        for leaked in [
+            "p@ss",
+            "w0rd-very-secret",
+            "abcdefgh",
+            "ijklmnop",
+            "unclosed_secret_123",
+            "unclosed_secret_456",
+        ] {
+            assert!(
+                !redacted_prose.contains(leaked),
+                "leaked `{leaked}` in:\n{redacted_prose}"
+            );
+        }
+        assert!(redacted_prose.contains(r#"note: {"password": "[REDACTED]"}"#));
+        assert!(redacted_prose.contains(r#"escaped: {\"password\":\"[REDACTED]\"}"#));
+        assert!(redacted_prose.contains(r#"TOKEN='[REDACTED]\nOTHER=hello"#));
+        assert!(redacted_prose.contains(r#"TOKEN=\"[REDACTED]\nOTHER=hello"#));
+
+        // Double-encoded JSON payload (e.g. Antigravity transcript tool args with `\\n`).
+        let ghp_tok = ["ghp_", "1234567890abcdefghijklmnop1234"].concat();
+        let inner = format!(
+            r#"{{"content":"user: x\npassword: hunter2secret\n{ghp_tok}","win_path":"C:\\new_folder\\npassword_file"}}"#
+        );
+        let outer = serde_json::json!({ "args": inner }).to_string();
+        let (redacted_nested, nested_hits) = redact_secrets(&outer);
+        assert_eq!(nested_hits, 2, "unexpected hits in:\n{redacted_nested}");
+        assert!(!redacted_nested.contains("hunter2secret"));
+        assert!(!redacted_nested.contains(&ghp_tok));
+        let parsed_outer: serde_json::Value = serde_json::from_str(&redacted_nested).unwrap();
+        let parsed_inner: serde_json::Value =
+            serde_json::from_str(parsed_outer["args"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            parsed_inner["content"].as_str(),
+            Some("user: x\npassword: [REDACTED]\n[REDACTED]")
+        );
+        assert_eq!(
+            parsed_inner["win_path"].as_str(),
+            Some(r"C:\new_folder\npassword_file")
+        );
     }
 
     #[test]
