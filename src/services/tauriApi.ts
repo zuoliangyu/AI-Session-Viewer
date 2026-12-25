@@ -25,6 +25,8 @@ import type {
   DeleteResult,
   ExportContent,
   ExportFormat,
+  HandoffRequest,
+  HandoffReport,
   ScanProgress,
   RecycledItem,
   SkillsResult,
@@ -287,6 +289,10 @@ export async function exportSession(
   content: ExportContent = "full",
 ): Promise<string> {
   return invoke<string>("export_session", { source, filePath, format, content });
+}
+
+export async function extractHandoffContext(request: HandoffRequest): Promise<HandoffReport> {
+  return invoke<HandoffReport>("extract_handoff_context", { request });
 }
 
 export async function writeExportFile(

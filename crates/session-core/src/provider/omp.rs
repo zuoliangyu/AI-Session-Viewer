@@ -440,11 +440,13 @@ fn display_messages(entries: Vec<Value>) -> Vec<DisplayMessage> {
 pub fn parse_all_messages(path: &Path) -> Result<Vec<DisplayMessage>, String> {
     let file =
         fs::File::open(path).map_err(|error| format!("Failed to open OMP session: {error}"))?;
-    let entries = BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
-        .collect();
+    let mut entries = Vec::new();
+    super::common::for_each_utf8_line(BufReader::new(file), |_, line| {
+        if let Ok(entry) = serde_json::from_str::<Value>(line) {
+            entries.push(entry);
+        }
+    })
+    .map_err(|error| format!("Failed to read OMP session: {error}"))?;
     Ok(display_messages(entries))
 }
 
@@ -456,9 +458,10 @@ pub(crate) fn parse_navigation_messages(
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut parents_by_id = HashMap::new();
     let mut messages = Vec::new();
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|error| error.to_string())?;
-        let Ok(entry) = serde_json::from_str::<Value>(&line) else { continue };
+    super::common::for_each_utf8_line(BufReader::new(file), |_, line| {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
         if let (Some(id), Some(parent)) = (
             trim_to_nonempty(entry.get("id").and_then(Value::as_str)),
             trim_to_nonempty(entry.get("parentId").and_then(Value::as_str)),
@@ -468,7 +471,8 @@ pub(crate) fn parse_navigation_messages(
         if let Some(message) = project_message_from_entry(&entry, true) {
             messages.push(NavigationMessage::from_display(&message));
         }
-    }
+    })
+    .map_err(|error| error.to_string())?;
     let visible_ids = messages.iter().filter_map(|message| message.uuid.clone()).collect();
     for message in &mut messages {
         message.parent_uuid = nearest_visible_parent(
@@ -1038,5 +1042,30 @@ mod tests {
         assert_eq!(session.project_id, "/w");
         assert_eq!(session.usage_paths.len(), 2);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn skips_invalid_utf8_lines_without_dropping_later_messages() {
+        let path = std::env::temp_dir().join(format!("asv-omp-utf8-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            b"{\"type\":\"message\",\"id\":\"m1\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}\n",
+        );
+        raw.extend_from_slice(b"\xff\xfe invalid utf8\n");
+        raw.extend_from_slice(
+            b"{\"type\":\"message\",\"id\":\"m2\",\"parentId\":\"m1\",\"message\":{\"role\":\"assistant\",\"content\":\"second\"}}\n",
+        );
+        fs::write(&path, raw).unwrap();
+
+        let messages = parse_all_messages(&path).unwrap();
+        let nav = parse_navigation_messages(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(nav.len(), 2);
+        assert!(matches!(
+            &messages[1].content[0],
+            DisplayContentBlock::Text { text } if text == "second"
+        ));
     }
 }

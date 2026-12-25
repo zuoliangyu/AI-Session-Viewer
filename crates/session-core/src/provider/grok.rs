@@ -173,22 +173,19 @@ fn display_message_from_row(row: &Value) -> Option<DisplayMessage> {
 pub fn parse_all_messages(path: &Path) -> Result<Vec<DisplayMessage>, String> {
     let file =
         fs::File::open(path).map_err(|error| format!("Failed to open Grok session: {error}"))?;
-
-    Ok(BufReader::new(file)
-        .lines()
-        .enumerate()
-        .map_while(|(index, line)| line.ok().map(|line| (index, line)))
-        .filter_map(|(index, line)| {
-            serde_json::from_str::<Value>(&line)
-                .ok()
-                .map(|row| (index, row))
-        })
-        .filter_map(|(index, row)| {
-            let mut message = display_message_from_row(&row)?;
-            message.uuid = Some(crate::fork::line_message_id(index, &row));
-            Some(message)
-        })
-        .collect())
+    let mut messages = Vec::new();
+    super::common::for_each_utf8_line(BufReader::new(file), |index, line| {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(mut message) = display_message_from_row(&row) else {
+            return;
+        };
+        message.uuid = Some(crate::fork::line_message_id(index, &row));
+        messages.push(message);
+    })
+    .map_err(|error| format!("Failed to read Grok session: {error}"))?;
+    Ok(messages)
 }
 
 pub(crate) fn parse_navigation_messages(
@@ -198,14 +195,18 @@ pub(crate) fn parse_navigation_messages(
 
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut messages = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|error| error.to_string())?;
-        let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
-        let Some(message) = display_message_from_row(&row) else { continue };
+    super::common::for_each_utf8_line(BufReader::new(file), |index, line| {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(message) = display_message_from_row(&row) else {
+            return;
+        };
         let mut message = NavigationMessage::from_display(&message);
         message.uuid = Some(crate::fork::line_message_id(index, &row));
         messages.push(message);
-    }
+    })
+    .map_err(|error| error.to_string())?;
     Ok(messages)
 }
 
@@ -572,7 +573,7 @@ pub(crate) fn transcript_usage(
                     output,
                     ..TokenCounts::default()
                 },
-                reported_cost_usd: (ticks > 0).then(|| ticks as f64 / 1e10),
+                reported_cost_usd: (ticks > 0).then_some(ticks as f64 / 1e10),
                 reported_cost_partial: turn_partial
                     || counters.get("costIsPartial").and_then(Value::as_bool).unwrap_or(false),
                 duration_ms: Some(number("apiDurationMs")).filter(|ms| *ms > 0),
@@ -779,5 +780,26 @@ mod tests {
         assert_eq!((usage[1].tokens.input, usage[1].tokens.cache_read), (16000, 4000));
         assert_eq!(usage[1].reported_cost_usd, None);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skips_invalid_utf8_lines_without_dropping_later_messages() {
+        let path = std::env::temp_dir().join(format!("asv-grok-utf8-{}.jsonl", uuid::Uuid::new_v4()));
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"type\":\"user\",\"content\":\"first\"}\n");
+        raw.extend_from_slice(b"\xff\xfe bad utf8\n");
+        raw.extend_from_slice(b"{\"type\":\"assistant\",\"content\":\"second\"}\n");
+        fs::write(&path, raw).unwrap();
+
+        let messages = parse_all_messages(&path).unwrap();
+        let nav = parse_navigation_messages(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(messages.len(), 2);
+        assert_eq!(nav.len(), 2);
+        assert!(matches!(
+            &messages[1].content[0],
+            DisplayContentBlock::Text { text } if text == "second"
+        ));
     }
 }

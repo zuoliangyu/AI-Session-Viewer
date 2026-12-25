@@ -95,17 +95,17 @@ pub fn render_session(
 // ── 会话信息 ──
 
 /// 写在导出文件开头的会话信息。
-struct SessionInfo {
-    title: String,
-    source: &'static str,
-    project: Option<String>,
-    models: Vec<String>,
-    started_at: Option<String>,
-    ended_at: Option<String>,
+pub(crate) struct SessionInfo {
+    pub(crate) title: String,
+    pub(crate) source: &'static str,
+    pub(crate) project: Option<String>,
+    pub(crate) models: Vec<String>,
+    pub(crate) started_at: Option<String>,
+    pub(crate) ended_at: Option<String>,
 }
 
 impl SessionInfo {
-    fn read(source: Source, path: &Path, messages: &[DisplayMessage]) -> Self {
+    pub(crate) fn read(source: Source, path: &Path, messages: &[DisplayMessage]) -> Self {
         let (title, project) = title_and_project(source, path);
         let title = title
             .or_else(|| crate::provider::common::first_user_prompt(messages))
@@ -202,9 +202,12 @@ fn listed_entry(source: Source, path: &Path) -> Option<SessionIndexEntry> {
         Source::Claude | Source::Codex => return None,
     };
     sessions.into_iter().find(|entry| {
-        Path::new(&entry.file_path)
-            .canonicalize()
-            .is_ok_and(|listed| listed == path)
+        let entry_path = Path::new(&entry.file_path);
+        if source == Source::Antigravity {
+            antigravity::canonicalize_session_path(entry_path).is_ok_and(|listed| listed == path)
+        } else {
+            entry_path.canonicalize().is_ok_and(|listed| listed == path)
+        }
     })
 }
 
@@ -297,7 +300,7 @@ fn select_block(
 }
 
 /// 一行说明一次工具调用做了什么：命令、文件、搜索词等。
-fn call_summary(input: &str) -> String {
+pub(crate) fn call_summary(input: &str) -> String {
     const KEYS: [&str; 14] = [
         "command", "cmd", "CommandLine", "file_path", "path", "absolute_path", "AbsolutePath",
         "TargetFile", "pattern", "query", "Query", "url", "description", "prompt",
@@ -338,13 +341,13 @@ fn call_summary(input: &str) -> String {
     single_line(input, 160)
 }
 
-fn single_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn single_line(text: &str, max_chars: usize) -> String {
     let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_ellipsis(&joined, max_chars)
 }
 
 /// 图片块的占位说明，例如「图片：image/png，12.3 KB」。
-fn image_label(media_type: Option<&str>, byte_size: Option<u64>) -> String {
+pub(crate) fn image_label(media_type: Option<&str>, byte_size: Option<u64>) -> String {
     let mut label = format!("图片：{}", media_type.unwrap_or("未知类型"));
     if let Some(size) = byte_size {
         let kb = size as f64 / 1024.0;

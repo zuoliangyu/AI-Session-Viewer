@@ -63,3 +63,16 @@ assert.doesNotMatch(
   /const cliAvailable = source === "omp" \|\|/,
   "CLI availability must come from CLI detection",
 );
+
+// Antigravity FTS-recovered sessions are read-only: never resumable, deletable, or mislabelled as IDE.
+const sourcesModule = await import(new URL("../src/utils/sources.ts", import.meta.url));
+const ftsPath = "C:\\Users\\demo\\.gemini\\antigravity\\conversation_summaries.db#conv-123";
+const cliPath = "C:\\Users\\demo\\.gemini\\antigravity-cli\\brain\\conv-123\\.system_generated\\logs\\transcript_full.jsonl";
+const idePath = "C:\\Users\\demo\\.gemini\\antigravity\\brain\\conv-123\\.system_generated\\logs\\transcript_full.jsonl";
+assert.equal(sourcesModule.isAntigravityFtsSession("antigravity", ftsPath), true);
+assert.equal(sourcesModule.isAntigravityIdeSession("antigravity", ftsPath), false);
+assert.equal(sourcesModule.sessionSupportsResume("antigravity", ftsPath), false);
+assert.equal(sourcesModule.sessionSupportsDelete("antigravity", ftsPath), false);
+assert.equal(sourcesModule.isAntigravityFtsSession("antigravity", cliPath), false);
+assert.equal(sourcesModule.sessionSupportsResume("antigravity", cliPath), true);
+assert.equal(sourcesModule.isAntigravityIdeSession("antigravity", idePath), true);

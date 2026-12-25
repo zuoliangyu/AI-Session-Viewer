@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -281,9 +281,9 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
     let mut header = Map::new();
     let mut records = Vec::new();
     let mut index_by_id: HashMap<String, usize> = HashMap::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(&line) else {
-            continue;
+    super::common::for_each_utf8_line(BufReader::new(file), |_, line| {
+        let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else {
+            return;
         };
         if let Some(Value::Object(set)) = row.get("$set") {
             let mut set = set.clone();
@@ -297,14 +297,14 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
                 }
             }
             header.extend(set);
-            continue;
+            return;
         }
         if let Some(target) = row.get("$rewindTo").and_then(Value::as_str) {
             // Drop the target and everything after it (all of it if unknown).
             let index = index_by_id.get(target).copied().unwrap_or(0);
             records.truncate(index);
             index_by_id.retain(|_, position| *position < index);
-            continue;
+            return;
         }
         if row.contains_key("type") {
             let record = Value::Object(row);
@@ -313,7 +313,8 @@ fn parse_session_file(path: &Path) -> Result<ParsedSession, String> {
         } else if row.contains_key("sessionId") {
             header.extend(row);
         }
-    }
+    })
+    .map_err(|e| format!("Failed to read Gemini session: {e}"))?;
     Ok(ParsedSession { header, records, billed })
 }
 
@@ -843,6 +844,25 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(text_message_count(&messages), 3);
         assert_eq!(extract_session_meta(&path).unwrap().id, "legacy");
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn skips_invalid_utf8_lines_without_dropping_later_messages() {
+        let path = temp_file("session-bad-utf8.jsonl", "");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"sessionId\":\"s-utf8\"}\n");
+        raw.extend_from_slice(b"{\"id\":\"u1\",\"timestamp\":\"t0\",\"type\":\"user\",\"content\":\"first\"}\n");
+        raw.extend_from_slice(b"\xff\xfe bad utf8 line\n");
+        raw.extend_from_slice(b"{\"id\":\"g1\",\"timestamp\":\"t1\",\"type\":\"gemini\",\"content\":\"second\"}\n");
+        fs::write(&path, raw).unwrap();
+
+        let messages = parse_all_messages(&path).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(
+            &messages[1].content[0],
+            DisplayContentBlock::Text { text } if text == "second"
+        ));
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap().parent().unwrap()).unwrap();
     }
 }

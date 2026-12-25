@@ -85,7 +85,8 @@ macOS 上把 `Ctrl` 换成 `⌘`。
 - Grok：读取 `summary.json` 与 `chat_history.jsonl`，自动忽略系统提示、合成提醒与空会话
 - Oh My Pi：读取默认或命名 profile 的 `sessions/` 根目录及直属项目目录中的 session JSONL；Linux/macOS 支持已初始化的 XDG 数据目录；自动忽略有同名主会话的 artifact 子目录，删除时主会话与 artifact 目录作为一个回收站条目
 - Gemini CLI：读取 `~/.gemini/tmp/<项目>/chats/session-*.jsonl`（兼容旧版 `session-*.json`，已迁移为同名 `.jsonl` 的不重复显示），项目路径取自 `.project_root` 或 `~/.gemini/projects.json`；自动隐藏注入的工作区上下文
-- Antigravity：读取 IDE 与 CLI 的 `brain/<会话ID>/.system_generated/logs/transcript_full.jsonl`；标题与工作区取自只读打开的 `conversation_summaries.db`、annotations 与 CLI 历史记录，未关联工作区的会话归入「未关联工作区」；会话卡片标注 IDE / CLI 来源
+- Antigravity：读取 IDE 与 CLI 的 `brain/<会话ID>/.system_generated/logs/transcript_full.jsonl` 并与同级 `transcript.jsonl` 按 `step_index` 对齐合并（优先采用未截断字段，补齐缺失步骤）；当 JSONL 缺失或为空时，自动只读查询 `conversation_summaries.db`（锁冲突时以临时副本只读打开，不修改原库）的 `conversations_fts` 索引还原对话并标注「FTS 索引恢复」；标题与工作区取自 `conversation_summaries.db`、annotations 与 CLI 历史记录，未关联工作区的会话归入「未关联工作区」；会话卡片标注 IDE / CLI 来源
+- **提取交接上下文**：在任意会话卡片或消息页的「⋯」菜单打开，只读检查数据源文件、双转录合并与 FTS 兜底状态、损坏行和疑似截断/缺失步骤区间；支持勾选 Antigravity `brain/<会话ID>/` 下的现成 Markdown 产物（如 `implementation_plan.md`、`task.md`、`walkthrough.md`），按需开启瘦身过滤（去除冗长工具输出、重复报错、思考草稿与外层 XML 包装）、敏感信息脱敏（自动掩码 API Key / Token / Bearer 凭据 / 私钥块 / URL 密码）及附带两阶段知识提炼提示词（供新对话拆解 `AGENTS.md`、`SKILL.md` 与 `HANDOFF.md`），支持一键复制或保存为 `.md`（Web API：`POST /api/export/handoff`）
 - **会话导出**：点击会话卡片右下角的下载图标，先选导出内容，再选 JSON / Markdown / HTML 格式；桌面端走系统保存框，Web 端浏览器下载。文件开头带标题、来源、项目、模型和起止时间。图片只写占位说明，不包含图片本身
 
   | 导出内容 | 包含 |

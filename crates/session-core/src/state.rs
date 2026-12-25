@@ -153,6 +153,9 @@ pub fn clear_message_cache_for_path(path: &Path) {
 }
 
 pub fn file_modified_key(path: &Path) -> Result<u64, String> {
+    if let Some(key) = crate::provider::antigravity::path_modified_key(path) {
+        return Ok(key);
+    }
     let modified = std::fs::metadata(path)
         .map_err(|e| format!("Failed to read metadata: {}", e))?
         .modified()
@@ -198,6 +201,9 @@ pub struct FileSignature {
 
 impl FileSignature {
     pub fn of(path: &Path) -> Option<Self> {
+        if let Some(signature) = crate::provider::antigravity::path_file_signature(path) {
+            return Some(signature);
+        }
         let metadata = std::fs::metadata(path).ok()?;
         Some(Self {
             modified_key: modified_key_of(metadata.modified().ok()?),

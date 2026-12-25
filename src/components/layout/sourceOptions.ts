@@ -13,6 +13,7 @@ export {
   sessionSupportsResume,
   sessionSupportsDelete,
   sourceDeletesPermanently,
+  isAntigravityFtsSession,
   isAntigravityIdeSession,
   sourceSupportsStats,
   type SessionSource,

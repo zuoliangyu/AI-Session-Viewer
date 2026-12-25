@@ -25,6 +25,8 @@ import type {
   DeleteResult,
   ExportContent,
   ExportFormat,
+  HandoffRequest,
+  HandoffReport,
   ScanProgress,
   RecycledItem,
   SkillsResult,
@@ -516,6 +518,10 @@ export async function exportSession(
     throw new Error(outdatedNodeMessage());
   }
   return resp.text();
+}
+
+export async function extractHandoffContext(request: HandoffRequest): Promise<HandoffReport> {
+  return apiPost<HandoffReport>("/api/export/handoff", request);
 }
 
 // Web 模式不写本地文件——导出通过浏览器 Blob 下载完成。保留此导出仅为与

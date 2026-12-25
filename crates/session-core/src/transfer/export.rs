@@ -665,6 +665,31 @@ fn plan_listed(
         let mut sessions: Vec<PlannedSession> = Vec::new();
         for session in &listed {
             let primary_path = Path::new(&session.file_path);
+            if kind == SessionSourceKind::Antigravity && antigravity::is_fts_path(primary_path) {
+                let candidates = files_of(session);
+                if candidates.is_empty() {
+                    planner.omit(OmissionReason::Unsupported, primary_path);
+                    continue;
+                }
+                let mut files = planner.files(candidates);
+                files.sort_by(|left, right| left.rel.cmp(&right.rel));
+                files.dedup_by(|left, right| left.rel == right.rel);
+                if files.is_empty() {
+                    continue;
+                }
+                let primary_rel = files
+                    .iter()
+                    .find(|file| file.rel.contains("/brain/"))
+                    .unwrap_or(&files[0])
+                    .rel
+                    .clone();
+                sessions.push(PlannedSession {
+                    id: session.session_id.clone(),
+                    primary: primary_rel,
+                    files,
+                });
+                continue;
+            }
             let Some(primary) = planner.file(primary_path) else {
                 continue;
             };
@@ -744,6 +769,37 @@ fn plan_gemini(selection: &SourceSelection, omissions: &mut Omissions) -> Result
     ))
 }
 
+fn antigravity_session_files(session: &crate::models::session::SessionIndexEntry) -> Vec<PathBuf> {
+    // brain/<id>/.system_generated/logs/transcript_full.jsonl (or FTS fallback)
+    let transcript = Path::new(&session.file_path);
+    let Some(brain_dir) = antigravity::conversation_dir_for(transcript) else {
+        return Vec::new();
+    };
+    let mut files = if brain_dir.is_dir() {
+        let mut found = walk_files(&brain_dir);
+        // Links cannot be archived; planning them reports that.
+        found.extend(
+            skipped_entries(&brain_dir)
+                .into_iter()
+                .filter(|(_, reason)| *reason == OmissionReason::Unsupported)
+                .map(|(path, _)| path),
+        );
+        found
+    } else {
+        Vec::new()
+    };
+    if let (Some(app_root), Some(id)) = (
+        brain_dir.parent().and_then(Path::parent),
+        brain_dir.file_name().and_then(|name| name.to_str()),
+    ) {
+        let annotation = app_root.join("annotations").join(format!("{id}.pbtxt"));
+        if annotation.is_file() {
+            files.push(annotation);
+        }
+    }
+    files
+}
+
 /// The whole `brain/<id>/` directory plus `annotations/<id>.pbtxt` — a
 /// backup only (see `archive::ANTIGRAVITY_IMPORT_REASON`).
 fn plan_antigravity(selection: &SourceSelection, omissions: &mut Omissions) -> Result<PlannedSource, String> {
@@ -763,31 +819,7 @@ fn plan_antigravity(selection: &SourceSelection, omissions: &mut Omissions) -> R
         omissions,
         antigravity::get_projects()?,
         antigravity::get_sessions,
-        |session| {
-            // brain/<id>/.system_generated/logs/transcript_full.jsonl
-            let transcript = Path::new(&session.file_path);
-            let Some(brain_dir) = transcript.ancestors().nth(3) else {
-                return Vec::new();
-            };
-            let mut files = walk_files(brain_dir);
-            // Links cannot be archived; planning them reports that.
-            files.extend(
-                skipped_entries(brain_dir)
-                    .into_iter()
-                    .filter(|(_, reason)| *reason == OmissionReason::Unsupported)
-                    .map(|(path, _)| path),
-            );
-            if let (Some(app_root), Some(id)) = (
-                brain_dir.parent().and_then(Path::parent),
-                brain_dir.file_name().and_then(|name| name.to_str()),
-            ) {
-                let annotation = app_root.join("annotations").join(format!("{id}.pbtxt"));
-                if annotation.is_file() {
-                    files.push(annotation);
-                }
-            }
-            files
-        },
+        antigravity_session_files,
     ))
 }
 
@@ -1230,4 +1262,92 @@ fn write_archive(
         archive_bytes: 0,
         omissions: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::session::SessionIndexEntry;
+
+    #[test]
+    fn plan_listed_exports_antigravity_fts_artifacts_and_omits_empty_fts_as_unsupported() {
+        let root = std::env::temp_dir().join(format!("asv-export-fts-{}", uuid::Uuid::new_v4()));
+        let app_root = root.join("antigravity");
+        let brain_dir = app_root.join("brain/conv-with-artifacts");
+        let ann_dir = app_root.join("annotations");
+        fs::create_dir_all(&brain_dir).unwrap();
+        fs::create_dir_all(&ann_dir).unwrap();
+        fs::write(brain_dir.join("implementation_plan.md"), "# Plan\n").unwrap();
+        fs::write(ann_dir.join("conv-with-artifacts.pbtxt"), "title:\"Test\"\n").unwrap();
+
+        let db_path = app_root.join("conversation_summaries.db");
+        let with_artifacts_path = antigravity::fts_session_path(&db_path, "conv-with-artifacts");
+        let empty_fts_path = antigravity::fts_session_path(&db_path, "conv-fts-only");
+
+        let project = ProjectEntry {
+            source: "antigravity".to_string(),
+            id: "/workspace/demo".to_string(),
+            display_path: "/workspace/demo".to_string(),
+            short_name: "demo".to_string(),
+            session_count: 2,
+            last_modified: None,
+            model_provider: None,
+            alias: None,
+            path_exists: false,
+            is_virtual: false,
+            worktree_of: None,
+            worktree_name: None,
+        };
+        let sessions = vec![
+            SessionIndexEntry {
+                source: "antigravity".to_string(),
+                session_id: "conv-with-artifacts".to_string(),
+                file_path: with_artifacts_path.to_string_lossy().into_owned(),
+                fts_recovered: true,
+                ..Default::default()
+            },
+            SessionIndexEntry {
+                source: "antigravity".to_string(),
+                session_id: "conv-fts-only".to_string(),
+                file_path: empty_fts_path.to_string_lossy().into_owned(),
+                fts_recovered: true,
+                ..Default::default()
+            },
+        ];
+
+        let selection = SourceSelection {
+            source: "antigravity".to_string(),
+            project_ids: None,
+        };
+        let mut omissions = Omissions::default();
+        let planned = plan_listed(
+            SessionSourceKind::Antigravity,
+            root.clone(),
+            &selection,
+            &mut omissions,
+            vec![project],
+            |_| Ok(sessions.clone()),
+            antigravity_session_files,
+        );
+
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(planned.projects.len(), 1);
+        assert_eq!(planned.projects[0].sessions.len(), 1);
+        let kept = &planned.projects[0].sessions[0];
+        assert_eq!(kept.id, "conv-with-artifacts");
+        assert_eq!(
+            kept.primary,
+            "antigravity/brain/conv-with-artifacts/implementation_plan.md"
+        );
+        let rels: Vec<&str> = kept.files.iter().map(|f| f.rel.as_str()).collect();
+        assert!(rels.contains(&"antigravity/brain/conv-with-artifacts/implementation_plan.md"));
+        assert!(rels.contains(&"antigravity/annotations/conv-with-artifacts.pbtxt"));
+        assert!(!rels.iter().any(|rel| rel.contains("conversation_summaries.db")));
+
+        let omission_list = omissions.into_list();
+        assert_eq!(omission_list.len(), 1);
+        assert_eq!(omission_list[0].reason, OmissionReason::Unsupported);
+        assert_eq!(omission_list[0].count, 1);
+    }
 }

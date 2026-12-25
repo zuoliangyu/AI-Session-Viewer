@@ -1,7 +1,11 @@
 use axum::extract::Query;
 use axum::http::StatusCode;
+use axum::Json;
 use serde::Deserialize;
 use session_core::export::{render_session, ExportContent, ExportFormat};
+use session_core::handoff::{
+    extract_handoff_context as core_extract_handoff_context, HandoffReport, HandoffRequest,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,4 +42,15 @@ pub async fn export_session(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(([("x-export-content", applied)], body))
+}
+
+/// 只读提取会话交接上下文预览或完整脱敏 Markdown。
+pub async fn extract_handoff_context(
+    Json(request): Json<HandoffRequest>,
+) -> Result<Json<HandoffReport>, (StatusCode, String)> {
+    let report = tokio::task::spawn_blocking(move || core_extract_handoff_context(request))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(report))
 }

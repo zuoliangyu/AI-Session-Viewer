@@ -1563,6 +1563,7 @@ fn session_entry(fm: CodexFileMeta, thread_names: &HashMap<String, String>) -> S
         archived,
         compressed,
         message_count_pending: fm.count_pending,
+        fts_recovered: false,
     }
 }
 

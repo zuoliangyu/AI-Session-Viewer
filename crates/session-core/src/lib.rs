@@ -6,6 +6,7 @@ pub mod cli_config;
 pub mod codex_app_server;
 pub mod export;
 pub mod fork;
+pub mod handoff;
 pub mod legacy_migration;
 pub mod metadata;
 pub mod model_list;

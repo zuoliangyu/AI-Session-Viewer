@@ -1,6 +1,15 @@
 use std::path::Path;
 
 use session_core::export::{render_session, ExportContent, ExportFormat};
+use session_core::handoff::{
+    extract_handoff_context as core_extract_handoff_context, HandoffReport, HandoffRequest,
+};
+
+/// 只读提取会话的交接上下文预览（`render: false`）或纯净脱敏 Markdown（`render: true`）。
+#[tauri::command(async)]
+pub fn extract_handoff_context(request: HandoffRequest) -> Result<HandoffReport, String> {
+    core_extract_handoff_context(request)
+}
 
 /// 渲染单个会话为指定格式的字符串。文件名由前端决定，这里只返回内容。
 /// `content` 为 full（默认）/ summary / conversation。
