@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::ops::Range;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -896,82 +897,202 @@ fn try_redact_json(input: &str, depth: usize) -> Option<(String, usize)> {
     if !looks_structured {
         return None;
     }
-    let mut value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-    let hits = redact_json_value(&mut value, depth);
+    // Validates the text and limits its nesting, which `JsonNode::parse` relies on.
+    serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    let root = JsonNode::parse(trimmed, &mut 0)?;
+    let mut edits = Vec::new();
+    let hits = redact_json_node(root, trimmed, depth, &mut edits);
     if hits == 0 {
         return Some((input.to_string(), 0));
     }
-    let serialized = if trimmed.contains('\n') {
-        serde_json::to_string_pretty(&value).ok()?
-    } else {
-        serde_json::to_string(&value).ok()?
-    };
+    // Only the secrets are replaced: writing the parsed value out again would
+    // sort the keys and round large numbers.
+    edits.sort_by_key(|(span, _)| span.start);
     let lead_len = input.len() - input.trim_start().len();
-    let trail_len = input.len() - input.trim_end().len();
-    let mut out = String::with_capacity(lead_len + serialized.len() + trail_len);
+    let mut out = String::with_capacity(input.len());
     out.push_str(&input[..lead_len]);
-    out.push_str(&serialized);
-    out.push_str(&input[input.len() - trail_len..]);
+    let mut copied = 0usize;
+    for (span, replacement) in edits {
+        out.push_str(&trimmed[copied..span.start]);
+        out.push_str(&replacement);
+        copied = span.end;
+    }
+    out.push_str(&trimmed[copied..]);
+    out.push_str(&input[lead_len + trimmed.len()..]);
     Some((out, hits))
 }
 
-fn redact_json_value(value: &mut serde_json::Value, depth: usize) -> usize {
-    match value {
-        serde_json::Value::Object(map) => {
+/// A replacement for a byte range of the JSON source; ranges never overlap.
+type JsonEdit = (Range<usize>, String);
+
+/// A JSON value together with its place in the source text.
+struct JsonNode {
+    span: Range<usize>,
+    kind: JsonKind,
+}
+
+enum JsonKind {
+    Object(Vec<(JsonNode, JsonNode)>),
+    Array(Vec<JsonNode>),
+    /// Decoded text; `changed` once it no longer matches the source.
+    String { text: String, changed: bool },
+    /// Number, boolean or null.
+    Scalar,
+}
+
+impl JsonNode {
+    /// Read the value at `pos`. `source` must be valid JSON.
+    fn parse(source: &str, pos: &mut usize) -> Option<Self> {
+        let bytes = source.as_bytes();
+        skip_json_whitespace(bytes, pos);
+        let start = *pos;
+        let kind = match bytes.get(start)? {
+            b'{' => {
+                *pos += 1;
+                let mut entries = Vec::new();
+                while !at_json_end(bytes, pos, b'}')? {
+                    let key = Self::parse(source, pos)?;
+                    skip_json_whitespace(bytes, pos);
+                    if bytes.get(*pos) != Some(&b':') {
+                        return None;
+                    }
+                    *pos += 1;
+                    entries.push((key, Self::parse(source, pos)?));
+                }
+                JsonKind::Object(entries)
+            }
+            b'[' => {
+                *pos += 1;
+                let mut items = Vec::new();
+                while !at_json_end(bytes, pos, b']')? {
+                    items.push(Self::parse(source, pos)?);
+                }
+                JsonKind::Array(items)
+            }
+            b'"' => {
+                *pos += 1;
+                while *bytes.get(*pos)? != b'"' {
+                    *pos += if bytes[*pos] == b'\\' { 2 } else { 1 };
+                }
+                *pos += 1;
+                JsonKind::String {
+                    text: serde_json::from_str(&source[start..*pos]).ok()?,
+                    changed: false,
+                }
+            }
+            _ => {
+                while bytes.get(*pos).is_some_and(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+                }) {
+                    *pos += 1;
+                }
+                if *pos == start {
+                    return None;
+                }
+                JsonKind::Scalar
+            }
+        };
+        Some(Self { span: start..*pos, kind })
+    }
+
+    fn text(&self) -> Option<&str> {
+        match &self.kind {
+            JsonKind::String { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+}
+
+fn skip_json_whitespace(bytes: &[u8], pos: &mut usize) {
+    while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        *pos += 1;
+    }
+}
+
+/// Move to the next element of an object or array; `true` after its `close`.
+fn at_json_end(bytes: &[u8], pos: &mut usize, close: u8) -> Option<bool> {
+    skip_json_whitespace(bytes, pos);
+    let next = *bytes.get(*pos)?;
+    if next == close || next == b',' {
+        *pos += 1;
+    }
+    Some(next == close)
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+fn redact_json_node(
+    node: JsonNode,
+    source: &str,
+    depth: usize,
+    edits: &mut Vec<JsonEdit>,
+) -> usize {
+    match node.kind {
+        JsonKind::Object(entries) => {
             let mut count = 0usize;
-            for (key, mut val) in std::mem::take(map) {
-                if is_secret_key_name(&key) && is_secret_json_scalar(&val) {
-                    val = serde_json::Value::String("[REDACTED]".to_string());
+            let mut names: HashSet<String> = entries
+                .iter()
+                .filter_map(|(key, _)| key.text().map(str::to_string))
+                .collect();
+            for (key, value) in entries {
+                let name = key.text().unwrap_or_default();
+                if is_secret_key_name(name) && is_secret_json_scalar(&value, source) {
+                    edits.push((value.span, json_string("[REDACTED]")));
                     count += 1;
                 } else {
-                    count += redact_json_value(&mut val, depth);
+                    count += redact_json_node(value, source, depth, edits);
                 }
                 // A credential can be the key itself, e.g. `{"ghp_...": "alice"}`.
-                let (safe_key, key_hits) = redact_text_secrets(&key);
+                let (safe_key, key_hits) = redact_text_secrets(name);
+                if key_hits == 0 {
+                    continue;
+                }
                 count += key_hits;
-                // Two redacted keys must not overwrite each other.
+                // Two redacted keys must not end up with the same name.
+                names.remove(name);
                 let mut unique_key = safe_key.clone();
                 let mut n = 2usize;
-                while map.contains_key(&unique_key) {
+                while !names.insert(unique_key.clone()) {
                     unique_key = format!("{safe_key}_{n}");
                     n += 1;
                 }
-                map.insert(unique_key, val);
+                edits.push((key.span, json_string(&unique_key)));
             }
             count
         }
-        serde_json::Value::Array(items) => {
-            let split_keys = redact_split_pem(items);
+        JsonKind::Array(mut items) => {
+            let split_keys = redact_split_pem(&mut items, edits);
             split_keys
                 + items
-                    .iter_mut()
-                    .map(|item| redact_json_value(item, depth))
+                    .into_iter()
+                    .map(|item| redact_json_node(item, source, depth, edits))
                     .sum::<usize>()
         }
-        serde_json::Value::String(text) => {
-            if let Some((cleaned, hits)) = try_redact_json(text, depth + 1) {
-                if hits > 0 {
-                    *text = cleaned;
-                }
-                return hits;
-            }
-            let (cleaned, hits) = redact_text_secrets(text);
-            if hits > 0 {
-                *text = cleaned;
+        JsonKind::String { text, changed } => {
+            let (cleaned, hits) =
+                try_redact_json(&text, depth + 1).unwrap_or_else(|| redact_text_secrets(&text));
+            if hits > 0 || changed {
+                edits.push((node.span, json_string(&cleaned)));
             }
             hits
         }
-        _ => 0,
+        JsonKind::Scalar => 0,
     }
 }
 
 /// Whether the value of a secret-named JSON key is worth masking.
-fn is_secret_json_scalar(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(s) => {
-            s.len() >= 8 && !is_placeholder_value(s) && !s.starts_with('$') && !s.contains(' ')
+fn is_secret_json_scalar(value: &JsonNode, source: &str) -> bool {
+    match &value.kind {
+        JsonKind::String { text, .. } => {
+            text.len() >= 8
+                && !is_placeholder_value(text)
+                && !text.starts_with('$')
+                && !text.contains(' ')
         }
-        serde_json::Value::Number(number) => number.to_string().len() >= 8,
+        // `true`, `false` and `null` are shorter than this.
+        JsonKind::Scalar => source[value.span.clone()].len() >= 8,
         _ => false,
     }
 }
@@ -996,18 +1117,15 @@ fn pem_end(text: &str) -> Option<usize> {
 
 /// Redact private keys stored as an array of lines. Without an END marker only
 /// the following base64-looking lines are treated as part of the key.
-fn redact_split_pem(items: &mut Vec<serde_json::Value>) -> usize {
+fn redact_split_pem(items: &mut Vec<JsonNode>, edits: &mut Vec<JsonEdit>) -> usize {
     let mut count = 0usize;
     let mut index = 0usize;
     while index < items.len() {
-        let Some(start) = items[index].as_str().and_then(unclosed_pem_start) else {
+        let Some(start) = items[index].text().and_then(unclosed_pem_start) else {
             index += 1;
             continue;
         };
-        let following: Vec<&str> = items[index + 1..]
-            .iter()
-            .map_while(serde_json::Value::as_str)
-            .collect();
+        let following: Vec<&str> = items[index + 1..].iter().map_while(JsonNode::text).collect();
         let closing = following
             .iter()
             .enumerate()
@@ -1029,12 +1147,25 @@ fn redact_split_pem(items: &mut Vec<serde_json::Value>) -> usize {
             }
         };
         let before = items[index]
-            .as_str()
+            .text()
             .map(|text| text[..start].to_string())
             .unwrap_or_default();
-        items[index] = serde_json::Value::String(format!("{before}[REDACTED_PRIVATE_KEY]"));
-        let tail = (!rest.trim().is_empty()).then_some(serde_json::Value::String(rest));
-        drop(items.splice(index + 1..index + 1 + consumed, tail));
+        items[index].kind = JsonKind::String {
+            text: format!("{before}[REDACTED_PRIVATE_KEY]"),
+            changed: true,
+        };
+        // Text after the END marker stays, in the entry it was in.
+        let removed = if rest.trim().is_empty() {
+            consumed
+        } else {
+            items[index + consumed].kind = JsonKind::String { text: rest, changed: true };
+            consumed - 1
+        };
+        if removed > 0 {
+            let span = items[index].span.end..items[index + removed].span.end;
+            edits.push((span, String::new()));
+            items.drain(index + 1..=index + removed);
+        }
         count += 1;
         index += 1;
     }
@@ -1790,11 +1921,11 @@ mod tests {
         // Standalone JSON strings with `\n` inside secret values.
         let (r1, h1) = redact_secrets(r#"{"password": "p@ss\nw0rd-very-secret"}"#);
         assert_eq!(h1, 1);
-        assert_eq!(r1, r#"{"password":"[REDACTED]"}"#);
+        assert_eq!(r1, r#"{"password": "[REDACTED]"}"#);
 
         let (r2, h2) = redact_secrets(r#"{"password": "abcdefgh\nijklmnop"}"#);
         assert_eq!(h2, 1);
-        assert_eq!(r2, r#"{"password":"[REDACTED]"}"#);
+        assert_eq!(r2, r#"{"password": "[REDACTED]"}"#);
 
         // Non-JSON text (prose / truncated JSON) exercises Plain and Escaped quote scanners directly.
         let prose = [
@@ -1875,6 +2006,41 @@ mod tests {
 
         let public = r#"["-----BEGIN PUBLIC KEY-----","MIIBIjANBg","-----END PUBLIC KEY-----"]"#;
         assert_eq!(redact_secrets(public), (public.to_string(), 0));
+    }
+
+    #[test]
+    fn json_redaction_changes_nothing_but_the_secrets() {
+        let nested = r#"{\"z\": 1.10, \"token\": \"nested_secret_1\", \"a\": 2}"#;
+        let source = format!(
+            r#" {{
+  "zeta": 123456789012345678901234567890,
+  "password": "abcdefgh12",
+  "caf\u00e9": [1.50, 1E5, true, null, {{}}, []],
+  "args": "{nested}",
+  "password": "zyxwvuts98",
+  "alpha": "\u4e2d\/x"
+}}
+"#
+        );
+        let (out, hits) = redact_secrets(&source);
+        assert_eq!(hits, 3);
+        let expected = source
+            .replace("nested_secret_1", "[REDACTED]")
+            .replace("abcdefgh12", "[REDACTED]")
+            .replace("zyxwvuts98", "[REDACTED]");
+        assert_eq!(out, expected);
+
+        // A masked key never takes the name of another entry.
+        let key = ["ghp_", "1234567890abcdefghijklmnop1234"].concat();
+        let (out, _) = redact_secrets(&format!(r#"{{"{key}":1,"[REDACTED]":2}}"#));
+        assert_eq!(out, r#"{"[REDACTED]_2":1,"[REDACTED]":2}"#);
+
+        // Text around a key split over several entries stays in place.
+        let (out, hits) = redact_secrets(
+            r#"[1, "pre -----BEGIN PRIVATE KEY-----", "MIIEvQIBADAN", "-----END PRIVATE KEY----- post", 2.0]"#,
+        );
+        assert_eq!(hits, 1);
+        assert_eq!(out, r#"[1, "pre [REDACTED_PRIVATE_KEY]", " post", 2.0]"#);
     }
 
     #[test]

@@ -273,12 +273,106 @@ fn db_signature(db_path: &Path) -> Option<FileSignature> {
     Some(combine_signatures(primary, wal))
 }
 
-/// Signature for Antigravity FTS fallback paths (DB + `-wal`) or dual-log
-/// transcript paths (`transcript_full.jsonl` + sibling `transcript.jsonl`).
+struct FtsSignatureCacheEntry {
+    db_sig: FileSignature,
+    /// `None` when the table could not be read at `db_sig`.
+    signatures: Option<HashMap<String, FileSignature>>,
+}
+
+fn fts_signature_cache() -> &'static Mutex<HashMap<PathBuf, FtsSignatureCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, FtsSignatureCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Signature of one conversation in `conversations_fts`. All conversations
+/// share one database, so its own signature would make every one of them look
+/// changed whenever Antigravity writes anything.
+fn fts_signature(db_path: &Path, id: &str) -> Option<FileSignature> {
+    let db_sig = db_signature(db_path)?;
+    // Held while reading: parallel searches ask for many sessions at once and
+    // must not each read the table.
+    let mut cache = fts_signature_cache().lock();
+    if cache.get(db_path).is_none_or(|entry| entry.db_sig != db_sig) {
+        let signatures = read_fts_signatures(db_path).ok();
+        cache.insert(db_path.to_path_buf(), FtsSignatureCacheEntry { db_sig, signatures });
+    }
+    match &cache.get(db_path)?.signatures {
+        Some(signatures) => signatures.get(id).copied(),
+        // Unreadable is not the same as deleted; any change counts then.
+        None => Some(db_sig),
+    }
+}
+
+/// Per conversation: `modified_key` is Antigravity's own last-modified time (0
+/// when unknown). `len` holds the size of the rows its messages are built from
+/// above 32 bits of their hash: it still grows with the conversation, notices
+/// same-size edits, and fits the signed columns signatures are stored in.
+/// Those outlive the process, so the hash must not vary between builds.
+fn read_fts_signatures(db_path: &Path) -> Result<HashMap<String, FileSignature>, String> {
+    use rusqlite::types::ValueRef;
+    use sha2::{Digest, Sha256};
+
+    let hashers = query_readonly_db(db_path, |connection| {
+        let mut hashers: HashMap<String, (Sha256, u64)> = HashMap::new();
+        if !has_table(connection, "conversations_fts")? {
+            return Ok(hashers);
+        }
+        let mut statement = connection.prepare(
+            "SELECT conversation_id, chunk_index, chunk_first_step, user_step_byte_offsets, agent_step_byte_offsets, user_body, agent_body \
+             FROM conversations_fts \
+             WHERE chunk_index IS NULL OR chunk_index >= 0 \
+             ORDER BY conversation_id ASC, chunk_index ASC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let Ok(id) = row.get::<_, String>(0) else {
+                continue;
+            };
+            let (hasher, size) = hashers.entry(id).or_default();
+            for column in 1..7usize {
+                let (kind, number, bytes): (u8, [u8; 8], &[u8]) = match row.get_ref(column)? {
+                    ValueRef::Null => (0, [0; 8], &[]),
+                    ValueRef::Integer(value) => (1, value.to_le_bytes(), &[]),
+                    ValueRef::Real(value) => (2, value.to_le_bytes(), &[]),
+                    ValueRef::Text(text) => (3, (text.len() as u64).to_le_bytes(), text),
+                    ValueRef::Blob(blob) => (4, (blob.len() as u64).to_le_bytes(), blob),
+                };
+                hasher.update([kind]);
+                hasher.update(number);
+                hasher.update(bytes);
+                *size += bytes.len() as u64;
+            }
+        }
+        Ok(hashers)
+    })?;
+
+    let summaries = cached_metadata(db_path.to_path_buf(), read_summaries_db);
+    Ok(hashers
+        .into_iter()
+        .map(|(id, (hasher, size))| {
+            let digest = hasher.finalize();
+            let hash = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+            let modified_key = summaries
+                .get(&id)
+                .and_then(|summary| summary.last_modified.as_deref())
+                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                .and_then(|time| u64::try_from(time.timestamp_millis()).ok())
+                .map_or(0, |millis| millis.saturating_mul(1_000_000));
+            let signature = FileSignature {
+                modified_key,
+                len: (size.min(i32::MAX as u64) << 32) | u64::from(hash),
+            };
+            (id, signature)
+        })
+        .collect())
+}
+
+/// Signature for Antigravity FTS fallback paths (the conversation's own rows)
+/// or dual-log transcript paths (`transcript_full.jsonl` + sibling `transcript.jsonl`).
 /// Returns `None` for non-Antigravity paths so callers keep the plain metadata fast path.
 pub(crate) fn path_file_signature(path: &Path) -> Option<FileSignature> {
-    if let Some((db_path, _)) = parse_fts_path(path) {
-        return db_signature(&db_path);
+    if let Some((db_path, id)) = parse_fts_path(path) {
+        return fts_signature(&db_path, &id);
     }
     if let Some(companion) = sibling_transcript(path) {
         let primary = raw_file_signature(path)?;
@@ -2112,6 +2206,7 @@ pub fn invalidate_sessions_cache() {
     *transcripts_cache().lock() = TranscriptSnapshot::default();
     metadata_cache().lock().clear();
     fts_batch_cache().lock().clear();
+    fts_signature_cache().lock().clear();
     crate::navigation::clear_cache();
 }
 
@@ -2516,5 +2611,75 @@ mod tests {
         assert_eq!(multi_info.message_count, 3);
         assert_eq!(multi_info.first_prompt.as_deref(), Some("hello"));
         assert!(multi_info.fts_recovered);
+    }
+
+    #[test]
+    fn fts_sessions_are_indexed_again_only_when_their_own_rows_change() {
+        let test = crate::search_index::tests::TestIndex::new();
+        let db_path = test.root.join(SUMMARIES_DB_FILE);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations_fts (
+                conversation_id TEXT, chunk_index INTEGER, chunk_first_step INTEGER,
+                user_step_byte_offsets BLOB, agent_step_byte_offsets BLOB,
+                user_body TEXT, agent_body TEXT
+             );
+             CREATE TABLE conversation_summaries (
+                conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT
+             );
+             INSERT INTO conversations_fts VALUES
+                ('conv-a', 0, 0, '[[0,0]]', '[[1,0]]', 'alpha ask', 'alpha reply'),
+                ('conv-b', 0, 0, '[[0,0]]', '[[1,0]]', 'bravo ask', 'bravo reply');
+             INSERT INTO conversation_summaries VALUES
+                ('conv-a', 'A', NULL, '2026-12-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        let a = fts_session_path(&db_path, "conv-a");
+        let b = fts_session_path(&db_path, "conv-b");
+        let sync = || test.sync(crate::sources::Source::Antigravity, &[&a, &b]).stored;
+        // File times can be too coarse to tell quick writes apart; these grow
+        // the database so that its own signature certainly differs.
+        let write = |sql: &str| {
+            let before = db_signature(&db_path);
+            conn.execute_batch(sql).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE \"pad-{}\" (x); ",
+                uuid::Uuid::new_v4()
+            ))
+            .unwrap();
+            assert_ne!(db_signature(&db_path), before);
+        };
+
+        let first = FileSignature::of(&a).unwrap();
+        assert_eq!(first.modified_key, 1_796_083_200_000_000_000);
+        assert_eq!(FileSignature::of(&b).unwrap().modified_key, 0);
+        assert!(i64::try_from(first.len).is_ok());
+        assert_eq!(sync(), 2);
+
+        // Another conversation and a metadata row.
+        write(
+            "INSERT INTO conversations_fts VALUES
+                ('conv-c', 0, 0, '[[0,0]]', '[]', 'charlie', ''),
+                ('conv-a', -1, 0, NULL, NULL, '', '');",
+        );
+        assert_eq!(FileSignature::of(&a), Some(first));
+        assert_eq!(sync(), 0);
+
+        // An edit of the same size.
+        write("UPDATE conversations_fts SET agent_body = 'bravo REPLY' WHERE conversation_id = 'conv-b';");
+        assert_eq!(FileSignature::of(&a), Some(first));
+        assert_eq!(sync(), 1);
+
+        // Growth.
+        write(
+            "INSERT INTO conversations_fts VALUES
+                ('conv-a', 1, 2, '[[2,0]]', '[]', 'one more question', '');",
+        );
+        assert!(FileSignature::of(&a).unwrap().len > first.len);
+        assert_eq!(sync(), 1);
+
+        write("DELETE FROM conversations_fts WHERE conversation_id = 'conv-b';");
+        assert!(FileSignature::of(&b).is_none());
     }
 }
