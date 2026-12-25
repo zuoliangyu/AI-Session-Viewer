@@ -747,11 +747,18 @@ struct FtsChunkRow {
     agent_body: Option<String>,
 }
 
+type FtsBatchSummaries = HashMap<String, Option<TranscriptInfo>>;
+
+struct FtsBatchResult {
+    all_ids: HashSet<String>,
+    summaries: FtsBatchSummaries,
+}
+
 struct FtsBatchCacheEntry {
     db_sig: FileSignature,
     all_ids: HashSet<String>,
     /// Computed FTS summary for each fetched conversation (`None` = empty / 0 text messages).
-    summaries: HashMap<String, Option<TranscriptInfo>>,
+    summaries: FtsBatchSummaries,
 }
 
 type FtsBatchCache = HashMap<PathBuf, FtsBatchCacheEntry>;
@@ -900,7 +907,7 @@ fn fts_chunks_to_messages(chunks: Vec<FtsChunkRow>) -> (Vec<DisplayMessage>, usi
 fn read_fts_chunks_for_ids(
     connection: &rusqlite::Connection,
     needed_ids: &HashSet<String>,
-) -> rusqlite::Result<HashMap<String, Option<TranscriptInfo>>> {
+) -> rusqlite::Result<FtsBatchSummaries> {
     if needed_ids.is_empty() || !has_table(connection, "conversations_fts")? {
         return Ok(HashMap::new());
     }
@@ -967,10 +974,13 @@ fn read_fts_chunks_for_ids(
 fn load_fts_fallback_batch(
     db_path: &Path,
     skip_ids: &HashSet<String>,
-) -> Result<(HashSet<String>, HashMap<String, Option<TranscriptInfo>>), String> {
+) -> Result<FtsBatchResult, String> {
     query_readonly_db(db_path, |connection| {
         if !has_table(connection, "conversations_fts")? {
-            return Ok((HashSet::new(), HashMap::new()));
+            return Ok(FtsBatchResult {
+                all_ids: HashSet::new(),
+                summaries: HashMap::new(),
+            });
         }
         let mut id_stmt = connection.prepare(
             "SELECT DISTINCT conversation_id FROM conversations_fts WHERE conversation_id IS NOT NULL AND conversation_id != ''",
@@ -989,7 +999,7 @@ fn load_fts_fallback_batch(
             .cloned()
             .collect();
         let summaries = read_fts_chunks_for_ids(connection, &needed_ids)?;
-        Ok((all_ids, summaries))
+        Ok(FtsBatchResult { all_ids, summaries })
     })
 }
 
@@ -1050,7 +1060,7 @@ fn load_fts_fallback_summaries_cached(
         }
     }
 
-    let Ok((all_ids, summaries)) = load_fts_fallback_batch(db_path, skip_ids) else {
+    let Ok(FtsBatchResult { all_ids, summaries }) = load_fts_fallback_batch(db_path, skip_ids) else {
         return HashMap::new();
     };
     let mut cache = fts_batch_cache().lock();
@@ -2494,7 +2504,8 @@ mod tests {
         let reloaded = load_deleted_cli_ids_from(&deleted_file);
         assert!(reloaded.contains("conv-deleted"));
 
-        let (all_ids, summaries) = load_fts_fallback_batch(&db_path, &reloaded).unwrap();
+        let FtsBatchResult { all_ids, summaries } =
+            load_fts_fallback_batch(&db_path, &reloaded).unwrap();
         assert!(all_ids.contains("conv-multi"));
         assert!(all_ids.contains("conv-deleted"));
         assert!(!summaries.contains_key("conv-deleted"));

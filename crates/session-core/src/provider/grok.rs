@@ -572,7 +572,7 @@ pub(crate) fn transcript_usage(
                     output,
                     ..TokenCounts::default()
                 },
-                reported_cost_usd: (ticks > 0).then(|| ticks as f64 / 1e10),
+                reported_cost_usd: (ticks > 0).then_some(ticks as f64 / 1e10),
                 reported_cost_partial: turn_partial
                     || counters.get("costIsPartial").and_then(Value::as_bool).unwrap_or(false),
                 duration_ms: Some(number("apiDurationMs")).filter(|ms| *ms > 0),
