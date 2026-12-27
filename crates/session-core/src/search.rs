@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use lru::LruCache;
@@ -37,8 +37,6 @@ use crate::state::FileSignature;
 const MAX_MATCHES_PER_SESSION: usize = 5;
 const CONTEXT_CHARS: usize = 50;
 const NAME_CHARS: usize = 100;
-/// Sessions searched in parallel before checking whether enough was found.
-const BATCH: usize = 64;
 
 /// Error of a search replaced by a newer one of the same client.
 pub const SEARCH_CANCELLED: &str = "搜索已被新的搜索取代";
@@ -813,34 +811,69 @@ fn search_candidate(
     results
 }
 
-/// Search candidates in order, batch by batch, until more than `max_results`
-/// were found. Whole batches are collected in candidate order, so the outcome
-/// does not depend on thread timing.
+/// Results put back into candidate order while later candidates may finish
+/// before earlier ones.
+#[derive(Default)]
+struct InOrder {
+    results: Vec<SearchResult>,
+    /// Candidates whose results are in `results`: all before this one.
+    settled: usize,
+    /// Finished candidates that wait for an earlier one.
+    waiting: BTreeMap<usize, Vec<SearchResult>>,
+}
+
+impl InOrder {
+    fn add(&mut self, index: usize, found: Vec<SearchResult>) {
+        self.waiting.insert(index, found);
+        while let Some(found) = self.waiting.remove(&self.settled) {
+            self.results.extend(found);
+            self.settled += 1;
+        }
+    }
+}
+
+/// Search candidates in order until more than `max_results` were found. Every
+/// thread takes the next candidate as soon as it is free, so one huge
+/// transcript never holds up the others. Only results without a gap before
+/// them count, so the outcome does not depend on thread timing.
+///
+/// The threads are not rayon's: a search can take seconds, and the session
+/// lists need that pool meanwhile.
 fn collect_results(
     candidates: &[Candidate],
     max_results: usize,
     ticket: &SearchTicket,
     search: impl Fn(&Candidate) -> Vec<SearchResult> + Sync,
 ) -> Result<SearchResponse, String> {
-    let mut results: Vec<SearchResult> = Vec::new();
-    for batch in candidates.chunks(BATCH) {
-        let found: Vec<Vec<SearchResult>> = batch.par_iter().map(&search).collect();
-        if ticket.is_cancelled() {
-            return Err(SEARCH_CANCELLED.to_string());
+    let next = AtomicUsize::new(0);
+    let enough = AtomicBool::new(false);
+    let collected = Mutex::new(InOrder::default());
+    let work = || {
+        while !enough.load(Ordering::Relaxed) && !ticket.is_cancelled() {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(candidate) = candidates.get(index) else {
+                return;
+            };
+            let found = search(candidate);
+            let mut collected = collected.lock();
+            collected.add(index, found);
+            if collected.results.len() > max_results {
+                enough.store(true, Ordering::Relaxed);
+            }
         }
-        results.extend(found.into_iter().flatten());
-        if results.len() > max_results {
-            results.truncate(max_results);
-            return Ok(SearchResponse {
-                results,
-                truncated: true,
-            });
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..rayon::current_num_threads().min(candidates.len()) {
+            scope.spawn(work);
         }
+    });
+    if ticket.is_cancelled() {
+        return Err(SEARCH_CANCELLED.to_string());
     }
-    Ok(SearchResponse {
-        results,
-        truncated: false,
-    })
+    let mut results = collected.into_inner().results;
+    let truncated = results.len() > max_results;
+    results.truncate(max_results);
+    Ok(SearchResponse { results, truncated })
 }
 
 pub fn global_search(
@@ -1091,6 +1124,57 @@ mod tests {
         let all = run(150);
         assert_eq!(all.results.len(), 150);
         assert!(!all.truncated);
+    }
+
+    #[test]
+    fn slow_sessions_change_neither_the_order_nor_the_limit() {
+        let dir = TempDir::new();
+        let candidates: Vec<Candidate> = (0..400)
+            .map(|index| dir.session(&format!("s{index:03}"), &["needle"], &[], index))
+            .collect();
+        let searched = AtomicUsize::new(0);
+        let run = |max_results| {
+            searched.store(0, Ordering::Relaxed);
+            collect_results(&candidates, max_results, &SearchTicket::default(), |candidate| {
+                let index = searched.fetch_add(1, Ordering::Relaxed);
+                // The newest sessions finish last.
+                std::thread::sleep(std::time::Duration::from_millis(if index < 3 { 20 } else { 1 }));
+                vec![candidate.result("user", String::new(), 1)]
+            })
+            .unwrap()
+        };
+        let limited = run(10);
+        assert!(limited.truncated);
+        let ids: Vec<&str> = limited.results.iter().map(|r| r.session_id.as_str()).collect();
+        let newest: Vec<String> = (0..10).map(|index| format!("s{index:03}")).collect();
+        assert_eq!(ids, newest);
+
+        let all = run(400);
+        assert!(!all.truncated);
+        assert_eq!(searched.load(Ordering::Relaxed), 400);
+        assert!(all.results.iter().map(|r| &r.session_id).eq(candidates.iter().map(|c| &c.session_id)));
+
+        assert!(collect_results(&[], 10, &SearchTicket::default(), |_| Vec::new())
+            .unwrap()
+            .results
+            .is_empty());
+    }
+
+    #[test]
+    fn a_search_stops_once_enough_was_found() {
+        let dir = TempDir::new();
+        let candidates: Vec<Candidate> = (0..400)
+            .map(|index| dir.session(&format!("s{index:03}"), &["needle"], &[], index))
+            .collect();
+        let searched = AtomicUsize::new(0);
+        let response = collect_results(&candidates, 5, &SearchTicket::default(), |candidate| {
+            searched.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            vec![candidate.result("user", String::new(), 1)]
+        })
+        .unwrap();
+        assert!(response.truncated);
+        assert!(searched.load(Ordering::Relaxed) < candidates.len());
     }
 
     #[test]
