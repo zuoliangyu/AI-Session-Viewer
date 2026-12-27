@@ -180,7 +180,8 @@ fn title_and_project(source: Source, path: &Path) -> (Option<String>, Option<Str
                 return (None, None);
             };
             let title = alias_of("", &meta.id)
-                .or_else(|| codex::load_thread_names().remove(&meta.id));
+                .or_else(|| codex::load_thread_names().remove(&meta.id))
+                .or_else(|| codex::first_prompt(path));
             (title, Some(meta.cwd))
         }
         Source::Grok | Source::Omp | Source::Gemini | Source::Antigravity => {

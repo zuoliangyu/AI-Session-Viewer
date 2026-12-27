@@ -1102,8 +1102,9 @@ fn project_segments(
                     match item_type.as_str() {
                         "user_message" | "hook_prompt" => {
                             let text = text_content(item.get("content"));
-                            if session.title.trim().is_empty() && !text.trim().is_empty() {
-                                session.title = truncate_bytes(&text, 120);
+                            let request = super::codex::request_text(&text);
+                            if session.title.trim().is_empty() && !request.is_empty() {
+                                session.title = truncate_bytes(request, 120);
                             }
                             let summary = if text.is_empty() {
                                 if item_type == "hook_prompt" {
@@ -1466,8 +1467,9 @@ fn project_segments(
 
             if row_type == "event_msg" && payload_type == "user_message" {
                 let text = text_content(payload.get("message").or_else(|| payload.get("content")));
-                if session.title.trim().is_empty() && !text.trim().is_empty() {
-                    session.title = truncate_bytes(&text, 120);
+                let request = super::codex::request_text(&text);
+                if session.title.trim().is_empty() && !request.is_empty() {
+                    session.title = truncate_bytes(request, 120);
                 }
                 let record = record_base(
                     row_timestamp.clone(),
@@ -1491,10 +1493,11 @@ fn project_segments(
                 let text = text_content(payload.get("content"));
                 if role == "user"
                     && session.title.trim().is_empty()
-                    && !text.trim().is_empty()
                     && !super::codex::is_injected_context(payload)
                 {
-                    session.title = truncate_bytes(&text, 120);
+                    if let Some(request) = super::codex::extract_first_prompt_text(payload) {
+                        session.title = truncate_bytes(&request, 120);
+                    }
                 }
                 if role == "assistant" && after_tool {
                     current_step = current_step.saturating_add(1).max(1);
@@ -1910,7 +1913,7 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":"test","cwd":"C:/repo","source":"cli","model":"gpt-5"}}),
             serde_json::json!({"type":"event_msg","timestamp":"2026-08-19T00:00:00Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n</environment_context>"}]}}),
-            serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# Files mentioned by the user:\n\n## a.txt: C:/a.txt\n\n## My request:\ninspect"}]}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:02Z","payload":{"type":"function_call","name":"shell","call_id":"call-1","arguments":"{\"command\":\"pwd\"}"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:03Z","payload":{"type":"function_call_output","call_id":"call-1","output":"C:/repo"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:04Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}),

@@ -64,7 +64,8 @@ use crate::state::{
 // messages are still to be counted.
 // Bumped to 11: the context Codex injects (`AGENTS.md`, environment) is no
 // longer taken for the first prompt or counted as a message.
-const DISK_CACHE_VERSION: u32 = 11;
+// Bumped to 12: the first prompt leaves out attachment and editor context.
+const DISK_CACHE_VERSION: u32 = 12;
 
 /// Sentinel prefix for project IDs synthesized from sessions with no cwd.
 /// Format: `<codex-unrooted>/YYYY-MM-DD`. The angle brackets are invalid in
@@ -926,18 +927,61 @@ pub fn ensure_rollout_is_empty(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn extract_first_prompt_text(payload: &Value) -> Option<String> {
-    let content = payload.get("content")?.as_array()?;
-    for item in content {
-        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if item_type == "input_text" || item_type == "text" {
-            let text = item.get("text").and_then(|v| v.as_str())?;
-            if !text.trim().is_empty() {
-                return Some(text.to_string());
-            }
+/// The first prompt of a rollout as the session list shows it.
+pub(crate) fn first_prompt(path: &Path) -> Option<String> {
+    scan_session_file(path, ScanDepth::Head).ok()?.first_prompt
+}
+
+/// The first text of a user message that the user wrote, for titles.
+pub(crate) fn extract_first_prompt_text(payload: &Value) -> Option<String> {
+    prompt_texts(payload).next().map(str::to_string)
+}
+
+/// What the user wrote in a message: its texts without the attachment and
+/// editor context Codex puts around them.
+fn prompt_texts(payload: &Value) -> impl Iterator<Item = &str> {
+    // Images are wrapped in text parts of their own: `<image name=… path=…>`
+    // before and `</image>` after the picture.
+    fn is_image_tag(text: &str) -> bool {
+        text == "</image>"
+            || (text == "<image>" || text.starts_with("<image "))
+                && text.find('>') == Some(text.len() - 1)
+    }
+
+    let content = payload.get("content");
+    let parts = content.and_then(Value::as_array).into_iter().flatten();
+    content
+        .and_then(Value::as_str)
+        .into_iter()
+        .chain(parts.filter_map(|part| part.get("text").and_then(Value::as_str)))
+        .filter(|text| !is_image_tag(text.trim()))
+        .map(request_text)
+        .filter(|text| !text.is_empty())
+}
+
+/// The request in a prompt that starts with context the Codex apps add, such
+/// as `# Files mentioned by the user:` or `# Context from my IDE setup:`. The
+/// request follows a heading of its own; a text without both is returned
+/// whole. Empty when only files were sent.
+pub(crate) fn request_text(text: &str) -> &str {
+    const REQUEST_HEADINGS: [&str; 2] = ["## My request:", "## My request for Codex:"];
+
+    let text = text.trim();
+    let first_line = text.lines().next().unwrap_or("").trim_end();
+    let has_context = (first_line.starts_with("# ") && first_line.ends_with(':'))
+        || first_line.starts_with("<in-app-browser-context")
+        || REQUEST_HEADINGS.contains(&first_line);
+    if !has_context {
+        return text;
+    }
+    let mut end = 0;
+    for line in text.split_inclusive('\n') {
+        end += line.len();
+        if REQUEST_HEADINGS.contains(&line.trim()) {
+            return text[end..].trim();
         }
     }
-    None
+    text
 }
 
 /// Visible text of a Codex `reasoning` item.
@@ -1668,7 +1712,7 @@ pub(crate) fn parse_all_messages_uncached(path: &Path) -> Result<Vec<DisplayMess
 pub(crate) fn parse_navigation_messages(
     path: &Path,
 ) -> Result<Vec<crate::models::message::NavigationMessage>, String> {
-    use crate::models::message::NavigationMessage;
+    use crate::models::message::{preview_texts, NavigationMessage};
 
     let mut messages = Vec::new();
     let mut turn_starts = Vec::new();
@@ -1689,7 +1733,21 @@ pub(crate) fn parse_navigation_messages(
             },
             None => {
                 let Some(message) = display_message_from_row(&row, line_index) else { return true };
-                NavigationMessage::from_display(&message)
+                let mut navigation = NavigationMessage::from_display(&message);
+                if message.role == "user" {
+                    let prompt = row.get("payload").map(|payload| preview_texts(prompt_texts(payload), 200));
+                    let has_image = message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, DisplayContentBlock::Image { .. }));
+                    // Without a request, a message with images gets the same
+                    // empty preview as any image-only prompt; for other files
+                    // their list says more than nothing.
+                    if let Some(prompt) = prompt.filter(|prompt| has_image || !prompt.is_empty()) {
+                        navigation.preview = prompt;
+                    }
+                }
+                navigation
             }
         };
         message.uuid = Some(crate::fork::line_message_id(line_index, &row));
@@ -3793,6 +3851,73 @@ mod tests {
         let ids: Vec<_> = navigation.iter().map(|message| message.uuid.clone()).collect();
         assert_eq!(ids, uuids(&full));
         clear_message_cache_for_path(&path);
+    }
+
+    #[test]
+    fn request_text_leaves_out_the_context_before_it() {
+        let files = "\n# Files mentioned by the user:\n\n## a.png: C:/a.png\nImage attachment: true\n\n";
+        assert_eq!(request_text(&format!("{files}## My request:\nFix it\n\nplease\n")), "Fix it\n\nplease");
+        assert_eq!(request_text(&format!("{files}## My request for Codex:\r\nFix it\r\n")), "Fix it");
+        assert_eq!(request_text(&format!("{files}## My request:\n\n")), "");
+        assert_eq!(request_text("## My request for Codex:\nFix it"), "Fix it");
+        assert_eq!(
+            request_text("<in-app-browser-context source=\"x\">\n# In app browser:\n</in-app-browser-context>\n\n## My request:\nFix it"),
+            "Fix it"
+        );
+        // Only the first heading ends the context.
+        assert_eq!(
+            request_text(&format!("{files}## My request:\nWhy\n## My request:\nhere?")),
+            "Why\n## My request:\nhere?"
+        );
+
+        // Nothing is cut without both the context and the heading.
+        assert_eq!(request_text(files), files.trim());
+        for whole in ["# Plan\n## My request:\nx", "Explain\n## My request:\nx", "# Steps:\nx"] {
+            assert_eq!(request_text(whole), whole);
+        }
+    }
+
+    #[test]
+    fn titles_and_question_previews_show_the_request_not_its_attachments() {
+        let home = Home::new();
+        let path = home.active("attachments");
+        let image = |texts: [&str; 2]| {
+            serde_json::json!({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": texts[0]},
+                {"type": "input_text", "text": "<image name=[Image #1] path=\"C:\\a.png\">"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                {"type": "input_text", "text": "</image>"},
+                {"type": "input_text", "text": texts[1]}
+            ]}})
+        };
+        let files = "# Files mentioned by the user:\n\n## a.png: C:/a.png\n\n## My request:\n";
+        let rows = [
+            meta_row("attachments"),
+            image([files, " "]),
+            image(["", "[Image #1] what is this?"]),
+            image([&format!("{files}and this?"), ""]),
+            text_row("user", files),
+            text_row("user", "<image> is a tag"),
+        ];
+        fs::write(&path, jsonl(&rows)).unwrap();
+
+        // The first message has no request, so the next one names the session.
+        for depth in [ScanDepth::Head, ScanDepth::Full] {
+            let scan = scan_session_file(&path, depth).unwrap();
+            assert_eq!(scan.first_prompt.as_deref(), Some("[Image #1] what is this?"));
+        }
+        let previews: Vec<_> = parse_navigation_messages(&path)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.preview)
+            .collect();
+        assert_eq!(previews[..3], ["", "[Image #1] what is this?", "and this?"]);
+        assert!(previews[3].starts_with("# Files mentioned by the user:"));
+        assert_eq!(previews[4], "<image> is a tag");
+        // The messages themselves stay complete.
+        let messages = parse_all_messages_uncached(&path).unwrap();
+        assert!(matches!(&messages[2].content[0],
+            DisplayContentBlock::Text { text } if text.starts_with("# Files mentioned")));
     }
 
     #[test]
