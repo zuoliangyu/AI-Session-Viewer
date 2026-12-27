@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
+use crate::chat_prompt::{ChatPrompt, ChatPrompts, PermissionMode};
 use crate::cli;
 use crate::cli_config::ResolvedCliCredentials;
 
@@ -157,51 +158,11 @@ pub fn validate_session_id(session_id: &str) -> Result<(), String> {
 }
 
 /// Model names are free text (relays use their own), but never an option.
-fn validate_model(model: &str) -> Result<(), String> {
+pub(crate) fn validate_model(model: &str) -> Result<(), String> {
     if model.starts_with('-') || model.chars().any(char::is_control) {
         return Err("模型名称无效".to_string());
     }
     Ok(())
-}
-
-/// Arguments for one headless Claude turn:
-/// `[--resume=<id>] -p [--model=<m>] --output-format stream-json
-///  --include-partial-messages --verbose [--dangerously-skip-permissions] -- <prompt>`.
-///
-/// Client-supplied values are validated and attached with `=`, so none of
-/// them can be read as an option of its own.
-pub fn claude_print_args(
-    prompt: &str,
-    model: &str,
-    skip_permissions: bool,
-    resume_session_id: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    if let Some(session_id) = resume_session_id {
-        validate_session_id(session_id)?;
-        args.push(format!("--resume={session_id}"));
-    }
-    args.push("-p".to_string());
-    if !model.is_empty() {
-        validate_model(model)?;
-        // Claude CLI expects full names like "claude-sonnet-4-6", not the
-        // API-style "-latest" aliases.
-        args.push(format!(
-            "--model={}",
-            model.strip_suffix("-latest").unwrap_or(model)
-        ));
-    }
-    args.extend(
-        ["--output-format", "stream-json", "--include-partial-messages", "--verbose"]
-            .map(String::from),
-    );
-    if skip_permissions {
-        args.push("--dangerously-skip-permissions".to_string());
-    }
-    // `--` ends option parsing so a prompt starting with `-` is never read as a flag.
-    args.push("--".to_string());
-    args.push(prompt.to_string());
-    Ok(args)
 }
 
 // ── Running one turn (shared by the desktop and web chat) ──
@@ -222,6 +183,68 @@ pub enum ChatEvent {
     Stdout(String),
     /// One stderr line of the Claude CLI.
     Stderr(String),
+    /// The CLI waits for the user's approval or answers.
+    Prompt(ChatPrompt),
+    /// The prompt with this id no longer waits.
+    PromptResolved(String),
+    /// Something the user should know; the turn goes on.
+    Notice(String),
+}
+
+impl ChatEvent {
+    /// The stream line both front ends receive for events that are the same
+    /// for every source; `None` for the source-specific ones.
+    pub fn common_line(&self) -> Option<String> {
+        let line = match self {
+            ChatEvent::Prompt(prompt) => serde_json::json!({ "type": "prompt", "data": prompt }),
+            ChatEvent::PromptResolved(id) => {
+                serde_json::json!({ "type": "prompt_resolved", "data": id })
+            }
+            ChatEvent::Notice(text) => serde_json::json!({ "type": "notice", "data": text }),
+            _ => return None,
+        };
+        Some(line.to_string())
+    }
+}
+
+/// One turn of an in-app chat, whichever CLI runs it.
+pub struct TurnRequest<'a> {
+    /// From `cli::normalize_chat_source`: "claude" | "codex" | "antigravity".
+    pub source: &'a str,
+    /// The Claude CLI chosen in the settings; empty to detect it.
+    pub claude_path: &'a str,
+    pub project_dir: &'a str,
+    pub prompt: &'a str,
+    /// Empty for the CLI's default.
+    pub model: &'a str,
+    pub permission_mode: PermissionMode,
+    pub resume_session_id: Option<&'a str>,
+    /// Overrides from the client; empty to use the CLI's own configuration.
+    pub api_key: &'a str,
+    pub base_url: &'a str,
+}
+
+/// Run one turn and stream it to `sink`. `Ok(false)` means it was stopped or
+/// failed after reporting why; an `Err` carries the message to show.
+pub async fn run_turn(
+    turn: TurnRequest<'_>,
+    prompts: &ChatPrompts,
+    sink: impl ChatSink,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<bool, String> {
+    if *cancel.borrow() {
+        return Ok(false);
+    }
+    if let Some(session_id) = turn.resume_session_id {
+        validate_session_id(session_id)?;
+    }
+    validate_model(turn.model)?;
+    match turn.source {
+        "claude" => crate::claude_chat::run_claude_turn(turn, prompts, sink, cancel).await,
+        "codex" => crate::codex_chat::run_codex_turn(turn, prompts, sink, cancel).await,
+        "antigravity" => crate::acp_chat::run_antigravity_turn(turn, prompts, sink, cancel).await,
+        other => Err(format!("In-app chat does not support source: {other}")),
+    }
 }
 
 /// Where a turn's events go. `send` resolves to `false` once the client is
@@ -230,97 +253,11 @@ pub trait ChatSink: Clone + Send + Sync + 'static {
     fn send(&self, event: ChatEvent) -> impl std::future::Future<Output = bool> + Send;
 }
 
-/// One headless Claude CLI turn.
-pub struct ClaudeTurn<'a> {
-    pub cli_path: &'a str,
-    pub project_dir: &'a Path,
-    pub prompt: &'a str,
-    pub model: &'a str,
-    pub skip_permissions: bool,
-    pub resume_session_id: Option<&'a str>,
-    pub credentials: &'a ResolvedCliCredentials,
-}
-
-/// Run a Claude turn: spawn the CLI with the shared arguments and
-/// environment, stream its stdout/stderr lines to `sink`, and kill its
-/// whole process tree when `cancel` fires. Returns whether it succeeded.
-pub async fn run_claude_turn(
-    turn: ClaudeTurn<'_>,
-    sink: impl ChatSink,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<bool, String> {
-    use std::process::Stdio;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
-    if *cancel.borrow() {
-        return Ok(false);
-    }
-    let mut cmd = Command::new(turn.cli_path);
-    cmd.args(claude_print_args(
-        turn.prompt,
-        turn.model,
-        turn.skip_permissions,
-        turn.resume_session_id,
-    )?);
-    apply_cli_env(&mut cmd, "claude", turn.cli_path, turn.credentials)?;
-    cmd.current_dir(turn.project_dir);
-    // No interactive terminal: a closed stdin keeps the CLI from waiting on
-    // permission prompts.
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|error| format!("Failed to spawn CLI process: {error}"))?;
-
-    fn forward<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
-        stream: Option<R>,
-        sink: impl ChatSink,
-        event: fn(String) -> ChatEvent,
-    ) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            let Some(stream) = stream else { return };
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if !sink.send(event(line)).await {
-                    break;
-                }
-            }
-        })
-    }
-    let mut stdout_task = forward(child.stdout.take(), sink.clone(), ChatEvent::Stdout);
-    let mut stderr_task = forward(child.stderr.take(), sink, ChatEvent::Stderr);
-
-    let success = tokio::select! {
-        status = child.wait() => status.map(|status| status.success()).unwrap_or(false),
-        _ = cancel.changed() => {
-            kill_process_tree(&mut child).await;
-            false
-        }
-    };
-    for task in [&mut stdout_task, &mut stderr_task] {
-        if tokio::time::timeout(std::time::Duration::from_secs(5), &mut *task)
-            .await
-            .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-    }
-    Ok(success)
-}
-
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Terminate a CLI and everything it started (it may spawn helpers).
-async fn kill_process_tree(child: &mut tokio::process::Child) {
+pub(crate) async fn kill_process_tree(child: &mut tokio::process::Child) {
     if let Some(pid) = child.id() {
         #[cfg(windows)]
         {
@@ -338,118 +275,4 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
         }
     }
     let _ = child.kill().await;
-}
-
-/// Run a Codex turn through the shared `codex app-server`: open (or resume)
-/// the thread, report its id and history, then stream notifications until
-/// the turn ends. Cancellation or a gone client interrupts the turn. A failed
-/// turn is an `Err` carrying Codex's own message; `Ok(false)` means stopped.
-pub async fn run_codex_turn(
-    credentials: &ResolvedCliCredentials,
-    project_dir: &str,
-    prompt: &str,
-    model: &str,
-    resume_thread_id: Option<&str>,
-    sink: impl ChatSink,
-    cancel: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<bool, String> {
-    if *cancel.borrow() {
-        return Ok(false);
-    }
-    if let Some(thread_id) = resume_thread_id {
-        validate_session_id(thread_id)?;
-    }
-    validate_model(model)?;
-    let server = crate::codex_app_server::CodexAppServer::global();
-    let model = (!model.is_empty()).then_some(model);
-    let opened = server
-        .open_thread(credentials, project_dir, model, resume_thread_id)
-        .await?;
-    if *cancel.borrow() {
-        return Ok(false);
-    }
-    let thread_id = opened.thread_id;
-    if !sink.send(ChatEvent::SessionId(thread_id.clone())).await {
-        return Ok(false);
-    }
-    if !opened.history_turns.is_null() && !sink.send(ChatEvent::History(opened.history_turns)).await {
-        return Ok(false);
-    }
-    let Some(mut turn) = server
-        .start_turn(credentials, &thread_id, prompt, model, Some(project_dir), cancel)
-        .await?
-    else {
-        return Ok(false);
-    };
-    if *cancel.borrow() {
-        turn.interrupt().await?;
-        return Ok(false);
-    }
-    loop {
-        let notification = tokio::select! {
-            result = turn.recv() => match result {
-                Ok(notification) => notification,
-                Err(error) => {
-                    let _ = turn.interrupt().await;
-                    return Err(error);
-                }
-            },
-            _ = cancel.changed() => {
-                turn.interrupt().await?;
-                return Ok(false);
-            }
-        };
-        let outcome = notification.turn_outcome();
-        let failure = notification.failure_message();
-        let delivered = sink
-            .send(ChatEvent::Notification {
-                method: notification.method,
-                params: notification.params,
-            })
-            .await;
-        if !delivered {
-            turn.interrupt().await?;
-            return Ok(false);
-        }
-        if let Some(success) = outcome {
-            return match failure {
-                Some(message) => Err(message),
-                None => Ok(success),
-            };
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn claude_args_end_options_before_prompt() {
-        let id = "0198c0de-1234-7abc-8def-0123456789ab";
-        let args =
-            claude_print_args("--dangerously-skip-permissions", "claude-x-latest", false, Some(id))
-                .unwrap();
-        assert_eq!(args[..2], [format!("--resume={id}"), "-p".to_string()]);
-        assert!(args.contains(&"--model=claude-x".to_string()));
-        assert!(!args[..args.len() - 1].contains(&"--dangerously-skip-permissions".to_string()));
-        assert_eq!(&args[args.len() - 2..], ["--", "--dangerously-skip-permissions"]);
-    }
-
-    #[test]
-    fn client_values_cannot_become_options() {
-        for id in [
-            "",
-            "abc",
-            "--dangerously-skip-permissions",
-            "{0198c0de-1234-7abc-8def-0123456789ab}",
-            "0198c0de12347abc8def0123456789ab",
-            "0198c0de-1234-7abc-8def-0123456789ab --debug",
-        ] {
-            assert!(claude_print_args("hi", "", false, Some(id)).is_err(), "{id}");
-        }
-        assert!(claude_print_args("hi", "--mcp-config=x", false, None).is_err());
-        assert!(claude_print_args("hi", "a\nb", false, None).is_err());
-        assert!(claude_print_args("hi", "vendor/claude-x[1m]", false, None).is_ok());
-    }
 }

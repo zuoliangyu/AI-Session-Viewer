@@ -11,6 +11,7 @@ import { ChatInput } from "./ChatInput";
 import { StreamingMessage, getLinkedToolUseIds } from "./StreamingMessage";
 import { BackToBottomButton, ChatError, StoppedNotice, StreamingIndicator } from "./LiveMessages";
 import { FolderSelector } from "./FolderSelector";
+import { PromptCards } from "./PromptCards";
 import { MessageSquarePlus } from "lucide-react";
 import type { ChatMessage } from "../../types/chat";
 import { SourceAssistantIcon } from "../common/SourceAvatar";
@@ -236,7 +237,7 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
     clearPane(paneId);
   }, [clearPane, paneId, setPaneSessionId, urlSessionId]);
   useEffect(() => {
-    // Grok / OMP / view-only sources (Gemini, Antigravity) have no CLI config to load here.
+    // Only Claude and Codex have a CLI config to load here.
     if (!sourceHasCliConfig(appSource)) return;
     if (appSource === "codex") {
       fetchCodexCliConfig();
@@ -324,6 +325,9 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
 
   const useVirtual = turns.length > VIRTUAL_THRESHOLD;
 
+  const waiting = pane.prompts.some((entry) => !entry.sending);
+  const interactiveQuestions = !pane.questionPrompted;
+
   const { detached, jumpToBottom } = useFollowBottom(scrollContainerRef, {
     active: messages.length > 0 || isStreaming,
     turnId: pane.turnId,
@@ -333,7 +337,8 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
   useReplyNotification(
     latestAssistantMessage?.id ?? null,
     t("{{v0}} 有新回复", { v0: cliLabel }),
-    latestAssistantMessage?.preview || t("点击查看最新对话")
+    latestAssistantMessage?.preview || t("点击查看最新对话"),
+    pane.prompts[pane.prompts.length - 1]?.prompt ?? null
   );
 
   const handleSubmitAnswers = useCallback(async (answers: string) => {
@@ -376,8 +381,10 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
             isStreaming={isStreaming}
             error={error}
             retryNotice={retryNotice}
+            waiting={waiting}
             scrollContainer={scrollContainerRef}
             onSubmitAnswers={handleSubmitAnswers}
+            interactiveQuestions={interactiveQuestions}
           />
         ) : (
           <div className="max-w-4xl mx-auto px-4 py-4">
@@ -389,9 +396,10 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
                 toolResultMap={toolResultMap}
                 linkedToolUseIds={linkedToolUseIds}
                 onSubmitAnswers={handleSubmitAnswers}
+                interactiveQuestions={interactiveQuestions}
               />
             ))}
-            <StreamingAndError isStreaming={isStreaming} error={error} retryNotice={retryNotice} />
+            <StreamingAndError isStreaming={isStreaming} error={error} retryNotice={retryNotice} waiting={waiting} />
             {handoffPending && (
               <p role="status" className="py-3 text-center text-xs text-muted-foreground">
                 {t("正在打开会话页…")}
@@ -399,6 +407,8 @@ export function ChatPage({ paneId = DEFAULT_CHAT_PANE_ID }: ChatPageProps) {
             )}
           </div>
         )}
+          {/* Outside the virtual rows, which drop what was typed when they scroll away. */}
+          <div className="mx-auto max-w-4xl px-4"><PromptCards paneId={paneId} /></div>
         </ExpandAllProvider>
       </ScrollArea>
       {detached && <BackToBottomButton onClick={jumpToBottom} />}
@@ -427,8 +437,10 @@ function VirtualizedTurns({
   isStreaming,
   error,
   retryNotice,
+  waiting,
   scrollContainer,
   onSubmitAnswers,
+  interactiveQuestions,
 }: {
   turns: Turn[];
   source: string;
@@ -437,8 +449,10 @@ function VirtualizedTurns({
   isStreaming: boolean;
   error: string | null;
   retryNotice: string | null;
+  waiting: boolean;
   scrollContainer: React.RefObject<HTMLDivElement | null>;
   onSubmitAnswers: (answers: string) => void;
+  interactiveQuestions: boolean;
 }) {
   useTranslation();
   // +1 for the streaming/error footer row
@@ -470,7 +484,7 @@ function VirtualizedTurns({
                   transform: `translateY(${item.start}px)`,
                 }}
               >
-                <StreamingAndError isStreaming={isStreaming} error={error} retryNotice={retryNotice} />
+                <StreamingAndError isStreaming={isStreaming} error={error} retryNotice={retryNotice} waiting={waiting} />
               </div>
             );
           }
@@ -495,6 +509,7 @@ function VirtualizedTurns({
                 toolResultMap={toolResultMap}
                 linkedToolUseIds={linkedToolUseIds}
                 onSubmitAnswers={onSubmitAnswers}
+                interactiveQuestions={interactiveQuestions}
               />
             </div>
           );
@@ -511,12 +526,14 @@ function TurnBlock({
   toolResultMap,
   linkedToolUseIds,
   onSubmitAnswers,
+  interactiveQuestions,
 }: {
   turn: Turn;
   source: string;
   toolResultMap: Map<string, { content: string; isError: boolean }>;
   linkedToolUseIds: Set<string>;
   onSubmitAnswers: (answers: string) => void;
+  interactiveQuestions: boolean;
 }) {
   useTranslation();
   return (
@@ -541,7 +558,7 @@ function TurnBlock({
               toolResultMap={toolResultMap}
               linkedToolUseIds={linkedToolUseIds}
               onSubmitAnswers={onSubmitAnswers}
-              interactiveQuestions
+              interactiveQuestions={interactiveQuestions}
             />
           </ErrorBoundary>
         ))}
@@ -556,14 +573,16 @@ function StreamingAndError({
   isStreaming,
   error,
   retryNotice,
+  waiting,
 }: {
   isStreaming: boolean;
   error: string | null;
   retryNotice: string | null;
+  waiting: boolean;
 }) {
   return (
     <>
-      {isStreaming && <StreamingIndicator retryNotice={retryNotice} />}
+      {isStreaming && <StreamingIndicator retryNotice={retryNotice} waiting={waiting} />}
       {error && <ChatError error={error} />}
     </>
   );

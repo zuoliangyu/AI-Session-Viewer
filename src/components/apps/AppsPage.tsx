@@ -4,7 +4,7 @@ import { Loader2, RefreshCcw } from "lucide-react";
 import { api } from "../../services/api";
 import type { SourceLocation } from "../../types";
 import { errorText } from "../../utils/errors";
-import { SOURCE_APP_NAMES } from "../../utils/sources";
+import { SOURCE_APP_NAMES, sourceSupportsInlineChat } from "../../utils/sources";
 import { PageHeader } from "../common/PageHeader";
 import {
   HIDDEN_SOURCES_CHANGED,
@@ -84,7 +84,7 @@ export function AppsPage() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-foreground">{SOURCE_APP_NAMES[option.id]}</span>
-                        {VIEW_ONLY_SOURCES.includes(option.id) && (
+                        {VIEW_ONLY_SOURCES.includes(option.id) && !sourceSupportsInlineChat(option.id) && (
                           <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">{t("只读")}</span>
                         )}
                       </div>

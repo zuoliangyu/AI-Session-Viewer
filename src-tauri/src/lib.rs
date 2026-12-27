@@ -84,6 +84,7 @@ pub fn run() {
             commands::chat::start_chat,
             commands::chat::continue_chat,
             commands::chat::cancel_chat,
+            commands::chat::answer_chat_prompt,
             commands::bookmarks::list_bookmarks,
             commands::bookmarks::add_bookmark,
             commands::bookmarks::remove_bookmark,

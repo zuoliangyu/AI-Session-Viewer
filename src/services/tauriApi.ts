@@ -35,7 +35,7 @@ import type {
   ThinkingRepairMode,
   ThinkingRepairReport,
 } from "../types";
-import type { CliInstallation, ModelInfo, StartChatParams, ContinueChatParams, CliConfig } from "../types/chat";
+import type { CliInstallation, ModelInfo, StartChatParams, ContinueChatParams, CliConfig, PromptAnswer } from "../types/chat";
 import type {
   ProviderSyncStatus,
   SyncResult,
@@ -513,7 +513,7 @@ export async function startChat(params: StartChatParams): Promise<string> {
     projectPath: params.projectPath,
     prompt: params.prompt,
     model: params.model,
-    skipPermissions: params.skipPermissions,
+    permissionMode: params.permissionMode,
     cliPath: params.cliPath || "",
     apiKey: params.apiKey || "",
     baseUrl: params.baseUrl || "",
@@ -527,7 +527,7 @@ export async function continueChat(params: ContinueChatParams): Promise<string> 
     projectPath: params.projectPath,
     prompt: params.prompt,
     model: params.model,
-    skipPermissions: params.skipPermissions,
+    permissionMode: params.permissionMode,
     cliPath: params.cliPath || "",
     apiKey: params.apiKey || "",
     baseUrl: params.baseUrl || "",
@@ -536,6 +536,10 @@ export async function continueChat(params: ContinueChatParams): Promise<string> 
 
 export async function cancelChat(sessionId: string): Promise<void> {
   return invoke<void>("cancel_chat", { sessionId });
+}
+
+export async function answerChatPrompt(sessionId: string, promptId: string, answer: PromptAnswer): Promise<void> {
+  return invoke<void>("answer_chat_prompt", { sessionId, promptId, answer });
 }
 
 // Bookmarks API

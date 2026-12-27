@@ -39,9 +39,25 @@ export function messageText(message: { content: ReadonlyArray<{ type: string }> 
     .join("\n").trim();
 }
 
-function asksQuestion(message: ChatMessage): boolean {
-  return message.content.some((block) => block.type === "tool_use" &&
+/** Whether the reply ends in a question only the live view can answer. One
+ *  that came as a prompt was answered, or dropped, during its turn. */
+function awaitsAnswer(pane: ChatPaneState, message: ChatMessage): boolean {
+  return !pane.questionPrompted && message.content.some((block) => block.type === "tool_use" &&
     block.name.replace(/[^a-z]/gi, "").toLowerCase().endsWith("askuserquestion"));
+}
+
+const withoutSpace = (text: string) => text.replace(/\s+/g, "");
+
+/** Whether consecutive recorded texts add up to `reply`. A stream without
+ *  message boundaries (ACP) shows several recorded messages as one. */
+function isRecordedInParts(reply: string, recorded: string[]): boolean {
+  const target = withoutSpace(reply);
+  const parts = recorded.map(withoutSpace);
+  return target !== "" && parts.some((_, start) => {
+    let joined = "";
+    for (let index = start; index < parts.length && joined.length < target.length; index++) joined += parts[index];
+    return joined === target;
+  });
 }
 
 /** Keep live content until the final reply is present in newly appended history. */
@@ -51,16 +67,18 @@ export function historyHasCompletedTurn(pane: ChatPaneState, history: ChatHistor
   const promptIndex = pane.messages.findIndex((message) => message.id === pane.turnPromptId);
   if (promptIndex < 0) return false;
   const replies = pane.messages.slice(promptIndex + 1).filter((message) => message.role === "assistant").reverse();
-  // Only the live view can answer a question, so it stays until that happened.
-  if (replies.length === 0 || asksQuestion(replies[0])) return false;
+  // The live view stays until its question is answered.
+  if (replies.length === 0 || awaitsAnswer(pane, replies[0])) return false;
   const reply = replies.find((message) => messageText(message));
   if (!reply) return false;
-  const recorded = new Set(history.messages
+  const texts = history.messages
     .filter((message, index) => history.loadedStart + index >= baselineTotal && message.role === "assistant")
-    .map(messageText));
+    .map(messageText);
+  const recorded = new Set(texts);
   if (recorded.has(messageText(reply))) return true;
   // The CLI may record every block of a message on a line of its own.
-  return reply.content.every((block) => block.type !== "text" || !block.text.trim() || recorded.has(block.text.trim()));
+  return reply.content.every((block) => block.type !== "text" || !block.text.trim() || recorded.has(block.text.trim()))
+    || isRecordedInParts(messageText(reply), texts);
 }
 
 /** Adjust a baseline to history that finished loading, or that was rewritten shorter. */
@@ -106,7 +124,7 @@ export function historyContinuedElsewhere(pane: ChatPaneState, history: ChatHist
   const replies = pane.messages.slice(promptIndex + 1).filter((message) => message.role === "assistant");
   const last = replies[replies.length - 1];
   // A finished reply is only given up for its recorded copy.
-  if (pane.completion === "success" && replies.some((message) => messageText(message)) && !asksQuestion(last)) return false;
+  if (pane.completion === "success" && replies.some((message) => messageText(message)) && !awaitsAnswer(pane, last)) return false;
   const latestPrompt = messageText(pane.messages[promptIndex]);
   let step: "prompt" | "next" | "reply" = "prompt";
   for (let index = Math.max(0, baselineTotal - history.loadedStart); index < history.messages.length; index++) {

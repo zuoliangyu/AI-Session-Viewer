@@ -13,8 +13,9 @@ async function readSource(relativePath) {
   return text.replace(/\r\n/g, "\n");
 }
 
-const [chatCli, webChat, desktopChat, cli, ompProvider, messagesPage] = await Promise.all([
+const [chatCli, claudeChat, webChat, desktopChat, cli, ompProvider, messagesPage] = await Promise.all([
   readSource("crates/session-core/src/chat_cli.rs"),
+  readSource("crates/session-core/src/claude_chat.rs"),
   readSource("crates/session-web/src/chat_ws.rs"),
   readSource("src-tauri/src/commands/chat.rs"),
   readSource("crates/session-core/src/cli.rs"),
@@ -22,34 +23,29 @@ const [chatCli, webChat, desktopChat, cli, ompProvider, messagesPage] = await Pr
   readSource("src/components/message/MessagesPage.tsx"),
 ]);
 
-// Claude print-mode arguments live in one place and end option parsing
-// before the prompt, so a prompt starting with `-` is never read as a flag.
-assert.match(
-  chatCli,
-  /args\.push\("--"\.to_string\(\)\);\s*args\.push\(prompt\.to_string\(\)\);/,
-  "Claude chat must pass `--` before the prompt",
-);
 for (const [name, source] of [["Web", webChat], ["Desktop", desktopChat]]) {
-  assert.match(source, /chat_cli::run_claude_turn\(/, `${name} chat must run Claude turns via chat_cli`);
-  assert.match(source, /chat_cli::run_codex_turn\(/, `${name} chat must run Codex turns via chat_cli`);
+  assert.match(source, /chat_cli::run_turn\(/, `${name} chat must run every source via chat_cli::run_turn`);
+  assert.match(source, /normalize_chat_source\(/, `${name} chat must reject sources without in-app chat`);
   assert.doesNotMatch(source, /Command::new\(/, `${name} chat must not spawn CLI processes itself`);
 }
-// The shared turn runner builds the Claude process from the shared args and
-// the whitelisted environment.
-const claudeTurn = chatCli.match(/pub async fn run_claude_turn[\s\S]*?\n}\n/)?.[0] ?? "";
-assert.match(claudeTurn, /claude_print_args\(/, "Claude turns must build args via claude_print_args");
+const body = (source, name) => source.match(new RegExp(`fn ${name}\\b[\\s\\S]*?\\n}\\n`))?.[0] ?? "";
+for (const source of ["claude", "codex", "antigravity"]) {
+  assert.match(body(chatCli, "run_turn"), new RegExp(`"${source}" =>`), `run_turn must handle ${source}`);
+  assert.match(body(cli, "normalize_chat_source"), new RegExp(`"${source}"`), `In-app chat must accept ${source}`);
+}
+// The prompt goes over stdin, so one starting with `-` is never read as a flag.
+const claudeArgs = body(claudeChat, "claude_args");
+assert.match(claudeArgs, /"--input-format"/, "Claude chat must read the prompt from stdin");
+assert.doesNotMatch(claudeArgs, /\bprompt\b(?!-tool)/, "Claude arguments must not contain the prompt");
+// The Claude process uses the whitelisted environment.
+const claudeTurn = body(claudeChat, "run_claude_turn");
+assert.match(claudeTurn, /claude_args\(/, "Claude turns must build args via claude_args");
 assert.match(claudeTurn, /apply_cli_env\(/, "Claude turns must use the shared CLI environment");
 assert.match(claudeTurn, /CREATE_NO_WINDOW/, "Claude turns must not open a console window on Windows");
 assert.match(chatCli, /cmd\.env_clear\(\);/, "Chat CLIs must start from a cleared, whitelisted environment");
-
-// In-app chat only drives the local Claude / Codex CLIs.
-assert.match(
-  cli,
-  /pub fn normalize_chat_source[\s\S]*?"claude" \| "codex"/,
-  "In-app chat must be limited to Claude and Codex",
-);
-for (const [name, source] of [["Web", webChat], ["Desktop", desktopChat]]) {
-  assert.match(source, /normalize_chat_source\(/, `${name} chat must reject non Claude/Codex sources`);
+// The pages show the composer only for detected CLIs.
+for (const source of ["claude", "codex", "antigravity"]) {
+  assert.match(body(cli, "discover_installations"), new RegExp(`cli_type: "${source}"`), `${source} must be detected`);
 }
 
 assert.match(
@@ -76,3 +72,9 @@ assert.equal(sourcesModule.sessionSupportsDelete("antigravity", ftsPath), false)
 assert.equal(sourcesModule.isAntigravityFtsSession("antigravity", cliPath), false);
 assert.equal(sourcesModule.sessionSupportsResume("antigravity", cliPath), true);
 assert.equal(sourcesModule.isAntigravityIdeSession("antigravity", idePath), true);
+// Of Antigravity, only CLI sessions can be continued inside the app.
+assert.equal(sourcesModule.sessionSupportsInlineChat("antigravity", cliPath), true);
+assert.equal(sourcesModule.sessionSupportsInlineChat("antigravity", idePath), false);
+assert.equal(sourcesModule.sessionSupportsInlineChat("antigravity", ftsPath), false);
+assert.equal(sourcesModule.sessionSupportsInlineChat("codex", "/any"), true);
+assert.equal(sourcesModule.sessionSupportsInlineChat("gemini", "/any"), false);

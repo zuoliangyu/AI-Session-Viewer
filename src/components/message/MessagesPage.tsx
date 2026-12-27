@@ -53,7 +53,7 @@ import { ScrollArea } from "../ScrollArea";
 import { ExpandAllProvider } from "../common/ExpandAllContext";
 import { useReplyNotification } from "../../hooks/useReplyNotification";
 import { SessionCostBadge } from "./SessionCostBadge";
-import { antigravityGeminiDir, getAssistantName, isAntigravityFtsSession, isAntigravityIdeSession, sessionSupportsResume, sourceSupportsInlineChat, sourceSupportsStats } from "../../utils/sources";
+import { antigravityGeminiDir, chatDirectoryMissing, getAssistantName, isAntigravityFtsSession, isAntigravityIdeSession, sessionSupportsInlineChat, sessionSupportsResume, sourceHasModelList, sourceSupportsInlineChat, sourceSupportsStats } from "../../utils/sources";
 import { EmptyState, ErrorState, LoadingState } from "../common/StateViews";
 import { Breadcrumbs } from "../common/PageHeader";
 import { TrajectoryView } from "./TrajectoryView";
@@ -281,8 +281,6 @@ export function MessagesPage() {
       refreshInBackground: state.refreshInBackground,
     })),
   );
-  // In-app continue only drives the local Claude / Codex CLIs.
-  const supportsInlineChat = sourceSupportsInlineChat(source);
   // Grok / Gemini / Antigravity CLI resume only via the CLI command;
   // Antigravity IDE conversations cannot be resumed from a terminal.
   const supportsResume = sessionSupportsResume(source, filePath);
@@ -501,10 +499,14 @@ export function MessagesPage() {
     "";
 
   usePaneChatStream(mainPaneId, resolvedSessionId, true);
-  const cliAvailable = supportsInlineChat && availableClis.some((cli) => cli.cliType === source);
+  const cliInstalled = availableClis.some((cli) => cli.cliType === source);
+  const cliAvailable = cliInstalled && sessionSupportsInlineChat(source, filePath) && !session?.ftsRecovered;
   // Codex refuses to fork or resume an archived thread; a compressed one is
   // fine. Without a list entry the backend decides and its error is shown.
   const archivedReason = session?.archived ? t("已归档的 Codex 会话需先执行 codex unarchive 取消归档") : null;
+  // Why the composer is disabled; other actions may still work then.
+  const chatBlockedReason = archivedReason ??
+    (chatDirectoryMissing(source, chatProjectPath, project) ? t("此会话没有可用的项目目录，无法在应用内继续对话") : null);
   const [editingSession, setEditingSession] = useState(false);
   const [repairOpen, setRepairOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
@@ -551,7 +553,8 @@ export function MessagesPage() {
   }, [messages]);
   const chatStreaming = mainPane.isStreaming;
   const hasLive = mainPane.hasMessages || chatStreaming;
-  const chatModel = mainPane.model ?? sessionModel ?? "";
+  // A recorded model name is only a valid choice where models can be listed.
+  const chatModel = mainPane.model ?? (sourceHasModelList(source) ? sessionModel : null) ?? "";
   const refreshChatHistory = useCallback(
     () => refreshInBackground(true, false, { reason: "chat-complete" }),
     [refreshInBackground],
@@ -577,7 +580,7 @@ export function MessagesPage() {
   const modelInitRef = useRef<string>("");
   useEffect(() => {
     const modelInitKey = `${source}:${filePath}`;
-    if (sessionModel && modelInitRef.current !== modelInitKey) {
+    if (sessionModel && sourceHasModelList(source) && modelInitRef.current !== modelInitKey) {
       modelInitRef.current = modelInitKey;
       setPaneModel(mainPaneId, sessionModel);
     }
@@ -1057,7 +1060,8 @@ export function MessagesPage() {
   const { unreadCount: unreadReplyCount, clear: clearUnreadReplies } = useReplyNotification(
     latestReply?.key ?? null,
     t("{{v0}} 有新回复", { v0: assistantName }),
-    latestReply?.preview || t("点击查看最新消息")
+    latestReply?.preview || t("点击查看最新消息"),
+    mainPane.prompt
   );
 
   // Drop the unread banner when the user navigates to a different session so
@@ -1281,7 +1285,7 @@ export function MessagesPage() {
             {supportsResume && USE_TAURI_TRANSPORT && <button disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={handleResume}><Play className="h-4 w-4" />{t("在终端打开")}</button>}
           </ActionMenu>
           {resolvedSessionId && cliAvailable ? (
-            <button className="toolbar-primary disabled:cursor-not-allowed disabled:opacity-60" disabled={archivedReason !== null} title={archivedReason ?? undefined} onClick={() => { setViewMode("messages"); requestAnimationFrame(() => chatInputRef.current?.focus()); }}><MessageSquare className="h-3.5 w-3.5" />{t("继续对话")}</button>
+            <button className="toolbar-primary disabled:cursor-not-allowed disabled:opacity-60" disabled={chatBlockedReason !== null} title={chatBlockedReason ?? undefined} onClick={() => { setViewMode("messages"); requestAnimationFrame(() => chatInputRef.current?.focus()); }}><MessageSquare className="h-3.5 w-3.5" />{t("继续对话")}</button>
           ) : supportsResume && resolvedSessionId ? (
             <button
               className="toolbar-primary disabled:cursor-not-allowed disabled:opacity-60"
@@ -1629,8 +1633,8 @@ export function MessagesPage() {
                 showTimestamp={showTimestamp}
                 showModel={showModel}
                 session={sessions.find((item) => item.filePath === splitPath) || null}
-                cliAvailable={cliAvailable}
-                fallbackProjectPath={project?.displayPath || ""}
+                cliAvailable={cliInstalled}
+                project={project ?? null}
                 splitDirection={splitDirection}
                 onClose={() => setSplitFilePaths((prev) => prev.filter((item) => item !== splitPath))}
               />
@@ -1652,8 +1656,8 @@ export function MessagesPage() {
               onSend={handleSendChat}
               onCancel={() => cancelPane(mainPaneId)}
               isStreaming={chatStreaming}
-              disabled={!chatProjectPath || archivedReason !== null}
-              disabledReason={archivedReason ?? undefined}
+              disabled={!chatProjectPath || chatBlockedReason !== null}
+              disabledReason={chatBlockedReason ?? undefined}
             />
           </div>
         </div>
@@ -1663,7 +1667,7 @@ export function MessagesPage() {
       {resolvedSessionId && cliAvailable && viewMode === "messages" && (
         <SelectionReplyButton
           scopeRef={containerRef}
-          disabled={chatStreaming || focus || archivedReason !== null}
+          disabled={chatStreaming || focus || chatBlockedReason !== null}
           onReply={(text) => { requestAnimationFrame(() => chatInputRef.current?.insertQuote(text)); }}
         />
       )}

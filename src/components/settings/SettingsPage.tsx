@@ -39,6 +39,8 @@ import { SearchIndexSettings } from "./SearchIndexSettings";
 import { UsageLedgerSettings } from "./UsageLedgerSettings";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
 import { shortcutLabel } from "../../utils/keyboard";
+import { INLINE_CHAT_SOURCE_IDS, SOURCE_APP_NAMES } from "../../utils/sources";
+import { PermissionModeSelect } from "../chat/PermissionModeSelect";
 
 declare const __IS_TAURI__: boolean;
 declare const __APP_VERSION__: string;
@@ -99,7 +101,7 @@ export function SettingsPage() {
           <ul className="list-disc list-inside space-y-1 text-muted-foreground">
             <li>{t("左侧窄栏是一级入口：Claude / Codex / Grok / Oh My Pi / Gemini / Antigravity，底部是工具、设置和机器；右侧面板显示当前来源的页面与项目")}</li>
             <li>{t("面板标题旁「«」收起侧栏，只剩左侧窄栏；左栏顶部「»」重新展开")}</li>
-            <li>{t("Gemini 与 Antigravity 为只读数据源：不支持应用内对话与分叉；Antigravity 只有 CLI 会话支持续聊和删除（经 agy 永久删除），IDE 会话请在 IDE 中操作；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份")}</li>
+            <li>{t("Gemini 为只读数据源，不支持应用内对话；Gemini 与 Antigravity 均不支持分叉；Antigravity 只有 CLI 会话支持应用内继续对话、终端续聊和删除（经 agy 永久删除），IDE 会话请在 IDE 中操作；会话迁移中 Gemini CLI 可完整迁移，Antigravity 仅导出备份")}</li>
             <li>{t("在「工具 → 应用」中选择侧栏显示哪些来源，并查看各来源的会话目录")}</li>
             <li>{t("项目列表点击进入对应项目的会话列表")}</li>
             <li>{t("按 {{switcher}} 快速跳转到页面、来源、项目、最近会话或设置，按 {{shortcuts}} 查看全部快捷键", { switcher: shortcutLabel("P"), shortcuts: shortcutLabel("/") })}</li>
@@ -710,8 +712,6 @@ function ChatSettingsTab() {
     useShallow((state) => ({ terminalShell: state.terminalShell, setTerminalShell: state.setTerminalShell })),
   );
   const {
-    skipPermissions,
-    setSkipPermissions,
     defaultModel,
     setDefaultModel,
     cliPath,
@@ -727,7 +727,7 @@ function ChatSettingsTab() {
     setCodexApiKeyOverride,
     setCodexBaseUrlOverride,
   } = useChatStore(
-    useShallow((state) => ({ skipPermissions: state.skipPermissions, setSkipPermissions: state.setSkipPermissions, defaultModel: state.defaultModel, setDefaultModel: state.setDefaultModel, cliPath: state.cliPath, setCliPath: state.setCliPath, availableClis: state.availableClis, detectCli: state.detectCli, claudeApiKeyOverride: state.claudeApiKeyOverride, claudeBaseUrlOverride: state.claudeBaseUrlOverride, codexApiKeyOverride: state.codexApiKeyOverride, codexBaseUrlOverride: state.codexBaseUrlOverride, setClaudeApiKeyOverride: state.setClaudeApiKeyOverride, setClaudeBaseUrlOverride: state.setClaudeBaseUrlOverride, setCodexApiKeyOverride: state.setCodexApiKeyOverride, setCodexBaseUrlOverride: state.setCodexBaseUrlOverride })),
+    useShallow((state) => ({ defaultModel: state.defaultModel, setDefaultModel: state.setDefaultModel, cliPath: state.cliPath, setCliPath: state.setCliPath, availableClis: state.availableClis, detectCli: state.detectCli, claudeApiKeyOverride: state.claudeApiKeyOverride, claudeBaseUrlOverride: state.claudeBaseUrlOverride, codexApiKeyOverride: state.codexApiKeyOverride, codexBaseUrlOverride: state.codexBaseUrlOverride, setClaudeApiKeyOverride: state.setClaudeApiKeyOverride, setClaudeBaseUrlOverride: state.setClaudeBaseUrlOverride, setCodexApiKeyOverride: state.setCodexApiKeyOverride, setCodexBaseUrlOverride: state.setCodexBaseUrlOverride })),
   );
 
   const isWindows = __IS_TAURI__ && navigator.platform.startsWith("Win");
@@ -972,21 +972,14 @@ function ChatSettingsTab() {
 
       <section>
         <h3 className="font-medium mb-2 text-foreground">{t("权限模式")}</h3>
-        <label className="flex items-center gap-2 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={skipPermissions}
-            onChange={(e) => setSkipPermissions(e.target.checked)}
-            className="rounded border-border"
-          />
-          <span className="text-xs text-foreground">
-            {t("跳过权限确认 (--dangerously-skip-permissions)")}</span>
-        </label>
-        <p className="mt-1 text-xs text-warning">
-          {skipPermissions
-            ? t("警告：CLI 将自动执行所有工具操作而不请求确认")
-            : t("CLI 会在执行文件修改等操作前请求确认")}
-        </p>
+        <div className="space-y-3">
+          {INLINE_CHAT_SOURCE_IDS.map((source) => (
+            <div key={source} role="group" aria-label={SOURCE_APP_NAMES[source]} className="flex flex-wrap items-start gap-x-3 gap-y-1">
+              <span className="w-24 shrink-0 pt-1 text-xs text-foreground">{SOURCE_APP_NAMES[source]}</span>
+              <PermissionModeSelect source={source} showDescription />
+            </div>
+          ))}
+        </div>
       </section>
     </div>
   );

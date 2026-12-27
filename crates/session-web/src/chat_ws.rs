@@ -8,38 +8,66 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch, Mutex};
 
 use session_core::chat_cli;
+use session_core::chat_prompt::{ChatPrompts, PermissionMode, PromptAnswer};
 use session_core::cli;
-use session_core::cli_config;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ChatRequest {
-    action: String,         // "start" | "continue" | "cancel"
-    source: Option<String>, // "claude" | "codex"
+    action: String,         // "start" | "continue" | "cancel" | "answer"
+    source: Option<String>, // "claude" | "codex" | "antigravity"
     project_path: Option<String>,
     prompt: Option<String>,
     model: Option<String>,
     session_id: Option<String>,
+    /// "ask" | "acceptEdits" | "full"; older clients only send
+    /// `skip_permissions`.
+    permission_mode: Option<String>,
     skip_permissions: Option<bool>,
+    /// The client can show approvals and questions.
+    supports_prompts: Option<bool>,
     cli_path: Option<String>,
     api_key: Option<String>,
     base_url: Option<String>,
+    // "answer" only
+    prompt_id: Option<String>,
+    answer: Option<PromptAnswer>,
 }
 
-/// Server-side switches for what a chat client may request. Both are off by
+impl ChatRequest {
+    fn permission_mode(&self, source: &str) -> Result<PermissionMode, String> {
+        // The old switch never had an effect on Codex; it must not start to
+        // mean full access there.
+        let skip = source == "claude" && self.skip_permissions.unwrap_or(false);
+        PermissionMode::from_request(self.permission_mode.as_deref(), skip)
+    }
+}
+
+/// Server-side switches for what a chat client may request. All are off by
 /// default so a reachable server can't be driven into running an agent without
-/// permission prompts or against an attacker-chosen API endpoint.
+/// permission prompts, approving its actions remotely, or against an
+/// attacker-chosen API endpoint.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChatPolicy {
     pub allow_skip_permissions: bool,
+    pub allow_approvals: bool,
     pub allow_client_credentials: bool,
 }
 
 impl ChatPolicy {
-    fn check(&self, skip_permissions: bool, api_key: &str, base_url: &str) -> Result<(), String> {
-        if skip_permissions && !self.allow_skip_permissions {
+    fn check(&self, mode: PermissionMode, api_key: &str, base_url: &str) -> Result<(), String> {
+        if mode == PermissionMode::Full && !self.allow_skip_permissions {
             return Err(
                 "服务器未开启跳过权限（启动时需加 --allow-skip-permissions 或 ASV_ALLOW_SKIP_PERMISSIONS=true）"
+                    .to_string(),
+            );
+        }
+        if mode == PermissionMode::AcceptEdits
+            && !self.allow_approvals
+            && !self.allow_skip_permissions
+        {
+            return Err(
+                "服务器未开启审批，不能自动接受编辑（启动时需加 --allow-approvals 或 ASV_ALLOW_APPROVALS=true）"
                     .to_string(),
             );
         }
@@ -76,10 +104,10 @@ fn canonicalize_existing_dir(path: &str) -> Result<PathBuf, String> {
 }
 
 fn allowed_project_roots(source: &str) -> Result<Vec<PathBuf>, String> {
-    let projects = if source == "codex" {
-        session_core::provider::codex::get_projects()
-    } else {
-        session_core::provider::claude::get_projects()
+    let projects = match source {
+        "codex" => session_core::provider::codex::get_projects(),
+        "antigravity" => session_core::provider::antigravity::get_projects(),
+        _ => session_core::provider::claude::get_projects(),
     }?;
     let mut roots = Vec::new();
     for project in projects {
@@ -129,9 +157,15 @@ fn resolve_project_dir(source: &str, project_path: &str) -> Result<PathBuf, Stri
     }
 }
 
+/// A running turn: how to stop it, and its open approvals and questions.
+struct ActiveTurn {
+    cancel: watch::Sender<bool>,
+    prompts: ChatPrompts,
+}
+
 async fn handle_chat_socket(mut socket: WebSocket, policy: ChatPolicy) {
     let (tx, mut rx) = mpsc::channel::<String>(100);
-    let cancellations = Arc::new(Mutex::new(HashMap::<String, watch::Sender<bool>>::new()));
+    let turns = Arc::new(Mutex::new(HashMap::<String, ActiveTurn>::new()));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -159,16 +193,29 @@ async fn handle_chat_socket(mut socket: WebSocket, policy: ChatPolicy) {
                 };
                 if request.action == "cancel" {
                     let sender = {
-                        let tasks = cancellations.lock().await;
-                        request.session_id.as_ref().and_then(|id| tasks.get(id).cloned())
+                        let turns = turns.lock().await;
+                        request.session_id.as_ref().and_then(|id| turns.get(id).map(|turn| turn.cancel.clone()))
                     };
                     if let Some(sender) = sender {
                         sender.send_replace(true);
                     }
                     continue;
                 }
+                if request.action == "answer" {
+                    let (Some(id), Some(prompt_id), Some(answer)) = (request.session_id, request.prompt_id, request.answer) else {
+                        continue;
+                    };
+                    // Only turns of this connection are known here, so nobody
+                    // else's prompts can be answered.
+                    let prompts = turns.lock().await.get(&id).map(|turn| turn.prompts.clone());
+                    if let Some(Err(error)) = prompts.map(|prompts| prompts.answer(&prompt_id, answer)) {
+                        let notice = chat_cli::ChatEvent::Notice(error);
+                        if tx.try_send(socket_message(&id, notice)).is_err() { break; }
+                    }
+                    continue;
+                }
                 let routing_id = request.session_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let duplicate = cancellations.lock().await.contains_key(&routing_id);
+                let duplicate = turns.lock().await.contains_key(&routing_id);
                 let validation = (|| {
                     if !matches!(request.action.as_str(), "start" | "continue") {
                         return Err(format!("Unknown action: {}", request.action));
@@ -177,43 +224,39 @@ async fn handle_chat_socket(mut socket: WebSocket, policy: ChatPolicy) {
                         return Err("Chat session already has an active task".to_string());
                     }
                     let source = cli::normalize_chat_source(request.source.as_deref().unwrap_or("claude"))?;
-                    policy.check(request.skip_permissions.unwrap_or(false), request.api_key.as_deref().unwrap_or(""), request.base_url.as_deref().unwrap_or(""))?;
-                    Ok(source.to_string())
+                    let mode = request.permission_mode(source)?;
+                    policy.check(mode, request.api_key.as_deref().unwrap_or(""), request.base_url.as_deref().unwrap_or(""))?;
+                    Ok((source, mode))
                 })();
-                let source = match validation {
-                    Ok(source) => source,
+                let (source, mode) = match validation {
+                    Ok(valid) => valid,
                     Err(error) => {
                         if tx.try_send(chat_error(Some(&routing_id), error)).is_err() { break; }
                         continue;
                     }
                 };
+                let supports_prompts = request.supports_prompts.unwrap_or(false);
+                let prompts = ChatPrompts::new(policy.allow_approvals && supports_prompts);
                 let (cancel_tx, mut cancel_rx) = watch::channel(false);
-                cancellations.lock().await.insert(routing_id.clone(), cancel_tx);
-                let cancellations = cancellations.clone();
+                turns.lock().await.insert(routing_id.clone(), ActiveTurn { cancel: cancel_tx, prompts: prompts.clone() });
+                let turns = turns.clone();
                 let tx = tx.clone();
                 tasks.spawn(async move {
-                    let project_path = request.project_path.unwrap_or_default();
-                    let prompt = request.prompt.unwrap_or_default();
-                    let model = request.model.unwrap_or_default();
-                    let api_key = request.api_key.unwrap_or_default();
-                    let base_url = request.base_url.unwrap_or_default();
-                    let resume_id = (request.action == "continue").then_some(routing_id.clone());
-                    let outcome = if source == "codex" {
-                        run_codex_chat_via_app_server(&routing_id, &project_path, &prompt, &model,
-                            resume_id.as_deref(), &api_key, &base_url, &tx, &mut cancel_rx).await
-                    } else {
+                    // Codex and Antigravity report their id once the session is open.
+                    if source == "claude" {
                         let acknowledgement = serde_json::json!({ "type": "session_id", "data": routing_id, "sessionId": routing_id }).to_string();
                         if tx.send(acknowledgement).await.is_err() { return routing_id; }
-                        run_cli_process(&source, &project_path, &prompt, &model,
-                            request.skip_permissions.unwrap_or(false), resume_id.as_deref(),
-                            request.cli_path.as_deref().unwrap_or(""), &api_key, &base_url,
-                            routing_id.clone(), tx.clone(), &mut cancel_rx).await
-                    };
-                    let success = match outcome {
+                    }
+                    let sink = SocketSink { tx: tx.clone(), routing_id: routing_id.clone() };
+                    if supports_prompts && !policy.allow_approvals && mode != PermissionMode::Full {
+                        let notice = "服务器未开启审批，需要确认的操作会被自动拒绝（启动时加 --allow-approvals 可开启）";
+                        chat_cli::ChatSink::send(&sink, chat_cli::ChatEvent::Notice(notice.to_string())).await;
+                    }
+                    let success = match run_web_turn(source, &request, mode, &routing_id, &prompts, sink, &mut cancel_rx).await {
                         Ok(success) => success,
                         Err(error) => { let _ = tx.send(chat_error(Some(&routing_id), error)).await; false }
                     };
-                    cancellations.lock().await.remove(&routing_id);
+                    turns.lock().await.remove(&routing_id);
                     let _ = tx.send(serde_json::json!({ "type": "complete", "success": success, "sessionId": routing_id }).to_string()).await;
                     routing_id
                 });
@@ -224,7 +267,7 @@ async fn handle_chat_socket(mut socket: WebSocket, policy: ChatPolicy) {
     // then cancel and join every task so no CLI or turn is left detached.
     drop(rx);
     drop(tx);
-    let senders: Vec<_> = cancellations.lock().await.values().cloned().collect();
+    let senders: Vec<_> = turns.lock().await.values().map(|turn| turn.cancel.clone()).collect();
     cancel_connection_tasks(&senders, &mut tasks).await;
 }
 
@@ -252,102 +295,74 @@ struct SocketSink {
 
 impl chat_cli::ChatSink for SocketSink {
     fn send(&self, event: chat_cli::ChatEvent) -> impl std::future::Future<Output = bool> + Send {
-        use chat_cli::ChatEvent;
-        let id = &self.routing_id;
-        let message = match event {
-            ChatEvent::SessionId(thread_id) => {
-                serde_json::json!({ "type": "session_id", "data": thread_id, "sessionId": id })
-            }
-            ChatEvent::History(turns) => {
-                serde_json::json!({ "type": "history", "data": turns, "sessionId": id })
-            }
-            ChatEvent::Notification { method, params } => serde_json::json!({
-                "type": "output",
-                "data": serde_json::json!({ "type": "notification", "method": method, "params": params }).to_string(),
-                "sessionId": id,
-            }),
-            ChatEvent::Stdout(line) => serde_json::json!({ "type": "output", "data": line, "sessionId": id }),
-            ChatEvent::Stderr(line) => serde_json::json!({ "type": "error", "data": line, "sessionId": id }),
-        }
-        .to_string();
+        let message = socket_message(&self.routing_id, event);
         let tx = self.tx.clone();
         async move { tx.send(message).await.is_ok() }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_cli_process(
-    source: &str,
-    project_path: &str,
-    prompt: &str,
-    model: &str,
-    skip_permissions: bool,
-    resume_session_id: Option<&str>,
-    custom_cli_path: &str,
-    api_key_override: &str,
-    base_url_override: &str,
-    routing_id: String,
-    tx: mpsc::Sender<String>,
-    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
-) -> Result<bool, String> {
-    if *cancel_rx.borrow() {
-        return Ok(false);
+/// The frame a turn's event is sent as, tagged with its routing id.
+fn socket_message(id: &str, event: chat_cli::ChatEvent) -> String {
+    use chat_cli::ChatEvent;
+    let common = event.common_line();
+    match event {
+        ChatEvent::SessionId(session_id) => {
+            serde_json::json!({ "type": "session_id", "data": session_id, "sessionId": id })
+        }
+        ChatEvent::History(turns) => {
+            serde_json::json!({ "type": "history", "data": turns, "sessionId": id })
+        }
+        ChatEvent::Notification { method, params } => serde_json::json!({
+            "type": "output",
+            "data": serde_json::json!({ "type": "notification", "method": method, "params": params }).to_string(),
+            "sessionId": id,
+        }),
+        ChatEvent::Stdout(line) => serde_json::json!({ "type": "output", "data": line, "sessionId": id }),
+        ChatEvent::Stderr(line) => serde_json::json!({ "type": "error", "data": line, "sessionId": id }),
+        ChatEvent::Prompt(_) | ChatEvent::PromptResolved(_) | ChatEvent::Notice(_) => {
+            serde_json::json!({ "type": "output", "data": common, "sessionId": id })
+        }
     }
-    let source = cli::normalize_chat_source(source)?;
-    if source == "codex" {
-        return Err("Codex chat must go through run_codex_chat_via_app_server".to_string());
-    }
-    let project_dir = resolve_project_dir(source, project_path)?;
-    if !custom_cli_path.trim().is_empty() {
-        tracing::warn!("Ignoring client-supplied cli_path for web chat");
-    }
-    let cli_path = cli::find_cli(source)?;
-    let credentials =
-        cli_config::resolve_credentials(source, Some(api_key_override), Some(base_url_override))?;
-    chat_cli::run_claude_turn(
-        chat_cli::ClaudeTurn {
-            cli_path: &cli_path,
-            project_dir: &project_dir,
-            prompt,
-            model,
-            skip_permissions,
-            resume_session_id,
-            credentials: &credentials,
-        },
-        SocketSink { tx, routing_id },
-        cancel_rx,
-    )
-    .await
+    .to_string()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_codex_chat_via_app_server(
+async fn run_web_turn(
+    source: &str,
+    request: &ChatRequest,
+    permission_mode: PermissionMode,
     routing_id: &str,
-    project_path: &str,
-    prompt: &str,
-    model: &str,
-    resume_session_id: Option<&str>,
-    api_key_override: &str,
-    base_url_override: &str,
-    tx: &mpsc::Sender<String>,
+    prompts: &ChatPrompts,
+    sink: SocketSink,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<bool, String> {
     if *cancel_rx.borrow() {
         return Ok(false);
     }
-    let project_dir = resolve_project_dir("codex", project_path)?;
-    let credentials =
-        cli_config::resolve_credentials("codex", Some(api_key_override), Some(base_url_override))?;
-    chat_cli::run_codex_turn(
-        &credentials,
+    fn text(value: &Option<String>) -> &str {
+        value.as_deref().unwrap_or("")
+    }
+    if !text(&request.cli_path).trim().is_empty() {
+        tracing::warn!("Ignoring client-supplied cli_path for web chat");
+    }
+    let project_dir = resolve_project_dir(source, text(&request.project_path))?;
+    // CLIs do not take the verbatim `\\?\` form `canonicalize` returns on Windows.
+    let project_dir = session_core::provider_sync::global_state::normalize_path_string(
         &project_dir.to_string_lossy(),
-        prompt,
-        model,
-        resume_session_id,
-        SocketSink {
-            tx: tx.clone(),
-            routing_id: routing_id.to_string(),
+    );
+    chat_cli::run_turn(
+        chat_cli::TurnRequest {
+            source,
+            claude_path: "",
+            project_dir: &project_dir,
+            prompt: text(&request.prompt),
+            model: text(&request.model),
+            permission_mode,
+            resume_session_id: (request.action == "continue").then_some(routing_id),
+            api_key: text(&request.api_key),
+            base_url: text(&request.base_url),
         },
+        prompts,
+        sink,
         cancel_rx,
     )
     .await
@@ -356,6 +371,33 @@ async fn run_codex_chat_via_app_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_modes_need_their_server_switch() {
+        let closed = ChatPolicy::default();
+        assert!(closed.check(PermissionMode::Ask, "", "").is_ok());
+        assert!(closed.check(PermissionMode::AcceptEdits, "", "").is_err());
+        assert!(closed.check(PermissionMode::Full, "", "").is_err());
+        let approvals = ChatPolicy {
+            allow_approvals: true,
+            ..ChatPolicy::default()
+        };
+        assert!(approvals.check(PermissionMode::AcceptEdits, "", "").is_ok());
+        assert!(approvals.check(PermissionMode::Full, "", "").is_err());
+    }
+
+    #[test]
+    fn the_old_switch_only_means_full_access_for_claude() {
+        let request: ChatRequest =
+            serde_json::from_str(r#"{"action":"start","skipPermissions":true}"#).unwrap();
+        assert_eq!(request.permission_mode("claude"), Ok(PermissionMode::Full));
+        assert_eq!(request.permission_mode("codex"), Ok(PermissionMode::Ask));
+        let request: ChatRequest = serde_json::from_str(
+            r#"{"action":"start","skipPermissions":true,"permissionMode":"ask"}"#,
+        )
+        .unwrap();
+        assert_eq!(request.permission_mode("claude"), Ok(PermissionMode::Ask));
+    }
 
     #[tokio::test]
     async fn connection_shutdown_cancels_and_joins_only_its_own_tasks() {

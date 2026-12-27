@@ -75,7 +75,7 @@ Cargo Workspace 包含三个 crate：
 - `provider/gemini.rs` — 读取 `~/.gemini/tmp/<项目>/chats/session-*.jsonl`（兼容旧版 `.json`），项目根取自 `.project_root` 或 `~/.gemini/projects.json`
 - `provider/antigravity.rs` — 读取 `~/.gemini/antigravity{,-cli,-ide,-acp}/brain/<id>/.system_generated/logs/transcript_full.jsonl`；标题/工作区来自只读打开的 `conversation_summaries.db`、`annotations/*.pbtxt` 与 CLI `history.jsonl`
 
-所有 provider 解析为共享的 `models/` 类型（`ProjectEntry`、`SessionIndexEntry`、`DisplayMessage`）。Grok 与 Oh My Pi 接入本地会话浏览、搜索、导出、删除/回收站、分叉、恢复和文件监听；应用内续聊只支持 Claude 与 Codex（`src/utils/sources.ts` 的 `INLINE_CHAT_SOURCE_IDS`）。Gemini CLI 与 Antigravity 是只读来源：`SessionSourceKind::parse` 不返回它们，因此 fork 与写入路径天然拒绝；会话迁移另走 `transfer::archive::transfer_kind`，Gemini 可导出和导入，Antigravity 仅可导出备份。两者的路径校验在 `paths::validate_session_file` 中单独处理。Gemini 会话可删除进回收站；Antigravity 仅 CLI 会话可删除，由 `agy` 永久删除，不进回收站；续聊（`agy --resume`）同样仅限 `antigravity-cli/brain/` 下的 CLI 会话（`sources::ensure_resumable` / 前端 `sessionSupportsResume`）。Token 统计口径对齐 cc-switch：Claude 走 `stats.rs`（按 `message.id` 全局去重、扫子代理目录），Codex 走 `provider/codex.rs` 的 usage_cache（含 `.jsonl.zst`、archived、重复快照与 fork 重放前缀处理），Gemini / Antigravity / Grok / Oh My Pi 走 `transcript_stats.rs` 的 `BACKENDS` 表（各 provider 提供 `usage_sessions` / `usage_session_for_file` / `transcript_usage`）。Provider 同步仍仅支持已有的 Claude/Codex 能力。
+所有 provider 解析为共享的 `models/` 类型（`ProjectEntry`、`SessionIndexEntry`、`DisplayMessage`）。Grok 与 Oh My Pi 接入本地会话浏览、搜索、导出、删除/回收站、分叉、恢复和文件监听；应用内续聊支持 Claude、Codex 与 Antigravity CLI 会话（`src/utils/sources.ts` 的 `INLINE_CHAT_SOURCE_IDS` 与 `sessionSupportsInlineChat`）。Gemini CLI 与 Antigravity 的会话文件只读（Antigravity 续聊由 `agy` 自己写入）：`SessionSourceKind::parse` 不返回它们，因此 fork 与写入路径天然拒绝；会话迁移另走 `transfer::archive::transfer_kind`，Gemini 可导出和导入，Antigravity 仅可导出备份。两者的路径校验在 `paths::validate_session_file` 中单独处理。Gemini 会话可删除进回收站；Antigravity 仅 CLI 会话可删除，由 `agy` 永久删除，不进回收站；续聊（`agy --resume`）同样仅限 `antigravity-cli/brain/` 下的 CLI 会话（`sources::ensure_resumable` / 前端 `sessionSupportsResume`）。Token 统计口径对齐 cc-switch：Claude 走 `stats.rs`（按 `message.id` 全局去重、扫子代理目录），Codex 走 `provider/codex.rs` 的 usage_cache（含 `.jsonl.zst`、archived、重复快照与 fork 重放前缀处理），Gemini / Antigravity / Grok / Oh My Pi 走 `transcript_stats.rs` 的 `BACKENDS` 表（各 provider 提供 `usage_sessions` / `usage_session_for_file` / `transcript_usage`）。Provider 同步仍仅支持已有的 Claude/Codex 能力。
 
 **新增或修改按数据源分发的逻辑时，只改 session-core 一处：**
 
@@ -83,7 +83,8 @@ Cargo Workspace 包含三个 crate：
 - `provider/common.rs` — 只读型 provider 共用：`group_projects`、`recycle_project_group`、`cached_page/cached_range`、`SnapshotCache`、截断与短名工具、zstd 多帧解码。
 - `stats.rs` — `summarise_records` / `project_costs_from_records` 是所有来源共用的汇总。
 - `watcher_batch.rs` — 两端文件监听共用的根目录表与失效分发。
-- `chat_cli.rs` — 两端应用内对话共用的 `run_claude_turn` / `run_codex_turn`，前端各自实现 `ChatSink`。
+- `chat_cli.rs` — 两端应用内对话的统一入口 `run_turn`，按来源分发到 `claude_chat.rs`（stream-json 控制协议）、`codex_chat.rs`（`codex app-server`）和 `acp_chat.rs`（ACP，目前用于 `agy acp`）；两端各自实现 `ChatSink`。
+- `chat_prompt.rs` — 所有来源共用的审批与提问（`ChatPrompts`）和权限模式（`PermissionMode`）；各来源只负责把自己的请求转成 `ChatPrompt`，再把 `PromptAnswer` 转回协议。没有回答一律按拒绝处理。
 - `app_dir.rs` — 磁盘缓存的读写（`cache_file` / `read_json_cache` / `write_json_cache`）；`state::FileSignature` 是统一的文件签名。
 - 前端：数据源 id、名称、能力判断在不含 JSX 的 `src/utils/sources.ts`（`appStore` 与检查脚本依赖它不引入组件），图标在 `components/layout/sourceOptions.ts`。
 

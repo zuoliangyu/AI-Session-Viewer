@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
+import { sourceModuleUrl } from "./source-modules.mjs";
 
 // Execute the production store and hooks. The hook host supplies only React's
 // ref/effect lifecycle; APIs, animation frames and timers stay in memory.
@@ -71,18 +72,13 @@ const stubs = {
     export const useLayoutEffect = useEffect;`,
 };
 globalThis.__IS_TAURI__ = false;
-const localModules = new Set([
-  "../stores/chatStore", "../services/chatLifecycle", "../services/chatStream", "../utils/id", "../components/chat/chatError",
-]);
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (Object.hasOwn(stubs, specifier) && (specifier !== "react" || /\/src\/hooks\/|\/zustand\//.test(context.parentURL ?? ""))) {
       return { url: "asv-chat-page:" + specifier, shortCircuit: true };
     }
-    if (localModules.has(specifier)) {
-      return { url: new URL(`${specifier.replace("../", "../src/")}.ts`, import.meta.url).href, shortCircuit: true };
-    }
-    return nextResolve(specifier, context);
+    const url = sourceModuleUrl(specifier, context.parentURL);
+    return url ? { url, shortCircuit: true } : nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (url.startsWith("asv-chat-page:")) return { format: "module", source: stubs[url.slice("asv-chat-page:".length)], shortCircuit: true };

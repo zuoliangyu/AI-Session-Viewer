@@ -1,12 +1,14 @@
 import type { ChatContentBlock, ChatMessage, TokenUsage } from "../types/chat";
+import { generateUUID } from "../utils/id";
 
-// Pure reducers for the live chat stream. No runtime imports, so the node
-// checks can load this file directly.
+// Pure reducers for the live chat stream.
 
 /** One incremental update; the store applies a queue of them once per frame. */
 export type StreamDelta =
   | { kind: "claude"; blockIndex: number; blockType: "text" | "thinking"; text: string }
-  | { kind: "codex"; itemId: string; text: string };
+  | { kind: "codex"; itemId: string; text: string }
+  /** Text without a start or end event (ACP). `chunkId` is optional there. */
+  | { kind: "chunk"; blockType: "text" | "thinking"; chunkId?: string; text: string };
 
 function findLastIndex<T>(items: T[], matches: (item: T) => boolean): number {
   for (let index = items.length - 1; index >= 0; index--) {
@@ -86,8 +88,62 @@ function applyCodexDelta(messages: ChatMessage[], itemId: string, text: string):
   });
 }
 
+const settledBlocks = (content: ChatContentBlock[]) =>
+  content.map((block) => block.streaming ? { ...block, streaming: false } : block);
+
+/** Add blocks to the open message, or start one with them. */
+function continueMessage(messages: ChatMessage[], index: number, blocks: ChatContentBlock[]): ChatMessage[] {
+  return replaceAt(messages, index, {
+    ...messages[index], content: [...settledBlocks(messages[index].content), ...blocks],
+  });
+}
+
+function beginMessage(messages: ChatMessage[], content: ChatContentBlock[]): ChatMessage[] {
+  const index = openMessageIndex(messages);
+  const previous = index < 0 ? messages
+    : replaceAt(messages, index, { ...messages[index], open: false, content: settledBlocks(messages[index].content) });
+  return [...previous, { id: generateUUID(), role: "assistant", open: true, content, timestamp: new Date().toISOString() }];
+}
+
+/** Tool calls belong to the text that announced them. */
+export function appendToolBlocks(messages: ChatMessage[], blocks: ChatContentBlock[]): ChatMessage[] {
+  const index = openMessageIndex(messages);
+  return index < 0 ? beginMessage(messages, blocks) : continueMessage(messages, index, blocks);
+}
+
+/**
+ * Chunks have no message boundaries of their own. Like in the recorded
+ * session, a message is thinking, text, then tool calls: text after a tool
+ * call, or with another chunk id, starts the next one. Thinking and text can
+ * share an id, in any order.
+ */
+function applyChunk(messages: ChatMessage[], delta: Extract<StreamDelta, { kind: "chunk" }>): ChatMessage[] {
+  const { blockType, chunkId, text } = delta;
+  const index = openMessageIndex(messages);
+  const content = index < 0 ? [] : messages[index].content;
+  const last = content[content.length - 1];
+  const spoken = last?.type === "text" || last?.type === "thinking";
+  const sameMessage = spoken && chunkId !== undefined && last.chunkId === chunkId;
+  const position = sameMessage
+    ? findLastIndex(content, (block) => block.type === blockType && block.chunkId === chunkId)
+    : last?.type === blockType && (!last.chunkId || !chunkId) ? content.length - 1 : -1;
+  const target = content[position];
+  if (target?.type === "text" || target?.type === "thinking") {
+    return replaceAt(messages, index, {
+      ...messages[index],
+      content: replaceAt<ChatContentBlock>(content, position, { ...target, text: target.text + text, streaming: true }),
+    });
+  }
+  if (!text.trim()) return messages;
+  const block: ChatContentBlock = { type: blockType, text, streaming: true, ...(chunkId ? { chunkId } : {}) };
+  return sameMessage || (last?.type === "thinking" && blockType === "text")
+    ? continueMessage(messages, index, [block])
+    : beginMessage(messages, [block]);
+}
+
 function applyDelta(messages: ChatMessage[], delta: StreamDelta): ChatMessage[] {
   if (delta.kind === "codex") return applyCodexDelta(messages, delta.itemId, delta.text);
+  if (delta.kind === "chunk") return applyChunk(messages, delta);
   const index = openMessageIndex(messages);
   if (index < 0) return messages;
   const message = messages[index];
@@ -112,6 +168,9 @@ function applyDelta(messages: ChatMessage[], delta: StreamDelta): ChatMessage[] 
 
 function sameTarget(left: StreamDelta, right: StreamDelta): boolean {
   if (left.kind === "codex") return right.kind === "codex" && left.itemId === right.itemId;
+  if (left.kind === "chunk") {
+    return right.kind === "chunk" && left.blockType === right.blockType && left.chunkId === right.chunkId;
+  }
   return right.kind === "claude" && left.blockIndex === right.blockIndex && left.blockType === right.blockType;
 }
 

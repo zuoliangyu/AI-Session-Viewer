@@ -28,7 +28,8 @@ ASV_HOST=0.0.0.0 ASV_PORT=8080 ASV_TOKEN=my-secret ./session-web
 | `--token` | `ASV_TOKEN` | None; required for non-loopback hosts |
 | `--allow-no-auth` | `ASV_ALLOW_NO_AUTH` | Off; allow a non-loopback host without a token (unsafe) |
 | `--allowed-origins` | `ASV_ALLOWED_ORIGINS` | None; extra trusted page origins, comma separated, e.g. `https://asv.example.com`; without a token these are also accepted as server addresses |
-| `--allow-skip-permissions` | `ASV_ALLOW_SKIP_PERMISSIONS` | Off; let chat clients request `--dangerously-skip-permissions` |
+| `--allow-approvals` | `ASV_ALLOW_APPROVALS` | Off; let chat clients approve CLI actions, answer questions, and use **Accept edits**. Anyone who can open the chat can then run commands on the server |
+| `--allow-skip-permissions` | `ASV_ALLOW_SKIP_PERMISSIONS` | Off; let chat clients skip permissions (`--dangerously-skip-permissions` for Claude and Antigravity, full access for Codex); also allows **Accept edits** |
 | `--allow-client-credentials` | `ASV_ALLOW_CLIENT_CREDENTIALS` | Off; let chat clients supply their own API key / base URL |
 
 When querying models through Web/remote nodes, a custom Base URL requires an explicit, non-empty API key. Leave both blank to use the server's CLI configuration. Server-discovered keys are never implicitly sent to a client-supplied endpoint. Local desktop mode still supports local credential discovery.

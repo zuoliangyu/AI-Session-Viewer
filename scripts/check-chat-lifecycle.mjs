@@ -1,19 +1,26 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { stripTypeScriptTypes as stripTypes } from "node:module";
+import { registerHooks, stripTypeScriptTypes as stripTypes } from "node:module";
+import { sourceModuleUrl } from "./source-modules.mjs";
 
 // Exercise the real transport module with an in-memory WebSocket and fetch.
 // No server, CLI, credentials or network connection is used.
-// The data: URL modules below cannot resolve relative imports, so the shared
-// id helper is imported by absolute file URL.
-const idImport = 'import { generateUUID } from "../utils/id";';
-const idModuleImport = `import { generateUUID } from ${JSON.stringify(new URL("../src/utils/id.ts", import.meta.url).href)};`;
+// The data: URL modules below cannot resolve relative imports, so what is
+// left of them after the stubs is imported by absolute file URL.
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const url = sourceModuleUrl(specifier, context.parentURL);
+    return url ? { url, shortCircuit: true } : nextResolve(specifier, context);
+  },
+});
+const withAbsoluteImports = (code, path) => code.replace(/(from\s+)"(\.\.?\/[^"]+)"/g,
+  (_, keyword, specifier) => `${keyword}${JSON.stringify(sourceModuleUrl(specifier, new URL(path, import.meta.url).href))}`);
 let source = stripTypes(await readFile(new URL("../src/services/webApi.ts", import.meta.url), "utf8"));
 source = source
   .replace('import { t } from "../i18n/index.js";', 'const t = (text) => text;')
   .replace('import { getApiBaseUrl, getApiToken } from "./nodeConfig";',
-    'const getApiBaseUrl = () => "http://mock.invalid"; const getApiToken = () => null;')
-  .replace(idImport, idModuleImport);
+    'const getApiBaseUrl = () => "http://mock.invalid"; const getApiToken = () => null;');
+source = withAbsoluteImports(source, "../src/services/webApi.ts");
 
 class MockWebSocket extends EventTarget {
   static OPEN = 1;
@@ -44,7 +51,7 @@ globalThis.fetch = async (url) => {
 const api = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const received = [];
 api.subscribeToChatWebSocketMessages((raw) => received.push(JSON.parse(raw)));
-const params = (id) => ({ source: "codex", sessionId: id, projectPath: "/mock", prompt: "hello", model: "", skipPermissions: false });
+const params = (id) => ({ source: "codex", sessionId: id, projectPath: "/mock", prompt: "hello", model: "", permissionMode: "ask" });
 const waitFor = async (predicate) => {
   for (let i = 0; i < 100; i++) {
     if (predicate()) return;
@@ -89,7 +96,15 @@ const completed = api.startChat(params("completed"));
 await waitFor(() => socket.sent.some((frame) => frame.sessionId === "completed"));
 acknowledge(socket, "completed");
 await completed;
+const request = socket.sent.find((frame) => frame.sessionId === "completed");
+assert.equal(request.permissionMode, "ask");
+assert.equal(request.supportsPrompts, true);
+assert.equal(request.skipPermissions, false, "Older servers only know the switch");
+const answer = { type: "option", optionId: "yes" };
+await api.answerChatPrompt("completed", "p1", answer);
+assert.deepEqual(socket.sent.at(-1), { action: "answer", sessionId: "completed", promptId: "p1", answer });
 socket.receive({ type: "complete", success: true, sessionId: "completed" });
+await assert.rejects(api.answerChatPrompt("completed", "p1", answer), "A finished turn takes no answer");
 socket.close();
 assert.equal(received.filter((frame) => frame.type === "complete" && frame.sessionId === "completed").length, 1);
 
@@ -140,9 +155,8 @@ let storeSource = stripTypes(await readFile(new URL("../src/stores/chatStore.ts"
 storeSource = storeSource
   .replace('import { t } from "../i18n/index.js";', 'const t = (text) => text;')
   .replace('import { create } from "zustand";', 'const create = globalThis.__chatLifecycleCreate;')
-  .replace('import { api } from "../services/api";', 'const api = globalThis.__chatLifecycleApi;')
-  .replace('from "../services/chatStream";', `from ${JSON.stringify(new URL("../src/services/chatStream.ts", import.meta.url).href)};`)
-  .replace(idImport, idModuleImport);
+  .replace('import { api } from "../services/api";', 'const api = globalThis.__chatLifecycleApi;');
+storeSource = withAbsoluteImports(storeSource, "../src/stores/chatStore.ts");
 const { useChatStore } = await import(`data:text/javascript;base64,${Buffer.from(storeSource).toString("base64")}`);
 const state = () => useChatStore.getState();
 

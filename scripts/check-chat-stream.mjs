@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
+import { sourceModuleUrl } from "./source-modules.mjs";
 
 // Feed CLI output lines to the production store. The API, animation frames and
 // timers are in memory; no CLI, session file or network is used.
@@ -17,7 +18,18 @@ globalThis.clearTimeout = (id) => { timers.delete(id); };
 const runFrame = () => { const current = frames; frames = []; for (const callback of current) callback(); };
 const runTimers = () => { const current = [...timers.values()]; timers.clear(); for (const callback of current) callback(); };
 
-globalThis.__chatStreamApi = { continueChat: async () => {}, startChat: async () => "real", cancelChat: async () => {} };
+const requests = [];
+const answered = [];
+let refuseAnswer = null;
+globalThis.__chatStreamApi = {
+  continueChat: async (params) => { requests.push(params); },
+  startChat: async () => "real",
+  cancelChat: async () => {},
+  answerChatPrompt: async (...call) => {
+    answered.push(call);
+    if (refuseAnswer) throw new Error(refuseAnswer);
+  },
+};
 const stubs = {
   "../services/api": "export const api = globalThis.__chatStreamApi;",
   "../i18n/index.js": "export const t = (key, values = {}) => key.replace(/{{(\\w+)}}/g, (_, name) => values[name]);",
@@ -25,10 +37,8 @@ const stubs = {
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (Object.hasOwn(stubs, specifier)) return { url: "asv-chat-stream:" + specifier, shortCircuit: true };
-    if (specifier === "../services/chatStream" || specifier === "../utils/id") {
-      return { url: new URL(`${specifier.replace("../", "../src/")}.ts`, import.meta.url).href, shortCircuit: true };
-    }
-    return nextResolve(specifier, context);
+    const url = sourceModuleUrl(specifier, context.parentURL);
+    return url ? { url, shortCircuit: true } : nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
     if (url.startsWith("asv-chat-stream:")) return { format: "module", source: stubs[url.slice("asv-chat-stream:".length)], shortCircuit: true };
@@ -275,6 +285,91 @@ try {
     assert.equal(system().length, completion === "success" ? 1 : 0, "Only a success is reported as completed");
   }
 
+  // Approvals and questions arrive the same way from every source.
+  const approval = (id) => ({ type: "prompt", data: {
+    id, toolName: "Bash", title: "Run it?", detail: "ls", reason: "", kind: "approval",
+    options: [{ id: "no", label: "", kind: "reject_once" }, { id: "yes", label: "", kind: "allow_once" }, { id: "x", label: "?", kind: "unknown" }],
+  } });
+  for (const source of ["claude", "codex", "antigravity"]) {
+    const { id, pane, send, finish, system } = open(source);
+    send(approval("p1"));
+    send(approval("p2"));
+    assert.deepEqual(pane().prompts.map((entry) => entry.prompt.id), ["p1", "p2"], source);
+    assert.deepEqual(pane().prompts[0].prompt.options.map((option) => option.id), ["yes", "no"], "Allowing comes first, unknown kinds are dropped");
+    assert.equal(pane().questionPrompted, false);
+
+    const answer = { type: "option", optionId: "yes" };
+    await state().answerPrompt(id, "p1", answer);
+    assert.deepEqual(answered.at(-1), ["session", "p1", answer]);
+    const calls = answered.length;
+    await state().answerPrompt(id, "p1", answer);
+    assert.equal(answered.length, calls, "An answer is sent once");
+    send({ type: "prompt_resolved", data: "p1" });
+    assert.deepEqual(pane().prompts.map((entry) => entry.prompt.id), ["p2"]);
+
+    refuseAnswer = "refused";
+    await state().answerPrompt(id, "p2", answer);
+    refuseAnswer = null;
+    assert.equal(pane().prompts[0].error, "refused");
+    assert.equal(pane().prompts[0].sending, false, "A refused answer can be given again");
+
+    send({ type: "notice", data: "something to know" });
+    assert.deepEqual(system(), ["something to know"]);
+    assert.equal(pane().isStreaming, true);
+    finish(true);
+    assert.equal(pane().prompts.length, 0, "Nothing waits after the turn");
+  }
+  const asked = open();
+  asked.send({ type: "prompt", data: { id: "q", kind: "questions", questions: [{ id: "0", question: "Which?", choices: [{ label: "A" }] }] } });
+  assert.equal(asked.pane().questionPrompted, true);
+  await state().cancelPane(asked.id);
+  assert.equal(asked.pane().prompts.length, 0);
+
+  // Answers are complete or not sent at all.
+  const { collectAnswers, pickChoice, typeOther } = await import("../src/services/chatPrompt.ts");
+  const single = { id: "a", multiSelect: false, secret: false }, multi = { id: "b", multiSelect: true, secret: false };
+  const none = { picked: [], other: "" };
+  assert.equal(collectAnswers([single, multi], { a: pickChoice(single, none, "x") }), null);
+  assert.deepEqual(typeOther(single, pickChoice(single, none, "x"), "own"), { picked: [], other: "own" });
+  const both = typeOther(multi, pickChoice(multi, pickChoice(multi, none, "x"), "y"), " z ");
+  assert.deepEqual(collectAnswers([multi], { b: both }), { b: ["x", "y", "z"] });
+  assert.deepEqual(collectAnswers([{ ...single, secret: true }], { a: { picked: [], other: " s " } }), { a: [" s "] });
+
+  // The mode belongs to a source; the old switch only meant something to Claude.
+  const { readPermissionModes } = await import("../src/services/permissionMode.ts");
+  const stored = globalThis.localStorage.getItem;
+  globalThis.localStorage.getItem = (key) => key === "chat_skipPermissions" ? "true" : null;
+  assert.deepEqual(readPermissionModes(), { claude: "full", codex: "ask", omp: "ask", antigravity: "ask" });
+  globalThis.localStorage.getItem = stored;
+  state().setPermissionMode("codex", "acceptEdits");
+  const sentMode = async (source) => { const count = requests.length; open(source); while (requests.length === count) { runFrame(); await Promise.resolve(); } return requests.at(-1).permissionMode; };
+  assert.equal(await sentMode("codex"), "acceptEdits");
+  assert.equal(await sentMode("claude"), "ask");
+
+  // ACP: text, thinking and tool calls of one turn, without message boundaries.
+  const acp = open("antigravity");
+  const update = (sessionUpdate, extra) => acp.send(notify("session/update", { sessionId: "s", update: { sessionUpdate, ...extra } }));
+  const chunk = (value) => ({ content: { type: "text", text: value } });
+  update("agent_thought_chunk", chunk("hm"));
+  update("agent_message_chunk", chunk("I will "));
+  update("agent_message_chunk", chunk("look"));
+  update("tool_call", { toolCallId: "c", title: "List", kind: "execute", status: "pending", rawInput: { command: "ls" } });
+  update("tool_call_update", { toolCallId: "c", status: "completed", content: [{ type: "content", content: { type: "text", text: "a.txt" } }] });
+  update("something_new", { content: 1 });
+  update("agent_message_chunk", chunk("done"));
+  update("usage_update", { used: 1000, size: 2000 });
+  runFrame();
+  const [work, reply] = acp.assistants();
+  assert.deepEqual(work.content.map((block) => block.type), ["thinking", "text", "tool_use", "tool_result"]);
+  assert.equal(work.content[1].text, "I will look");
+  assert.equal(work.content[2].name, "Bash");
+  assert.equal(JSON.parse(work.content[2].input).command, "ls", "An update keeps what it does not repeat");
+  assert.equal(work.content[3].content, "a.txt");
+  assert.deepEqual(shown(reply), ["text:done"]);
+  acp.finish(true);
+  assert.equal(acp.pane().completion, "success");
+  assert.equal(acp.system().length, 1);
+
   // Reducers never mutate their input: rendering compares messages by identity.
   const frozen = Object.freeze([Object.freeze({ id: "1", cliMessageId: "m", role: "assistant", timestamp: "",
     open: true, content: Object.freeze([Object.freeze({ type: "text", text: "a", streaming: true })]) })]);
@@ -306,7 +401,7 @@ try {
   press({ isComposing: false, keyCode: 13 });
   assert.equal(sent, 1);
 
-  console.log("Chat stream checks passed (block merging, frame batching, Codex turn outcomes, IME input).");
+  console.log("Chat stream checks passed (block merging, frame batching, Codex turn outcomes, prompts, permission modes, ACP updates, IME input).");
 } finally {
   hooks.deregister();
   globalThis.setTimeout = saved.setTimeout;

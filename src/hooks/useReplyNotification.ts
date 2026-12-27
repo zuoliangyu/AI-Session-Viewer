@@ -1,5 +1,6 @@
 import { t } from "../i18n/index.js";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChatPrompt } from "../types/chat";
 
 function pageInactive() {
   if (typeof document === "undefined") return false;
@@ -17,6 +18,15 @@ async function ensurePermission() {
   return Notification.requestPermission();
 }
 
+async function showNotification(title: string, body: string, tag: string) {
+  if (await ensurePermission() !== "granted") return;
+  const notification = new Notification(title, { body, tag });
+  notification.onclick = () => {
+    window.focus();
+    notification.close();
+  };
+}
+
 export interface ReplyNotificationState {
   /** Replies that arrived while the page was hidden / unfocused. Cleared on
    *  user-initiated focus *and* on `clear()`. The page can render a toast
@@ -26,10 +36,13 @@ export interface ReplyNotificationState {
   clear: () => void;
 }
 
+/** `prompt`: what the turn waits for. It is announced like a reply, but does
+ *  not count as one. */
 export function useReplyNotification(
   messageKey: string | null,
   title: string,
-  body: string
+  body: string,
+  prompt: ChatPrompt | null
 ): ReplyNotificationState {
   const initializedRef = useRef(false);
   const lastKeyRef = useRef<string | null>(null);
@@ -110,18 +123,15 @@ export function useReplyNotification(
 
     document.title = t("有新回复 · {{v0}}", { v0: originalTitleRef.current });
 
-    void ensurePermission().then((permission) => {
-      if (permission !== "granted") return;
-      const notification = new Notification(title, {
-        body,
-        tag: "asv-reply",
-      });
-      notification.onclick = () => {
-        window.focus();
-        notification.close();
-      };
-    });
+    void showNotification(title, body, "asv-reply");
   }, [messageKey, title, body]);
+
+  // The prompt object stays the same for as long as it is open.
+  useEffect(() => {
+    if (!prompt || typeof document === "undefined" || !pageInactive()) return;
+    document.title = t("等待你的回应 · {{v0}}", { v0: originalTitleRef.current });
+    void showNotification(t("等待你的回应"), prompt.title || prompt.toolName, "asv-prompt");
+  }, [prompt]);
 
   return { unreadCount, clear };
 }

@@ -8,6 +8,7 @@ import { ModelSelector } from "./ModelSelector";
 import { api } from "../../services/api";
 import { SourceAssistantIcon } from "../common/SourceAvatar";
 import { isImeKey } from "../../utils/keyboard";
+import { sourceHasModelList } from "../../utils/sources";
 
 export interface ChatInputHandle {
   /** Insert the given text as a markdown blockquote at the current cursor position, focusing the textarea. */
@@ -50,6 +51,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   const model = useChatStore((state) => state.getPaneState(paneId).model);
   const source = useChatStore((state) => state.getPaneState(paneId).source);
+  const hasModelList = sourceHasModelList(source);
   const setPaneModel = useChatStore((state) => state.setPaneModel);
   const setActivePane = useChatStore((state) => state.setActivePane);
 
@@ -104,7 +106,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
 
   const openModelSelector = () => {
     setActivePane(paneId);
-    setModelSelectorOpen(true);
+    if (hasModelList) setModelSelectorOpen(true);
+    else showHint("info", t("该 CLI 不提供模型列表，可用 /model <名称> 指定"));
   };
 
   const handleSubmit = () => {
@@ -114,7 +117,8 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     // Slash command: /model [id]
     if (trimmed.startsWith("/model")) {
       const arg = trimmed.slice(6).trim();
-      if (arg) {
+      // Without a list, no id goes back to the default of the CLI.
+      if (arg || !hasModelList) {
         setPaneModel(paneId, arg);
       } else {
         setModelSelectorOpen(true);
@@ -181,7 +185,7 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
     el.style.height = Math.min(el.scrollHeight, 200) + "px";
   }, [text]);
 
-  const modelDisplay = model ? shortModelName(model) : t("选择模型");
+  const modelDisplay = model ? shortModelName(model) : hasModelList ? t("选择模型") : t("CLI 默认模型");
 
   return (
     <>
@@ -192,14 +196,14 @@ export const ChatInput = forwardRef<ChatInputHandle, Props>(function ChatInput({
             onClick={openModelSelector}
             disabled={isStreaming}
             className="flex items-center gap-1.5 px-2 py-1 text-xs rounded-md border border-border bg-muted hover:bg-accent/50 transition-colors disabled:opacity-50"
-            title={model || t("选择模型 (Ctrl+K)")}
+            title={model || (hasModelList ? t("选择模型 (Ctrl+K)") : t("该 CLI 不提供模型列表，可用 /model <名称> 指定"))}
           >
             <SourceAssistantIcon source={source} className="w-3 h-3" markClassName="w-3.5 h-3.5" />
             <span className="max-w-[12rem] truncate text-foreground">{modelDisplay}</span>
-            <ChevronDown className="w-3 h-3 text-muted-foreground" />
+            {hasModelList && <ChevronDown className="w-3 h-3 text-muted-foreground" />}
           </button>
           <span className="chat-entry-help text-[10px] text-muted-foreground">
-            {t("Ctrl+K 或 /model 切换 · /rename &lt;名字&gt; 改别名")}</span>
+            {hasModelList ? t("Ctrl+K 或 /model 切换 · /rename &lt;名字&gt; 改别名") : t("/model <名称> 指定模型，/model 恢复默认")}</span>
           {hint && (
             <span
               role="status"

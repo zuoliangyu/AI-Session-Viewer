@@ -134,6 +134,19 @@ try {
   pane({ messages: reply, completion: "error", error: "usage limit" });
   assert.match(area(), /received so far[^]*usage limit/);
 
+  // A result next to its call is shown once, in the card of the call. The same
+  // command run twice stays two cards; a result without a call is still shown.
+  const call = (id, name, input) => ({ type: "tool_use", id, name, input });
+  const result = (toolUseId, content) => ({ type: "tool_result", toolUseId, content, isError: true });
+  const count = (text) => area().split(text).length - 1;
+  const live = (...content) => pane({ messages: [{ id: "1", role: "assistant", timestamp: "", content }] });
+  live(call("a", "File", '{"Path":"a.txt"}'), result("a", "invalid arguments"));
+  assert.equal(count("invalid arguments"), 1);
+  live(call("a", "shell", "git status"), result("a", "not a repo"), call("b", "shell", "git status"), result("b", "not a repo"));
+  assert.equal(count("not a repo"), 2);
+  live(result("gone", "orphaned output"));
+  assert.equal(count("orphaned output"), 1);
+
   console.log("Chat rendering checks passed (images, code folding, tool results, archived sessions, fallbacks, live area).");
 } finally {
   hooks.deregister();

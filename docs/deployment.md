@@ -28,7 +28,8 @@ ASV_HOST=0.0.0.0 ASV_PORT=8080 ASV_TOKEN=my-secret ./session-web
 | `--token` | `ASV_TOKEN` | *(无)* | Bearer Token 认证；监听非本机地址时**必须设置** |
 | `--allow-no-auth` | `ASV_ALLOW_NO_AUTH` | 关闭 | 允许非本机地址免认证启动（不安全，仅限可信内网） |
 | `--allowed-origins` | `ASV_ALLOWED_ORIGINS` | *(无)* | 额外信任的网页来源，逗号分隔，如 `https://asv.example.com`；无令牌时也作为允许的访问地址 |
-| `--allow-skip-permissions` | `ASV_ALLOW_SKIP_PERMISSIONS` | 关闭 | 允许续聊客户端请求跳过权限（`--dangerously-skip-permissions`） |
+| `--allow-approvals` | `ASV_ALLOW_APPROVALS` | 关闭 | 允许续聊客户端批准 CLI 的操作、回答提问，以及使用「自动接受编辑」。能打开对话的人即可在服务器上执行命令 |
+| `--allow-skip-permissions` | `ASV_ALLOW_SKIP_PERMISSIONS` | 关闭 | 允许续聊客户端请求跳过权限（Claude 与 Antigravity 为 `--dangerously-skip-permissions`，Codex 为完全访问），也允许「自动接受编辑」 |
 | `--allow-client-credentials` | `ASV_ALLOW_CLIENT_CREDENTIALS` | 关闭 | 允许续聊客户端传入自定义 API Key / Base URL |
 
 Web/远程节点查询模型列表时，自定义 Base URL 必须同时提供非空 API Key；使用服务器 CLI 配置时请将两者留空。服务器不会把本机自动发现的密钥发送到客户端指定的地址。桌面本机模式仍可自动发现本机凭据。

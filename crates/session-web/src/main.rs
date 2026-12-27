@@ -273,6 +273,7 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
     ));
     let chat_policy = chat_ws::ChatPolicy {
         allow_skip_permissions: config.allow_skip_permissions,
+        allow_approvals: config.allow_approvals,
         allow_client_credentials: config.allow_client_credentials,
     };
     let ws_tickets = WsTicketStore::new();
@@ -532,6 +533,9 @@ Set --token / ASV_TOKEN, bind to 127.0.0.1, or pass --allow-no-auth to override.
     }
     if config.allow_skip_permissions {
         tracing::warn!("Chat clients may request --dangerously-skip-permissions");
+    }
+    if config.allow_approvals {
+        tracing::warn!("Chat clients may approve commands and file edits on this machine");
     }
 
     axum::serve(listener, app).await.expect("Server error");

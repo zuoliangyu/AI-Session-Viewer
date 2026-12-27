@@ -468,6 +468,22 @@ pub fn private_gemini_dir(transcript: &Path) -> Option<String> {
         .map(plain_path_string)
 }
 
+/// Which of `roots` holds the native store of conversation `id`; a transcript
+/// alone cannot be continued. Like the session list, the newer one wins if
+/// several do.
+pub(crate) fn conversation_root(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
+    crate::metadata::validate_session_id(id).ok()?;
+    roots
+        .iter()
+        .filter(|root| root.join("conversations").join(format!("{id}.db")).is_file())
+        .max_by_key(|root| {
+            transcript_in(&root.join("brain").join(id))
+                .and_then(|transcript| file_modified_key(&transcript).ok())
+                .unwrap_or(0)
+        })
+        .cloned()
+}
+
 const DELETED_CLI_IDS_FILE: &str = "antigravity-deleted-cli-ids.json";
 
 fn deleted_cli_ids_path() -> Option<PathBuf> {
@@ -1401,8 +1417,7 @@ fn merge_step_values(mut primary: Value, secondary: Value) -> (Value, bool) {
         let p_is_trunc = p_trunc.contains(key);
         let s_is_trunc = s_trunc.contains(key);
         let should_take = p_text.is_none()
-            || (p_is_trunc && !s_is_trunc)
-            || (p_is_trunc && s_is_trunc && s_str.len() > p_text.map_or(0, str::len));
+            || (p_is_trunc && (!s_is_trunc || s_str.len() > p_text.map_or(0, str::len)));
         if should_take {
             p_obj.insert(key.to_string(), Value::String(s_str.to_string()));
             if !s_is_trunc {

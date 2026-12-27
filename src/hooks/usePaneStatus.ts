@@ -6,7 +6,10 @@ import { useChatStore, type ChatPaneState } from "../stores/chatStore";
 export function usePaneStatus(paneId: string) {
   return useChatStore(useShallow((state) => {
     const pane = state.panes[paneId] as ChatPaneState | undefined;
+    const prompts = pane?.prompts ?? [];
     return {
+      /** The newest approval or question the turn waits for. */
+      prompt: prompts.length > 0 ? prompts[prompts.length - 1].prompt : null,
       turnId: pane?.turnId ?? 0,
       isStreaming: pane?.isStreaming ?? false,
       hasMessages: (pane?.messages.length ?? 0) > 0,

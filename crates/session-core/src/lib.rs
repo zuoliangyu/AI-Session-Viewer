@@ -1,9 +1,13 @@
+pub mod acp_chat;
 pub mod app_dir;
 pub mod bookmarks;
 pub mod chat_cli;
+pub mod chat_prompt;
+pub mod claude_chat;
 pub mod cli;
 pub mod cli_config;
 pub mod codex_app_server;
+pub mod codex_chat;
 pub mod export;
 pub mod fork;
 pub mod handoff;

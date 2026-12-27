@@ -6,8 +6,6 @@ import { DEFAULT_CHAT_PANE_ID, useChatStore } from "../../stores/chatStore";
 import {
   FolderOpen,
   CircleDot,
-  Shield,
-  ShieldOff,
   Cpu,
   ChevronsUpDown,
   Rows3,
@@ -20,6 +18,7 @@ import { copyTextToClipboard } from "../message/utils";
 import { SourceAssistantIcon } from "../common/SourceAvatar";
 import { getAssistantName } from "../../utils/sources";
 import { useCopyFeedback } from "../../hooks/useCopyFeedback";
+import { PermissionModeSelect } from "./PermissionModeSelect";
 
 export function ChatHeader({
   paneId = DEFAULT_CHAT_PANE_ID,
@@ -33,8 +32,6 @@ export function ChatHeader({
   const { t } = useTranslation();
   const pane = useChatStore((state) => state.getPaneState(paneId));
   const availableClis = useChatStore((state) => state.availableClis);
-  const skipPermissions = useChatStore((state) => state.skipPermissions);
-  const setSkipPermissions = useChatStore((state) => state.setSkipPermissions);
   const { projectPath, messages, isStreaming, source, sessionId } = pane;
   const { copied: copiedSessionId, markCopied: markSessionIdCopied } = useCopyFeedback(1500);
 
@@ -145,31 +142,7 @@ export function ChatHeader({
 
       </ActionMenu>
 
-      {/* Skip permissions toggle */}
-      <button
-        type="button"
-        onClick={() => setSkipPermissions(!skipPermissions)}
-        disabled={isStreaming}
-        className={`flex items-center gap-1 px-2 py-1 text-xs rounded border transition-colors ${
-          skipPermissions
-            ? "border-warning/50 bg-warning/10 text-warning"
-            : "border-border bg-muted text-muted-foreground hover:text-foreground"
-        } disabled:opacity-50`}
-        title={
-          skipPermissions
-            ? t("已跳过权限确认（危险模式）")
-            : t("正常权限模式")
-        }
-      >
-        {skipPermissions ? (
-          <ShieldOff className="w-3 h-3" />
-        ) : (
-          <Shield className="w-3 h-3" />
-        )}
-        <span className="hidden sm:inline">
-          {skipPermissions ? t("跳过权限") : t("正常权限")}
-        </span>
-      </button>
+      <PermissionModeSelect source={source} disabled={isStreaming} />
 
       <ActionMenu label={t("显示")}>
         <button

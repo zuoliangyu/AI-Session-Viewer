@@ -8,12 +8,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ### Added
 
+- **应用内审批与提问**：Claude、Codex 与 Antigravity 请求执行命令、修改文件或向你提问时，对话中出现卡片，可直接批准、拒绝或回答，窗口不在前台时发送通知。Web 服务需加 `--allow-approvals`（`ASV_ALLOW_APPROVALS`）才允许客户端批准操作，默认关闭。
+- **Antigravity 应用内对话**：可新建对话，或继续 `agy` CLI 会话。IDE 会话仍需在 IDE 中打开。
 - **Antigravity 双转录合并、FTS 兜底与产物读取**：按 `step_index` 对齐合并 `transcript_full.jsonl` 与 `transcript.jsonl`（优先保留未截断字段并补齐缺失步骤）；JSONL 缺失或为空时，只读查询 `conversation_summaries.db`（WAL 锁冲突时自动以临时副本只读查询）的 `conversations_fts` 索引还原对话，并自动纳入会话列表标注「FTS 索引恢复」；支持扫描 `brain/<id>/` 下的现成 Markdown 产物文档。
 - **提取交接上下文**：全部六种数据源在会话卡片和消息页「⋯」菜单中新增只读「提取交接上下文」弹窗，展示数据源与完整性报告（双日志合并、FTS 兜底、损坏行、截断/缺失步骤区间），支持勾选 Antigravity 产物文档、瘦身过滤噪声与重复报错、自动脱敏 API Key / Token / 私钥 / URL 密码，以及可选附带两阶段提炼提示词（`AGENTS.md` / `SKILL.md` / `HANDOFF.md`），一键复制或保存为 `.md`（新增 Web API `POST /api/export/handoff`）。自动脱敏可能有遗漏，分享前请检查。
+
+### Changed
+
+- 「跳过权限」开关改为按来源选择的三种权限模式：每次询问、自动接受编辑、跳过权限。原开关只沿用到 Claude。
+- **Codex 默认先询问再修改文件**：桌面端此前可直接写入工作目录，现在默认为「每次询问」；选择「自动接受编辑」可恢复直接写入。
 
 ### Fixed
 
 - 批量导出会话时，如果多个会话标题的前 60 个字符相同，导出会卡死；现在会正常追加 `_2`、`_3` 区分文件名。
+- 应用内对话中，Codex 的命令输出会在工具卡片内外各显示一次；现在只在卡片内显示。
 
 ---
 

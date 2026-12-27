@@ -11,13 +11,14 @@ export const SOURCE_IDS = ["claude", "codex", "grok", "omp", "gemini", "antigrav
 
 export type SessionSource = (typeof SOURCE_IDS)[number];
 
-/** Sources the in-app chat store can drive (CLI detection, model list). */
-export const CHAT_SOURCE_IDS = ["claude", "codex", "omp"] as const;
+/** Sources the in-app chat store knows (CLI detection, model list, chat). */
+export const CHAT_SOURCE_IDS = ["claude", "codex", "omp", "antigravity"] as const;
 
 export type ChatSource = (typeof CHAT_SOURCE_IDS)[number];
 
-/** Sources whose sessions can be continued inline (local Claude / Codex CLIs). */
-export const INLINE_CHAT_SOURCE_IDS = ["claude", "codex"] as const;
+/** Sources the in-app chat can start conversations with. Whether an existing
+ *  session can be continued is decided by `sessionSupportsInlineChat`. */
+export const INLINE_CHAT_SOURCE_IDS = ["claude", "codex", "antigravity"] as const;
 
 export type InlineChatSource = (typeof INLINE_CHAT_SOURCE_IDS)[number];
 
@@ -50,7 +51,8 @@ export const SOURCE_ACCENTS: Record<SessionSource, { text: string; bg: string }>
   antigravity: { text: "text-blue-500", bg: "bg-blue-500/10" },
 };
 
-/** View-only sources: no in-app chat, fork, clone-to-provider or transfer. */
+/** Sources whose files are never written: no fork or clone-to-provider.
+ *  In-app chat is separate, the CLI itself records it. */
 export const VIEW_ONLY_SOURCES: readonly string[] = ["gemini", "antigravity"];
 
 export function isSessionSource(value: unknown): value is SessionSource {
@@ -148,17 +150,42 @@ export function sourceSupportsStats(source: string): boolean {
   return isSessionSource(source);
 }
 
-/** In-app continue / new chat only drives the local Claude / Codex CLIs. */
+/** Whether the source's local CLI can run a chat inside the app. */
 export function sourceSupportsInlineChat(source: string): source is InlineChatSource {
   return (INLINE_CHAT_SOURCE_IDS as readonly string[]).includes(source);
 }
 
-/** Sources with a CLI config to load on the chat page (Claude / Codex). */
-export function sourceHasCliConfig(source: string): source is InlineChatSource {
+/** Whether one session can be continued inside the app. */
+export function sessionSupportsInlineChat(source: string, filePath: string | null | undefined): boolean {
+  // To enable IDE sessions, use `!isAntigravityFtsSession(source, filePath)`.
+  if (source === "antigravity") return isAntigravityCliSession(filePath);
   return sourceSupportsInlineChat(source);
 }
 
-/** Sources whose chat model list can be fetched (Claude / Codex / OMP). */
-export function sourceHasModelList(source: string): source is ChatSource {
-  return (CHAT_SOURCE_IDS as readonly string[]).includes(source);
+/** Whether a session can't be continued because its directory is unknown or
+ *  gone. Only checked for Antigravity, whose conversations need none. */
+export function chatDirectoryMissing(
+  source: string,
+  directory: string,
+  project: { pathExists: boolean; isVirtual?: boolean } | null | undefined,
+): boolean {
+  if (source !== "antigravity") return false;
+  // `<antigravity-no-workspace>` stands for "no directory" in project ids.
+  return !directory || directory.startsWith("<") || (!!project && (project.isVirtual === true || !project.pathExists));
+}
+
+/** Whether the source's chat stream carries Agent Client Protocol updates. */
+export function sourceUsesAcp(source: string): boolean {
+  return source === "antigravity";
+}
+
+/** Sources with an API key / base URL config to load and override (Claude / Codex). */
+export function sourceHasCliConfig(source: string): source is "claude" | "codex" {
+  return source === "claude" || source === "codex";
+}
+
+/** Sources whose chat model list can be fetched. The others always use the
+ *  default model of their CLI. */
+export function sourceHasModelList(source: string): source is "claude" | "codex" | "omp" {
+  return source === "claude" || source === "codex" || source === "omp";
 }

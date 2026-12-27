@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { SyntaxHighlighter } from "../../common/SyntaxHighlighter";
 import { DiffView } from "./DiffView";
+import { QuestionOption } from "../QuestionOption";
 import { MarkdownContent } from "../../message/MarkdownContent";
 import { useCopyFeedback } from "../../../hooks/useCopyFeedback";
 import { useExpandAllControl } from "../../common/ExpandAllContext";
@@ -915,12 +916,14 @@ function AskUserQuestionContent({
                     ? selectedValues.includes(opt.label)
                     : effectiveAnswer === opt.label;
                   return (
-                    <button
+                    <QuestionOption
                       key={oi}
-                      type="button"
+                      label={opt.label}
+                      description={opt.description}
+                      multiSelect={Boolean(q.multiSelect)}
+                      selected={isSelected}
                       disabled={!interactive || !!result?.content}
-                      onClick={() => {
-                        if (!interactive || result?.content) return;
+                      onSelect={() => {
                         setDraftAnswers((prev) => {
                           const next = { ...prev };
                           if (q.multiSelect) {
@@ -937,24 +940,7 @@ function AskUserQuestionContent({
                           return next;
                         });
                       }}
-                      className={`flex items-start gap-2 px-2.5 py-1.5 rounded-md text-xs ${
-                        isSelected
-                          ? "bg-primary/10 border border-primary/30"
-                          : "bg-muted/30"
-                      } ${interactive && !result?.content ? "w-full text-left hover:bg-accent transition-colors" : "w-full text-left cursor-default"}`}
-                    >
-                      <span className={`shrink-0 mt-0.5 ${isSelected ? "text-primary" : "text-muted-foreground"}`}>
-                        {q.multiSelect ? (isSelected ? "☑" : "☐") : (isSelected ? "●" : "○")}
-                      </span>
-                      <div className="min-w-0">
-                        <span className={`font-medium ${isSelected ? "text-primary" : "text-foreground"}`}>
-                          {opt.label}
-                        </span>
-                        {opt.description && (
-                          <p className="text-muted-foreground mt-0.5">{opt.description}</p>
-                        )}
-                      </div>
-                    </button>
+                    />
                   );
                 })}
               </div>

@@ -5,20 +5,27 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use session_core::chat_cli;
+use session_core::chat_prompt::{ChatPrompts, PermissionMode, PromptAnswer};
 use session_core::cli;
 use session_core::cli_config::{self, CliConfig};
 use session_core::model_list::{self, ModelInfo};
 
-/// Cancellation is registered before any asynchronous startup work. The task
+/// A running turn: how to stop it, and its open approvals and questions.
+struct ActiveTurn {
+    cancel: tokio::sync::watch::Sender<bool>,
+    prompts: ChatPrompts,
+}
+
+/// A turn is registered before any asynchronous startup work. The task
 /// owns its process/turn and removes this entry only after it has stopped.
 pub struct ChatProcessState {
-    cancellations: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    turns: Mutex<HashMap<String, ActiveTurn>>,
 }
 
 impl ChatProcessState {
     pub fn new() -> Self {
         Self {
-            cancellations: Mutex::new(HashMap::new()),
+            turns: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -54,7 +61,7 @@ pub async fn start_chat(
     project_path: String,
     prompt: String,
     model: String,
-    skip_permissions: bool,
+    permission_mode: String,
     cli_path: String,
     api_key: String,
     base_url: String,
@@ -67,7 +74,7 @@ pub async fn start_chat(
         project_path,
         prompt,
         model,
-        skip_permissions,
+        permission_mode,
         cli_path,
         api_key,
         base_url,
@@ -84,7 +91,7 @@ pub async fn continue_chat(
     project_path: String,
     prompt: String,
     model: String,
-    skip_permissions: bool,
+    permission_mode: String,
     cli_path: String,
     api_key: String,
     base_url: String,
@@ -96,7 +103,7 @@ pub async fn continue_chat(
         project_path,
         prompt,
         model,
-        skip_permissions,
+        permission_mode,
         cli_path,
         api_key,
         base_url,
@@ -106,15 +113,34 @@ pub async fn continue_chat(
 
 #[tauri::command]
 pub async fn cancel_chat(app: AppHandle, session_id: String) -> Result<(), String> {
-    if let Some(sender) = app
+    if let Some(turn) = app
         .state::<ChatProcessState>()
-        .cancellations
+        .turns
         .lock()
         .get(&session_id)
     {
-        sender.send_replace(true);
+        turn.cancel.send_replace(true);
     }
     Ok(())
+}
+
+/// Answer an approval or question of a running turn. `session_id` is the id
+/// the turn was started with.
+#[tauri::command]
+pub async fn answer_chat_prompt(
+    app: AppHandle,
+    session_id: String,
+    prompt_id: String,
+    answer: PromptAnswer,
+) -> Result<(), String> {
+    let prompts = app
+        .state::<ChatProcessState>()
+        .turns
+        .lock()
+        .get(&session_id)
+        .map(|turn| turn.prompts.clone())
+        .ok_or_else(|| "这一轮对话已经结束".to_string())?;
+    prompts.answer(&prompt_id, answer)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,67 +151,52 @@ fn spawn_chat_task(
     project_path: String,
     prompt: String,
     model: String,
-    skip_permissions: bool,
+    permission_mode: String,
     cli_path: String,
     api_key: String,
     base_url: String,
     resume: bool,
 ) -> Result<String, String> {
-    let source = cli::normalize_chat_source(&source)?.to_string();
+    let source = cli::normalize_chat_source(&source)?;
+    let permission_mode = PermissionMode::from_request(Some(&permission_mode), false)?;
+    let prompts = ChatPrompts::new(true);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     {
         let state = app.state::<ChatProcessState>();
-        let mut tasks = state.cancellations.lock();
-        if tasks.contains_key(&session_id) {
+        let mut turns = state.turns.lock();
+        if turns.contains_key(&session_id) {
             return Err("Chat session already has an active task".into());
         }
-        tasks.insert(session_id.clone(), cancel_tx);
+        turns.insert(
+            session_id.clone(),
+            ActiveTurn {
+                cancel: cancel_tx,
+                prompts: prompts.clone(),
+            },
+        );
     }
     let routing_id = session_id.clone();
     tokio::spawn(async move {
-        let outcome = async {
-            if *cancel_rx.borrow() {
-                return Ok(false);
-            }
-            let credentials =
-                cli_config::resolve_credentials(&source, Some(&api_key), Some(&base_url))?;
-            let sink = DesktopSink {
-                app: app.clone(),
-                routing_id: routing_id.clone(),
-            };
-            if source == "codex" {
-                return chat_cli::run_codex_turn(
-                    &credentials,
-                    &project_path,
-                    &prompt,
-                    &model,
-                    resume.then_some(routing_id.as_str()),
-                    sink,
-                    &mut cancel_rx,
-                )
-                .await;
-            }
-            // Only Claude is spawned per turn; Codex goes through `codex app-server`.
-            let resolved_cli = if cli_path.is_empty() {
-                cli::find_cli(&source)?
-            } else {
-                cli_path
-            };
-            chat_cli::run_claude_turn(
-                chat_cli::ClaudeTurn {
-                    cli_path: &resolved_cli,
-                    project_dir: std::path::Path::new(&project_path),
-                    prompt: &prompt,
-                    model: &model,
-                    skip_permissions,
-                    resume_session_id: resume.then_some(routing_id.as_str()),
-                    credentials: &credentials,
-                },
-                sink,
-                &mut cancel_rx,
-            )
-            .await
-        }
+        let sink = DesktopSink {
+            app: app.clone(),
+            routing_id: routing_id.clone(),
+        };
+        let outcome = chat_cli::run_turn(
+            chat_cli::TurnRequest {
+                source,
+                claude_path: &cli_path,
+                project_dir: &project_path,
+                prompt: &prompt,
+                model: &model,
+                permission_mode,
+                resume_session_id: resume.then_some(routing_id.as_str()),
+                api_key: &api_key,
+                base_url: &base_url,
+            },
+            &prompts,
+            sink,
+            &mut cancel_rx,
+        )
         .await;
         let success = match outcome {
             Ok(success) => success,
@@ -195,7 +206,7 @@ fn spawn_chat_task(
             }
         };
         app.state::<ChatProcessState>()
-            .cancellations
+            .turns
             .lock()
             .remove(&routing_id);
         let _ = app.emit(
@@ -206,8 +217,8 @@ fn spawn_chat_task(
     Ok(session_id)
 }
 
-/// Forwards a turn's events as Tauri events: CLI stdout and Codex events on
-/// `chat-output:<id>`, CLI stderr on `chat-error:<id>`.
+/// Forwards a turn's events as Tauri events: CLI output, prompts and notices
+/// on `chat-output:<id>`, CLI stderr on `chat-error:<id>`.
 #[derive(Clone)]
 struct DesktopSink {
     app: AppHandle,
@@ -217,6 +228,7 @@ struct DesktopSink {
 impl chat_cli::ChatSink for DesktopSink {
     fn send(&self, event: chat_cli::ChatEvent) -> impl std::future::Future<Output = bool> + Send {
         use chat_cli::ChatEvent;
+        let common = event.common_line();
         let (kind, payload) = match event {
             ChatEvent::SessionId(id) => ("output", json!({ "type": "session_id", "data": id }).to_string()),
             ChatEvent::History(turns) => ("output", json!({ "type": "history", "data": turns }).to_string()),
@@ -226,6 +238,9 @@ impl chat_cli::ChatSink for DesktopSink {
             ),
             ChatEvent::Stdout(line) => ("output", line),
             ChatEvent::Stderr(line) => ("error", line),
+            ChatEvent::Prompt(_) | ChatEvent::PromptResolved(_) | ChatEvent::Notice(_) => {
+                ("output", common.unwrap_or_default())
+            }
         };
         let _ = self
             .app

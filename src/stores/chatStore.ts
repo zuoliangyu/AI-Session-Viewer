@@ -6,10 +6,15 @@ import type {
   ModelInfo,
   ChatMessage,
   ChatContentBlock,
+  ChatPrompt,
   ChatSource,
+  PermissionMode,
+  PromptAnswer,
   TokenUsage,
 } from "../types/chat";
 import { api } from "../services/api";
+import { applyAcpPlan, applyAcpToolCall, parseAcpLine, type AcpUsage } from "../services/acpStream";
+import { parseCommonLine } from "../services/chatPrompt";
 import {
   applyStreamDeltas,
   applyStreamUsage,
@@ -21,7 +26,9 @@ import {
   startStreamBlock,
   type StreamDelta,
 } from "../services/chatStream";
+import { readPermissionModes, writePermissionMode } from "../services/permissionMode";
 import { generateUUID } from "../utils/id";
+import { sourceHasCliConfig, sourceHasModelList, sourceUsesAcp } from "../utils/sources";
 
 export const DEFAULT_CHAT_PANE_ID = "default";
 // Resume calls reuse session IDs, so a separate identity protects each
@@ -55,6 +62,23 @@ function scheduleFlush(flush: () => void) {
 function userText(message: ChatMessage | undefined): string {
   if (message?.role !== "user") return "";
   return message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n").trim();
+}
+
+function systemMessage(text: string): ChatMessage {
+  return {
+    id: generateUUID(),
+    role: "system",
+    content: [{ type: "text", text }],
+    timestamp: new Date().toISOString(),
+  };
+}
+
+/** A prompt the CLI waits on, and how far its answer got. */
+export interface PendingPrompt {
+  prompt: ChatPrompt;
+  /** Answered; the CLI has not confirmed it yet. */
+  sending: boolean;
+  error: string | null;
 }
 
 interface ChatPaneModelListState {
@@ -91,6 +115,14 @@ export interface ChatPaneState {
   error: string | null;
   /** Error Codex is retrying right now; gone as soon as the turn goes on. */
   retryNotice: string | null;
+  /** Approvals and questions waiting for the user. Empty unless streaming. */
+  prompts: PendingPrompt[];
+  /** The CLI asks its questions through prompts, so the question tool in the
+   *  messages must not offer a second way to answer them. Kept for as long as
+   *  the pane lists those messages. */
+  questionPrompted: boolean;
+  /** Context size an ACP agent reported last, shown when the turn completes. */
+  contextUsage: AcpUsage | null;
 }
 
 type ChatPaneStateMap = Record<string, ChatPaneState>;
@@ -139,7 +171,7 @@ interface ChatState {
   codexBaseUrlOverride: string;
 
   // Settings (persisted to localStorage)
-  skipPermissions: boolean;
+  permissionModes: Record<ChatSource, PermissionMode>;
   defaultModel: string;
   cliPath: string;
 
@@ -159,6 +191,8 @@ interface ChatState {
   clearPane: (paneId: string) => void;
   cancelPane: (paneId: string) => Promise<void>;
   completePane: (paneId: string, streamId: string, turnId: number, success: boolean) => void;
+  /** Answer an open prompt. A refused answer is shown on the prompt itself. */
+  answerPrompt: (paneId: string, promptId: string, answer: PromptAnswer) => Promise<void>;
   startNewChatInPane: (
     paneId: string,
     projectPath: string,
@@ -196,7 +230,7 @@ interface ChatState {
   ) => Promise<void>;
   cancelChat: () => Promise<void>;
   clearChat: () => void;
-  setSkipPermissions: (v: boolean) => void;
+  setPermissionMode: (source: ChatSource, mode: PermissionMode) => void;
   setDefaultModel: (m: string) => void;
   setCliPath: (p: string) => void;
   addCustomModel: (modelId: string, source?: ChatSource, paneId?: string) => void;
@@ -228,6 +262,9 @@ function createChatPaneState(
     isStreaming: false,
     error: null,
     retryNotice: null,
+    prompts: [],
+    questionPrompted: false,
+    contextUsage: null,
     ...overrides,
   };
 }
@@ -312,10 +349,13 @@ function applyPaneStateUpdate(
     paneId,
     getPaneFallbackFromState(state)
   );
-  const nextPane =
+  let nextPane =
     typeof updater === "function"
       ? updater(currentPane)
       : { ...currentPane, ...updater };
+  // However a turn stops (completed, cancelled, failed, cleared), nothing
+  // waits for an answer any more.
+  if (!nextPane.isStreaming && nextPane.prompts.length > 0) nextPane = { ...nextPane, prompts: [] };
   const panes = {
     ...state.panes,
     [paneId]: nextPane,
@@ -351,6 +391,8 @@ function getSourceOverrides(
   >,
   source: ChatSource
 ): { apiKey?: string; baseUrl?: string } {
+  // Never hand one vendor's key to another CLI.
+  if (!sourceHasCliConfig(source)) return {};
   const apiKey =
     source === "codex" ? state.codexApiKeyOverride : state.claudeApiKeyOverride;
   const baseUrl =
@@ -360,6 +402,12 @@ function getSourceOverrides(
     apiKey: apiKey || undefined,
     baseUrl: baseUrl || undefined,
   };
+}
+
+/** For later panes. A source without a model list starts with its CLI's
+ *  default (an empty model) each time, so its models are not remembered. */
+function rememberModel(source: ChatSource, model: string) {
+  if (sourceHasModelList(source)) localStorage.setItem("chat_lastUsedModel", model);
 }
 
 /** Result of parsing a single stream line */
@@ -829,16 +877,7 @@ function parseCodexStreamLine(line: string): CodexParseResult {
   // Our backend turned down a request nobody could answer; the turn goes on.
   if (method === "viewer/requestDeclined") {
     const text = typeof params?.message === "string" ? params.message.trim() : "";
-    if (!text) return null;
-    return {
-      action: "add",
-      message: {
-        id: generateUUID(),
-        role: "system",
-        content: [{ type: "text", text }],
-        timestamp: new Date().toISOString(),
-      },
-    };
+    return text ? { action: "add", message: systemMessage(text) } : null;
   }
 
   if (method.startsWith("item/")) return { action: "progress" };
@@ -876,7 +915,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     codexApiKeyOverride: localStorage.getItem("chat_codexApiKey") || "",
     codexBaseUrlOverride: localStorage.getItem("chat_codexBaseUrl") || "",
 
-    skipPermissions: localStorage.getItem("chat_skipPermissions") === "true",
+    permissionModes: readPermissionModes(),
     defaultModel: localStorage.getItem("chat_defaultModel") || "",
     cliPath: localStorage.getItem("chat_cliPath") || "",
 
@@ -983,7 +1022,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       return applyPaneStateUpdate(state, paneId, () =>
         createChatPaneState({
           projectPath: currentPane.projectPath,
-          model: currentPane.model || state.defaultModel || state.model,
+          model: currentPane.model || (sourceHasModelList(currentPane.source) ? state.defaultModel || state.model : ""),
           source: currentPane.source,
         })
       );
@@ -1015,14 +1054,40 @@ export const useChatStore = create<ChatState>((set, get) => {
     const pane = get().getPaneState(paneId);
     if (pane.streamId !== streamId || pane.turnId !== turnId || pane.completion !== null) return;
     get().flushStreamDeltas(paneId);
+    const succeeded = success && !pane.error;
+    const context = succeeded ? pane.contextUsage : null;
     get().setPaneState(paneId, (current) => ({
       ...current,
       isStreaming: false,
-      completion: success && !pane.error ? "success" : "error",
+      completion: succeeded ? "success" : "error",
       error: !success && !pane.error ? t("聊天未成功完成，请重试。") : pane.error,
       retryNotice: null,
-      messages: settleStream(current.messages),
+      contextUsage: null,
+      messages: [
+        ...settleStream(current.messages),
+        ...(context ? [systemMessage(t("完成 [上下文: {{used}} / {{size}}]", {
+          used: context.used.toLocaleString(), size: context.size.toLocaleString(),
+        }))] : []),
+      ],
     }));
+  },
+
+  answerPrompt: async (paneId, promptId, answer) => {
+    const { streamId, prompts } = get().getPaneState(paneId);
+    const pending = prompts.find((entry) => entry.prompt.id === promptId);
+    if (!streamId || !pending || pending.sending) return;
+    const update = (change: Partial<PendingPrompt>) => get().setPaneState(paneId, (pane) => ({
+      ...pane,
+      prompts: pane.prompts.map((entry) => entry.prompt.id === promptId ? { ...entry, ...change } : entry),
+    }));
+    update({ sending: true, error: null });
+    try {
+      // `prompt_resolved` takes the prompt away.
+      await api.answerChatPrompt(streamId, promptId, answer);
+    } catch (e) {
+      // Without effect once the prompt or its turn is gone.
+      update({ sending: false, error: e instanceof Error ? e.message : String(e) });
+    }
   },
 
   fetchModelList: async (paneId) => {
@@ -1036,6 +1101,7 @@ export const useChatStore = create<ChatState>((set, get) => {
       codexBaseUrlOverride,
     } = state;
     const { source } = pane;
+    if (!sourceHasModelList(source)) return;
     const apiKey = source === "codex" ? codexApiKeyOverride : claudeApiKeyOverride;
     const baseUrl = source === "codex" ? codexBaseUrlOverride : claudeBaseUrlOverride;
     set((currentState) => {
@@ -1158,7 +1224,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     paneChatRequests.set(paneId, request);
     const isCurrentRequest = () => paneChatRequests.get(paneId) === request
       && get().getPaneState(paneId).streamId === pendingSessionId;
-    localStorage.setItem("chat_lastUsedModel", model);
+    rememberModel(pane.source, model);
     queuedDeltas.delete(paneId);
     // streamId is the stable routing key for this turn — listeners subscribe
     // by streamId, not sessionId, so the mid-stream sessionId swap (Claude
@@ -1184,6 +1250,9 @@ export const useChatStore = create<ChatState>((set, get) => {
         },
       ],
       pendingCodexUsage: null,
+      prompts: [],
+      questionPrompted: false,
+      contextUsage: null,
     });
 
     try {
@@ -1196,7 +1265,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         projectPath,
         prompt,
         model,
-        skipPermissions: state.skipPermissions,
+        permissionMode: state.permissionModes[pane.source],
         cliPath: state.cliPath || undefined,
         ...overrides,
       });
@@ -1233,7 +1302,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     paneChatRequests.set(paneId, request);
     const isCurrentRequest = () => paneChatRequests.get(paneId) === request
       && get().getPaneState(paneId).streamId === sessionId;
-    localStorage.setItem("chat_lastUsedModel", model);
+    rememberModel(pane.source, model);
+    // `questionPrompted` stays: questions of earlier turns are still listed.
     get().setPaneState(paneId, {
       turnId: ++nextChatTurnId,
       turnPromptId: promptId,
@@ -1256,6 +1326,8 @@ export const useChatStore = create<ChatState>((set, get) => {
         },
       ],
       pendingCodexUsage: null,
+      prompts: [],
+      contextUsage: null,
     });
 
     try {
@@ -1267,7 +1339,7 @@ export const useChatStore = create<ChatState>((set, get) => {
         projectPath,
         prompt,
         model,
-        skipPermissions: state.skipPermissions,
+        permissionMode: state.permissionModes[pane.source],
         cliPath: state.cliPath || undefined,
         ...overrides,
       });
@@ -1310,9 +1382,9 @@ export const useChatStore = create<ChatState>((set, get) => {
     get().clearPane(DEFAULT_CHAT_PANE_ID);
   },
 
-  setSkipPermissions: (v) => {
-    localStorage.setItem("chat_skipPermissions", String(v));
-    set({ skipPermissions: v });
+  setPermissionMode: (source, mode) => {
+    writePermissionMode(source, mode);
+    set((state) => ({ permissionModes: { ...state.permissionModes, [source]: mode } }));
   },
 
   setDefaultModel: (m) => {
@@ -1438,7 +1510,59 @@ export const useChatStore = create<ChatState>((set, get) => {
       scheduleFlush(() => get().flushStreamDeltas());
     };
 
-    if (get().getPaneState(paneId).source === "codex") {
+    const common = parseCommonLine(line);
+    if (common) {
+      get().flushStreamDeltas(paneId);
+      get().setPaneState(paneId, (pane) => {
+        switch (common.type) {
+          case "prompt": {
+            const { prompt } = common;
+            return {
+              ...pane,
+              retryNotice: null,
+              questionPrompted: pane.questionPrompted || prompt.kind === "questions",
+              prompts: [
+                ...pane.prompts.filter((entry) => entry.prompt.id !== prompt.id),
+                { prompt, sending: false, error: null },
+              ],
+            };
+          }
+          case "prompt_resolved":
+            return { ...pane, prompts: pane.prompts.filter((entry) => entry.prompt.id !== common.id) };
+          case "notice":
+            return {
+              ...pane,
+              messages: common.text ? [...pane.messages, systemMessage(common.text)] : pane.messages,
+              // The web server reports a refused answer only this way.
+              prompts: pane.prompts.map((entry) => entry.sending ? { ...entry, sending: false } : entry),
+            };
+        }
+      });
+      return;
+    }
+
+    const { source } = get().getPaneState(paneId);
+    if (sourceUsesAcp(source)) {
+      const parsed = parseAcpLine(line);
+      if (!parsed) return;
+      if (parsed.action === "delta") {
+        enqueue(parsed.delta);
+        return;
+      }
+      // Everything else must see the text that arrived before it.
+      get().flushStreamDeltas(paneId);
+      get().setPaneState(paneId, (pane) => {
+        switch (parsed.action) {
+          case "session_id": return { ...pane, sessionId: parsed.id };
+          case "tool": return { ...pane, messages: applyAcpToolCall(pane.messages, parsed.call) };
+          case "plan": return { ...pane, messages: applyAcpPlan(pane.messages, parsed.entries) };
+          case "usage": return { ...pane, contextUsage: parsed.usage };
+        }
+      });
+      return;
+    }
+
+    if (source === "codex") {
       const parsed = parseCodexStreamLine(line);
       if (!parsed) return;
       if (get().getPaneState(paneId).retryNotice !== null &&
@@ -1611,7 +1735,7 @@ export const useChatStore = create<ChatState>((set, get) => {
     get().setPaneState(paneId, { projectPath: path });
   },
   setPaneModel: (paneId, model) => {
-    localStorage.setItem("chat_lastUsedModel", model);
+    rememberModel(get().getPaneState(paneId).source, model);
     get().setPaneState(paneId, { model });
   },
   setPaneSource: (paneId, source) => {

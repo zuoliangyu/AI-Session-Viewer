@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import { Loader2, X } from "lucide-react";
-import type { SessionIndexEntry } from "../../types";
+import type { ProjectEntry, SessionIndexEntry } from "../../types";
 import type { ReadingMode } from "../../services/reading";
-import { sourceSupportsInlineChat, type SessionSource } from "../../utils/sources";
+import { chatDirectoryMissing, sessionSupportsInlineChat, sourceHasModelList, sourceSupportsInlineChat, type SessionSource } from "../../utils/sources";
 import { useChatStore } from "../../stores/chatStore";
 import { useChatHistoryHandoff } from "../../hooks/useChatHistoryHandoff";
 import { useChatPageLifecycle } from "../../hooks/useChatPageLifecycle";
@@ -33,7 +33,7 @@ export function SplitSessionPane({
   showModel,
   session,
   cliAvailable,
-  fallbackProjectPath,
+  project,
   splitDirection,
   onClose,
 }: {
@@ -43,8 +43,9 @@ export function SplitSessionPane({
   showTimestamp: boolean;
   showModel: boolean;
   session: SessionIndexEntry | null;
+  /** The CLI of `source` is installed; the pane checks its own session. */
   cliAvailable: boolean;
-  fallbackProjectPath: string;
+  project: ProjectEntry | null;
   splitDirection: SplitDirection;
   onClose: () => void;
 }) {
@@ -72,13 +73,18 @@ export function SplitSessionPane({
   // Codex refuses to resume an archived thread; a compressed one is fine.
   const archived = session?.archived === true;
   const sessionTitle = session?.alias || session?.threadName || session?.firstPrompt || resolvedSessionId || filePath;
-  const chatProjectPath = session?.projectPath || session?.cwd || fallbackProjectPath || "";
+  const chatProjectPath = session?.projectPath || session?.cwd || project?.displayPath || "";
+  const canChat = cliAvailable && sessionSupportsInlineChat(source, filePath) && !session?.ftsRecovered;
+  const chatBlockedReason = archived ? t("已归档的 Codex 会话需先执行 codex unarchive 取消归档")
+    : chatDirectoryMissing(source, chatProjectPath, project) ? t("此会话没有可用的项目目录，无法在应用内继续对话") : null;
   const sessionModel = useMemo(() => {
+    // A recorded model name is only a valid choice where models can be listed.
+    if (!sourceHasModelList(source)) return null;
     for (let i = messages.length - 1; i >= 0; i--) {
       if (messages[i].role === "assistant" && messages[i].model) return messages[i].model;
     }
     return null;
-  }, [messages]);
+  }, [messages, source]);
   const chatModel = pane.model ?? sessionModel ?? "";
 
   usePaneChatStream(paneId, resolvedSessionId, true);
@@ -244,15 +250,15 @@ export function SplitSessionPane({
         {detached && <BackToBottomButton onClick={jumpToBottom} />}
       </div>
 
-      {resolvedSessionId && cliAvailable && (
+      {resolvedSessionId && canChat && (
         <div className="reading-composer shrink-0 border-t border-border">
           <ChatInput
             paneId={paneId}
             onSend={handleSendChat}
             onCancel={() => cancelPane(paneId)}
             isStreaming={pane.isStreaming}
-            disabled={!chatProjectPath || archived}
-            disabledReason={archived ? t("已归档的 Codex 会话需先执行 codex unarchive 取消归档") : undefined}
+            disabled={!chatProjectPath || chatBlockedReason !== null}
+            disabledReason={chatBlockedReason ?? undefined}
           />
         </div>
       )}

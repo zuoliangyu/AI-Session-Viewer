@@ -15,14 +15,14 @@ Detailed description of every feature. For an overview see the [README](../READM
 | **Gemini** | [Gemini CLI](https://github.com/google-gemini/gemini-cli) | `~/.gemini/tmp/<project>/chats/` | Thought summaries, tool calls and results |
 | **Antigravity** | Antigravity IDE / CLI (`agy`) | `~/.gemini/antigravity*/brain/`, plus cc-switch's `~/.cc-switch/agy/<provider>/antigravity-cli/brain/` | Thinking, tool calls and results |
 
-Gemini and Antigravity are read-only sources: browsing, search, export, aliases and tags, statistics, and terminal resume work; in-app chat and fork do not. In session transfer, Gemini CLI sessions can be exported and imported, while Antigravity sessions can only be exported as a backup. Only Antigravity sessions created by the CLI can be resumed or deleted; deletion runs `agy conversations clean` and is permanent (no recycle bin). For IDE sessions both buttons are disabled with a hint to use the IDE.
+Session files of Gemini and Antigravity are read-only: browsing, search, export, aliases and tags, statistics, and terminal resume work; fork does not. Antigravity CLI sessions can also be continued in the app, where `agy` itself records them; Gemini has no in-app chat. In session transfer, Gemini CLI sessions can be exported and imported, while Antigravity sessions can only be exported as a backup. Only Antigravity sessions created by the CLI can be resumed or deleted; deletion runs `agy conversations clean` and is permanent (no recycle bin). For IDE sessions both buttons are disabled with a hint to use the IDE.
 
 **Custom directories**: when `CLAUDE_CONFIG_DIR` or `CODEX_HOME` is set, the app reads that directory instead, and `~/.claude` or `~/.codex` in this document refers to it. With `CLAUDE_CONFIG_DIR`, `~/.claude.json` likewise becomes `.claude.json` inside that directory. The variable has to be set for the app or `session-web` process itself; an app started from its desktop icon does not see variables set only in a terminal.
 
 ## Navigation and display
 
 - The sidebar has two levels. The narrow rail on the left holds the top-level entries — the six sources (Claude, Codex, Grok, Oh My Pi, Gemini, Antigravity), then **Tools**, **Settings**, and the machine picker at the bottom — each labelled under its icon. The panel on the right shows the second level of the current entry.
-- With a source selected, the panel lists its pages: projects, search, bookmarks, statistics, Skills, plus invalid items and provider sync (Codex only) where they apply; Claude and Codex have **New chat** next to the panel title. Below are the five most recently viewed sessions (per machine and source) and the twelve most recently active projects; typing in the filter searches every project.
+- With a source selected, the panel lists its pages: projects, search, bookmarks, statistics, Skills, plus invalid items and provider sync (Codex only) where they apply; Claude, Codex and Antigravity have **New chat** next to the panel title. Below are the five most recently viewed sessions (per machine and source) and the twelve most recently active projects; typing in the filter searches every project.
 - **Tools** holds the recycle bin, session transfer, and the **Apps** page. Settings hides the panel and uses its own section list.
 - Pages the other source also has (search, bookmarks, statistics, Skills) stay put when you switch sources; other pages return to the project list. Clicking a source from Tools or Settings opens its projects. The active source is remembered across reloads.
 - **«** next to the panel title collapses the sidebar to the rail; **»** at the top of the rail expands it again. The choice is remembered.
@@ -113,7 +113,7 @@ The Codex trace view includes turns, approximate steps, tool duration and failur
 
 ## Resume and fork
 
-Resume a session through its CLI or continue Claude and Codex conversations from the composer at the bottom of the session page. Commands: Claude `claude --resume {id}`, Codex `codex resume {id}`, Grok `grok -r {id}`, Oh My Pi `omp --resume {id}`, Gemini `gemini --resume {id}`, Antigravity `agy --resume {id}`. Gemini CLI and `agy` only look up sessions of the current project, so the command runs in the session's project directory (one-click resume switches there automatically; change to it first when copying the command). Only Antigravity sessions created by the CLI can be resumed with `agy`; for IDE sessions the resume button is disabled and explains that the session was created in the IDE and must be opened there. Sessions that cc-switch ran through `agy` for an API-key provider resume with that provider's `--gemini_dir` (`agy --gemini_dir=<dir> --resume {id}`) and need the provider's `GEMINI_API_KEY` in the terminal environment. The web version copies the command instead of opening a terminal.
+Resume a session through its CLI or continue Claude, Codex and Antigravity CLI conversations from the composer at the bottom of the session page. Commands: Claude `claude --resume {id}`, Codex `codex resume {id}`, Grok `grok -r {id}`, Oh My Pi `omp --resume {id}`, Gemini `gemini --resume {id}`, Antigravity `agy --resume {id}`. Gemini CLI and `agy` only look up sessions of the current project, so the command runs in the session's project directory (one-click resume switches there automatically; change to it first when copying the command). Only Antigravity sessions created by the CLI can be resumed with `agy`; for IDE sessions the resume button is disabled and explains that the session was created in the IDE and must be opened there. Sessions that cc-switch ran through `agy` for an API-key provider resume with that provider's `--gemini_dir` (`agy --gemini_dir=<dir> --resume {id}`) and need the provider's `GEMINI_API_KEY` in the terminal environment. The web version copies the command instead of opening a terminal.
 
 Archived Codex sessions cannot be resumed or forked until you run `codex unarchive <session id>`. Until then, resume in the session list, the composer on the session page, and fork are disabled and show this hint.
 
@@ -209,13 +209,27 @@ Sessions deleted before recording started cannot be recovered; the settings page
 
 ## In-app chat
 
-Choose **New chat**, select a working directory, and chat through the installed Claude or Codex CLI (on this machine, or on the machine running the web server). Once the first reply finishes, the conversation moves to its session page, where the composer stays docked at the bottom. Replies stream with Markdown and tool viewers for Read, Edit, Write, Bash, Grep, and Glob; equivalent Codex, Gemini, and Antigravity tools use the same viewers. Resuming does not repeat history that is already shown. The view follows new output only while you are near the bottom; scroll up and a **Back to bottom** button appears. Long conversations use virtual scrolling. If the CLI isn't detected, the page links straight to Settings → Chat.
+Choose **New chat**, select a working directory, and chat through the installed Claude, Codex or Antigravity (`agy`) CLI (on this machine, or on the machine running the web server). Once the first reply finishes, the conversation moves to its session page, where the composer stays docked at the bottom. Replies stream with Markdown and tool viewers for Read, Edit, Write, Bash, Grep, and Glob; equivalent Codex, Gemini, and Antigravity tools use the same viewers. Resuming does not repeat history that is already shown. The view follows new output only while you are near the bottom; scroll up and a **Back to bottom** button appears. Long conversations use virtual scrolling. If the CLI isn't detected, the page links straight to Settings → Chat.
 
-By default the web server rejects client requests to skip permissions or to supply their own API key / base URL; enable them explicitly with `--allow-skip-permissions` / `--allow-client-credentials`. Grok, Oh My Pi, Gemini, and Antigravity use terminal resume instead of in-app chat.
+By default the web server does not let clients approve actions, skip permissions, or supply their own API key / base URL; enable these explicitly with `--allow-approvals` / `--allow-skip-permissions` / `--allow-client-credentials`. Grok, Oh My Pi, and Gemini use terminal resume instead of in-app chat.
 
 The app remembers model choices, supports custom model IDs, and attempts to match the historical model when resuming. Use `/model` or Ctrl+K to switch models. Chat settings include CLI paths, API/base-URL overrides, Windows terminal choice, and permission mode.
 
-**Codex approval requests**: in-app chat cannot approve actions. Codex may write inside the working directory. When it asks to approve a command, a file change, or extra permissions, or an MCP server asks for input, the app declines automatically and shows why in the conversation, and Codex continues the turn. Questions from Codex are treated as unanswered. Use the terminal for work that needs step-by-step approval.
+**Permission modes** are chosen per source in the chat header or in Settings → Chat, and apply from the next turn.
+
+| Mode | Claude | Codex | Antigravity |
+|---|---|---|---|
+| **Always ask** (default) | Asks as in the CLI's default mode; your existing permission rules still apply | Read-only sandbox; asks before editing files or leaving the sandbox | Asks before editing files and running commands; `agy` itself allows writes in the system temp directory |
+| **Accept edits** | Accepts file edits, asks before other actions | May write in the working directory; asks before leaving the sandbox | Accepts file edits, asks before other actions |
+| **Skip permissions** | `--dangerously-skip-permissions` | Full access, never asks | `--dangerously-skip-permissions` |
+
+The former skip-permissions switch only affected Claude and is carried over only to Claude. Codex and Antigravity start with **Always ask**.
+
+**Approvals and questions**: when the CLI asks for approval, a card in the conversation shows the command or file change with the options the CLI offers, such as allow once, always allow, or deny. **Always allow** may be written to the CLI's own permission settings; for Claude the button says where. Questions from the CLI can be answered in the card by picking or typing. If the window is in the background, a system notification appears. Stopping the turn closes open cards and never counts as approval.
+
+Without `--allow-approvals`, the web server shows no approval cards: actions that need confirmation are refused and the conversation says why. Codex may still write inside the working directory then.
+
+**Antigravity**: only CLI sessions can be continued in the app, and their project directory must exist; open IDE sessions in the IDE. `agy` must already be signed in from a terminal. It provides no model list, so the CLI's default model is used unless you set one with `/model <name>`. Denying an action ends the turn; you can then send another message. `agy` returns some model errors, such as 401, as ordinary replies.
 
 Codex chat notifications are routed by thread. Late events for closed or unsubscribed threads are not delivered to other conversations.
 

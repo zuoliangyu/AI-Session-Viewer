@@ -35,7 +35,7 @@ import type {
   ThinkingRepairMode,
   ThinkingRepairReport,
 } from "../types";
-import type { CliInstallation, ModelInfo, StartChatParams, ContinueChatParams, CliConfig } from "../types/chat";
+import type { CliInstallation, ModelInfo, StartChatParams, ContinueChatParams, CliConfig, PromptAnswer } from "../types/chat";
 import type {
   ProviderSyncStatus,
   SyncResult,
@@ -1120,7 +1120,10 @@ async function requestChat(
         ws.send(JSON.stringify({
           action, source: params.source, sessionId: routingId,
           projectPath: params.projectPath, prompt: params.prompt, model: params.model,
-          skipPermissions: params.skipPermissions, apiKey: params.apiKey || "", baseUrl: params.baseUrl || "",
+          permissionMode: params.permissionMode, supportsPrompts: true,
+          // Servers from before the permission modes only know this field.
+          skipPermissions: params.permissionMode === "full",
+          apiKey: params.apiKey || "", baseUrl: params.baseUrl || "",
         }));
       } catch (error) {
         pendingChatStarts.delete(routingId);
@@ -1152,6 +1155,14 @@ export async function cancelChat(sessionId: string): Promise<void> {
     stream.socket.send(JSON.stringify({ action: "cancel", sessionId }));
   }
 }
+
+/** Resolves once the answer is sent; the server reports a refusal as a notice. */
+export async function answerChatPrompt(sessionId: string, promptId: string, answer: PromptAnswer): Promise<void> {
+  const socket = activeChatStreams.get(sessionId)?.socket;
+  if (socket?.readyState !== WebSocket.OPEN) throw new Error("The chat turn is no longer connected");
+  socket.send(JSON.stringify({ action: "answer", sessionId, promptId, answer }));
+}
+
 // Bookmarks API
 export async function listBookmarks(source?: string): Promise<Bookmark[]> {
   const params: Record<string, string> = {};

@@ -1,17 +1,29 @@
 import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, ArrowDown } from "lucide-react";
+import { AlertCircle, ArrowDown, BellRing } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { useChatStore, type ChatPaneState } from "../../stores/chatStore";
 import type { ChatMessage } from "../../types/chat";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { MessageFallback } from "../message/MessageFallback";
+import { PromptCards } from "./PromptCards";
 import { StreamingMessage, getLinkedToolUseIds } from "./StreamingMessage";
 
 const NO_MESSAGES: ChatMessage[] = [];
 
-export function StreamingIndicator({ retryNotice }: { retryNotice?: string | null }) {
+export function StreamingIndicator({ retryNotice, waiting }: {
+  retryNotice?: string | null;
+  /** The turn can't go on before the user answered a prompt. */
+  waiting: boolean;
+}) {
   const { t } = useTranslation();
+  if (waiting) {
+    return (
+      <p role="status" className="flex items-center gap-1.5 py-2 text-xs text-warning">
+        <BellRing className="h-3.5 w-3.5 shrink-0" />{t("等待你的回应")}
+      </p>
+    );
+  }
   return (
     <div className="flex items-center gap-1 py-2">
       <div className="h-1.5 w-1.5 animate-bounce rounded-full bg-muted-foreground [animation-delay:-0.3s]" />
@@ -66,7 +78,7 @@ export function LiveMessages({ paneId, source, onSubmitAnswers }: {
   source: string;
   onSubmitAnswers: (answers: string) => void;
 }) {
-  const { messages, isStreaming, error, completion, retryNotice } = useChatStore(useShallow((state) => {
+  const { messages, isStreaming, error, completion, retryNotice, waiting, questionPrompted } = useChatStore(useShallow((state) => {
     const pane = state.panes[paneId];
     return {
       messages: pane?.messages ?? NO_MESSAGES,
@@ -74,6 +86,8 @@ export function LiveMessages({ paneId, source, onSubmitAnswers }: {
       error: pane?.error ?? null,
       completion: pane?.completion ?? null,
       retryNotice: pane?.retryNotice ?? null,
+      waiting: pane?.prompts.some((entry) => !entry.sending) ?? false,
+      questionPrompted: pane?.questionPrompted ?? false,
     };
   }));
   const { toolResultMap, linkedToolUseIds } = useMemo(() => {
@@ -103,13 +117,14 @@ export function LiveMessages({ paneId, source, onSubmitAnswers }: {
                 toolResultMap={toolResultMap}
                 linkedToolUseIds={linkedToolUseIds}
                 onSubmitAnswers={onSubmitAnswers}
-                interactiveQuestions
+                interactiveQuestions={!questionPrompted}
               />
             </ErrorBoundary>
           ))}
         </div>
       )}
-      {isStreaming && <StreamingIndicator retryNotice={retryNotice} />}
+      <PromptCards paneId={paneId} />
+      {isStreaming && <StreamingIndicator retryNotice={retryNotice} waiting={waiting} />}
       <StoppedNotice completion={completion} />
       {error && <ChatError error={error} />}
     </div>

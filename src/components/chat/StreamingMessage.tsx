@@ -369,7 +369,7 @@ function AssistantMsg({
   timeZone: string;
 }) {
   const { t } = useTranslation();
-  const { blocks: displayBlocks } = getToolDisplayState(message.content, toolResultMap);
+  const { blocks: displayBlocks, linkedToolUseIds } = getToolDisplayState(message.content, toolResultMap);
   const assistantName = getAssistantName(source);
 
   return (
@@ -407,7 +407,8 @@ function AssistantMsg({
             </span>
           )}
         </div>
-        {displayBlocks.map((block, i) => (
+        {/* Codex and ACP put a result next to its call, whose card shows it. */}
+        {displayBlocks.map((block, i) => block.type === "tool_result" && linkedToolUseIds.has(block.toolUseId) ? null : (
           <ContentBlockRenderer
             key={block.type === "tool_use" && block.id ? `tool-${block.id}`
               : block.streamIndex !== undefined ? `stream-${block.streamIndex}` : i}

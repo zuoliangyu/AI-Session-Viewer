@@ -34,6 +34,11 @@ pub struct Config {
     #[arg(long, env = "ASV_ALLOW_SKIP_PERMISSIONS")]
     pub allow_skip_permissions: bool,
 
+    /// Let chat clients approve the actions a CLI asks about (run commands,
+    /// edit files). Anyone who can open the chat can then run commands here.
+    #[arg(long, env = "ASV_ALLOW_APPROVALS")]
+    pub allow_approvals: bool,
+
     /// Let chat clients supply their own API key / base URL for the CLI.
     #[arg(long, env = "ASV_ALLOW_CLIENT_CREDENTIALS")]
     pub allow_client_credentials: bool,

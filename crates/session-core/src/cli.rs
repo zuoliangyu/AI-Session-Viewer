@@ -25,7 +25,7 @@ fn hide_console(cmd: &mut Command) -> &mut Command {
 pub struct CliInstallation {
     pub path: String,
     pub version: Option<String>,
-    pub cli_type: String, // "claude" | "codex" | "omp"
+    pub cli_type: String, // "claude" | "codex" | "omp" | "antigravity"
 }
 
 /// Normalize a source name to the supported CLI types.
@@ -42,9 +42,12 @@ pub fn normalize_source(source: &str) -> Result<&'static str, String> {
     }
 }
 
-/// In-app chat only drives the locally installed Claude and Codex CLIs;
-/// other sources can still be resumed in a terminal.
+/// In-app chat drives the locally installed Claude, Codex and Antigravity
+/// CLIs; other sources can still be resumed in a terminal.
 pub fn normalize_chat_source(source: &str) -> Result<&'static str, String> {
+    if source.trim().eq_ignore_ascii_case("antigravity") {
+        return Ok("antigravity");
+    }
     match normalize_source(source)? {
         source @ ("claude" | "codex") => Ok(source),
         other => Err(format!("In-app chat does not support source: {other}")),
@@ -196,7 +199,7 @@ pub fn find_node() -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
-/// Discover installed CLIs (Claude + Codex).
+/// Discover installed CLIs (Claude, Codex, Oh My Pi and Antigravity).
 pub fn discover_installations() -> Vec<CliInstallation> {
     // Explicit detection (e.g. the settings "refresh") re-resolves from scratch.
     which_cache().lock().clear();
@@ -225,6 +228,14 @@ pub fn discover_installations() -> Vec<CliInstallation> {
             path,
             version,
             cli_type: "omp".to_string(),
+        });
+    }
+    if let Some(path) = find_agy() {
+        let version = get_cli_version(&path);
+        installations.push(CliInstallation {
+            path,
+            version,
+            cli_type: "antigravity".to_string(),
         });
     }
 
