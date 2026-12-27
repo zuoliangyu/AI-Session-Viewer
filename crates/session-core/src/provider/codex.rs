@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -12,6 +13,7 @@ mod usage_cache;
 use chrono_tz::Tz;
 use parking_lot::Mutex;
 use rayon::prelude::*;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::common::{system_time_rfc3339, truncate_ellipsis};
@@ -67,7 +69,8 @@ use crate::state::{
 // Bumped to 12: the first prompt leaves out attachment and editor context.
 // Bumped to 13: subagent notifications and interruption notes are neither the
 // first prompt nor counted as messages.
-const DISK_CACHE_VERSION: u32 = 13;
+// Bumped to 14: a first prompt that answers Codex's questions is the answer.
+const DISK_CACHE_VERSION: u32 = 14;
 
 /// Sentinel prefix for project IDs synthesized from sessions with no cwd.
 /// Format: `<codex-unrooted>/YYYY-MM-DD`. The angle brackets are invalid in
@@ -936,12 +939,13 @@ pub(crate) fn first_prompt(path: &Path) -> Option<String> {
 
 /// The first text of a user message that the user wrote, for titles.
 pub(crate) fn extract_first_prompt_text(payload: &Value) -> Option<String> {
-    prompt_texts(payload).next().map(str::to_string)
+    prompt_texts(payload).next().map(Cow::into_owned)
 }
 
 /// What the user wrote in a message: its texts without the attachment and
-/// editor context Codex puts around them.
-fn prompt_texts(payload: &Value) -> impl Iterator<Item = &str> {
+/// editor context Codex puts around them, and only the answers of a reply to
+/// Codex's questions.
+fn prompt_texts(payload: &Value) -> impl Iterator<Item = Cow<'_, str>> {
     // Images are wrapped in text parts of their own: `<image name=… path=…>`
     // before and `</image>` after the picture.
     fn is_image_tag(text: &str) -> bool {
@@ -957,8 +961,54 @@ fn prompt_texts(payload: &Value) -> impl Iterator<Item = &str> {
         .into_iter()
         .chain(parts.filter_map(|part| part.get("text").and_then(Value::as_str)))
         .filter(|text| !is_image_tag(text.trim()))
-        .map(request_text)
+        .map(|text| match question_replies(text) {
+            Some(replies) => Cow::Owned(
+                replies
+                    .iter()
+                    .map(|reply| reply.answer.trim())
+                    .filter(|answer| !answer.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            None => Cow::Borrowed(request_text(text)),
+        })
         .filter(|text| !text.is_empty())
+}
+
+/// One answered question of a [`question_replies`] message.
+#[derive(Deserialize)]
+struct QuestionReply {
+    question: String,
+    answer: String,
+}
+
+/// The answers to questions Codex asked without waiting. The app sends them
+/// as a user message holding nothing but tagged JSON; `None` for other texts.
+fn question_replies(text: &str) -> Option<Vec<QuestionReply>> {
+    let json = text
+        .trim()
+        .strip_prefix("<send_user_message_question_reply>")?
+        .strip_suffix("</send_user_message_question_reply>")?;
+    serde_json::from_str::<Vec<QuestionReply>>(json)
+        .ok()
+        .filter(|replies| !replies.is_empty())
+}
+
+/// A user text as it is shown: replies become the quoted question followed by
+/// the answer, everything else stays as recorded.
+fn user_text(text: &str) -> Cow<'_, str> {
+    let Some(replies) = question_replies(text) else {
+        return Cow::Borrowed(text);
+    };
+    let shown: Vec<String> = replies
+        .iter()
+        .map(|reply| {
+            let question: Vec<String> =
+                reply.question.trim().lines().map(|line| format!("> {line}")).collect();
+            format!("{}\n\n{}", question.join("\n"), reply.answer.trim()).trim().to_string()
+        })
+        .collect();
+    Cow::Owned(shown.join("\n\n"))
 }
 
 /// The request in a prompt that starts with context the Codex apps add, such
@@ -1737,7 +1787,10 @@ pub(crate) fn parse_navigation_messages(
                 let Some(message) = display_message_from_row(&row, line_index) else { return true };
                 let mut navigation = NavigationMessage::from_display(&message);
                 if message.role == "user" {
-                    let prompt = row.get("payload").map(|payload| preview_texts(prompt_texts(payload), 200));
+                    let prompt = row.get("payload").map(|payload| {
+                        let texts: Vec<_> = prompt_texts(payload).collect();
+                        preview_texts(texts.iter().map(AsRef::as_ref), 200)
+                    });
                     let has_image = message
                         .content
                         .iter()
@@ -2148,9 +2201,10 @@ fn extract_message_content(payload: &Value, line_index: usize) -> Vec<DisplayCon
                     "input_image" => blocks.extend(image_block(item, line_index, "content", index)),
                     "input_text" | "output_text" | "text" => {
                         let text = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        let text = if item_type == "output_text" { Cow::Borrowed(text) } else { user_text(text) };
                         if !text.trim().is_empty() {
                             blocks.push(DisplayContentBlock::Text {
-                                text: truncate_ellipsis(text, MAX_TEXT_BLOCK_SIZE),
+                                text: truncate_ellipsis(&text, MAX_TEXT_BLOCK_SIZE),
                             });
                         }
                     }
@@ -3974,6 +4028,48 @@ mod tests {
         let indices: Vec<_> = questions.iter().map(|question| question.message_index).collect();
         assert_eq!(indices, [1, 6, 10]);
         clear_message_cache_for_path(&path);
+    }
+
+    #[test]
+    fn replies_to_questions_show_the_question_and_list_the_answer() {
+        let home = Home::new();
+        let path = home.active("replies");
+        let reply = |json: &str| {
+            text_row("user", &format!("<send_user_message_question_reply>\n{json}\n</send_user_message_question_reply>"))
+        };
+        let two = r#"[{"questionItemId":"1","question":"Which \"mode\"?\nPick one","answer":"Fast"},
+            {"answer":"C:\\new","question":"Where?","questionItemId":"2"}]"#;
+        let unanswered = r#"[{"questionItemId":"3","question":"Sure?","answer":" "}]"#;
+        let rows = [meta_row("replies"), reply(two), reply(unanswered), reply("[]"), reply("{broken")];
+        fs::write(&path, jsonl(&rows)).unwrap();
+
+        let shown: Vec<_> = parse_all_messages_uncached(&path)
+            .unwrap()
+            .into_iter()
+            .map(|message| match &message.content[..] {
+                [DisplayContentBlock::Text { text }] => (message.role, text.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(shown.iter().all(|(role, _)| role == "user"));
+        assert_eq!(shown[0].1, "> Which \"mode\"?\n> Pick one\n\nFast\n\n> Where?\n\nC:\\new");
+        assert_eq!(shown[1].1, "> Sure?");
+        // What can't be read stays as recorded.
+        assert!(shown[2].1.starts_with("<send_user_message_question_reply>"));
+        assert!(shown[3].1.contains("{broken"));
+
+        let previews: Vec<_> = parse_navigation_messages(&path)
+            .unwrap()
+            .into_iter()
+            .map(|message| message.preview)
+            .collect();
+        assert_eq!(previews[..2], ["Fast\nC:\\new", "> Sure?"]);
+        let scan = scan_session_file(&path, ScanDepth::Full).unwrap();
+        assert_eq!((scan.first_prompt.as_deref(), scan.message_count), (Some("Fast\nC:\\new"), 4));
+        // Only the user answers.
+        let quoted = format!("<send_user_message_question_reply>{two}</send_user_message_question_reply>");
+        let message = display_message_from_row(&text_row("assistant", &quoted), 0).unwrap();
+        assert!(matches!(&message.content[0], DisplayContentBlock::Text { text } if *text == quoted));
     }
 
     #[test]

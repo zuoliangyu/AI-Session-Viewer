@@ -43,7 +43,8 @@ use crate::state::FileSignature;
 /// Bump when the fragments or the schema change, and also when a provider
 /// starts to show text it did not show before: unchanged files are not read
 /// again otherwise, and that text would be missing from the index.
-const INDEX_FORMAT: u32 = 1;
+/// 2: replies to Codex's questions are shown as text instead of JSON.
+const INDEX_FORMAT: u32 = 2;
 
 /// Text per index row. Smaller rows are more precise but take more space.
 const CHUNK_BYTES: usize = 32 * 1024;
