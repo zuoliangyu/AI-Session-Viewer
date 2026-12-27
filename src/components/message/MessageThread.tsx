@@ -9,6 +9,7 @@ import { readingRows, type ReadingMode } from "../../services/reading";
 import type { FindSelection } from "../../services/sessionFind";
 import { AssistantMessage, type ToolResultLookup } from "./AssistantMessage";
 import { ToolOutputMessage } from "./ToolOutputMessage";
+import { SystemNotice } from "./SystemNotice";
 import { MessageFallback } from "./MessageFallback";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { useAppStore } from "../../stores/appStore";
@@ -95,6 +96,8 @@ function getPlaceholderLabel(role: string) {
       return t("助手回复");
     case "tool":
       return t("工具输出");
+    case "system":
+      return t("系统提示");
     default:
       return t("消息");
   }
@@ -386,6 +389,10 @@ export const MessageThread = memo(function MessageThread({
 
     if (message.role === "tool") {
       return <ToolOutputMessage message={message} showTimestamp={showTimestamp} />;
+    }
+
+    if (message.role === "system") {
+      return <SystemNotice message={message} showTimestamp={showTimestamp} />;
     }
 
     return (

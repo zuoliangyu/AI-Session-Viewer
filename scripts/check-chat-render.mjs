@@ -90,6 +90,28 @@ try {
   assert.equal(rendered.match(/file-from-output/g).length, 2, "A tool card shows the output of its own call");
   assert.match(html(MessageThread, { ...thread, mode: "smart" }), /data-reading-start="41" data-reading-end="43"/);
 
+  // Notes the CLI records are one folded line, not a question to fork from.
+  const { parseNotice } = await import("../src/services/systemNotice.ts");
+  const report = (value) => `<subagent_notification>\n${JSON.stringify(value)}\n</subagent_notification>`;
+  const notice = (text) => html(MessageThread, { ...thread, messages: [message("system", T(text), "n1")] });
+  const done = notice(report({ agent_path: "/root/reviewer", status: { completed: "report-body" } }));
+  assert.match(done, /data-message-index="40"/);
+  assert.match(done, /子 Agent reviewer · 已完成/);
+  assert.doesNotMatch(done, /report-body|分叉|data-user-msg-id/);
+  assert.match(notice("<turn_aborted>\nnote-body\n</turn_aborted>"), /已中断上一轮/);
+  assert.deepEqual(parseNotice(report({ agent_path: "/root/reviewer", status: { completed: "report-body" } })),
+    { kind: "subagent", agent: "reviewer", status: "completed", detail: "report-body" });
+  const uuid = "01234567-89ab-7def-8123-456789abcdef";
+  for (const key of ["agent_id", "agent_path"]) {
+    const { agent, status, detail } = parseNotice(report({ [key]: uuid, status: "shutdown" }));
+    assert.deepEqual([agent, status, detail], ["01234567", "shutdown", JSON.stringify({ [key]: uuid, status: "shutdown" })]);
+  }
+  for (const broken of ["{", "null", '{"status":null}', '{"status":{"completed":null}}']) {
+    const parsed = parseNotice(`<subagent_notification>${broken}</subagent_notification>`);
+    assert.deepEqual([parsed.kind, parsed.detail], ["subagent", broken], "Unreadable reports stay as recorded");
+  }
+  assert.deepEqual(parseNotice("plain"), { kind: "other", detail: "plain" });
+
   // Archived Codex sessions: forking is disabled with the reason.
   const forkButton = (markup) => markup.match(/<button[^>]*>(?:(?!<\/button>).)*分叉<\/button>/s)[0];
   assert.doesNotMatch(forkButton(rendered), /disabled=""/);

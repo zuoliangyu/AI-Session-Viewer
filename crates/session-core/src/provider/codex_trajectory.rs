@@ -1494,6 +1494,7 @@ fn project_segments(
                 if role == "user"
                     && session.title.trim().is_empty()
                     && !super::codex::is_injected_context(payload)
+                    && !super::codex::is_system_notice(payload)
                 {
                     if let Some(request) = super::codex::extract_first_prompt_text(payload) {
                         session.title = truncate_bytes(&request, 120);
@@ -1913,6 +1914,7 @@ mod tests {
             serde_json::json!({"type":"session_meta","payload":{"id":"test","cwd":"C:/repo","source":"cli","model":"gpt-5"}}),
             serde_json::json!({"type":"event_msg","timestamp":"2026-08-19T00:00:00Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n</environment_context>"}]}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<turn_aborted>\n</turn_aborted>"}]}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# Files mentioned by the user:\n\n## a.txt: C:/a.txt\n\n## My request:\ninspect"}]}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:02Z","payload":{"type":"function_call","name":"shell","call_id":"call-1","arguments":"{\"command\":\"pwd\"}"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:03Z","payload":{"type":"function_call_output","call_id":"call-1","output":"C:/repo"}}),

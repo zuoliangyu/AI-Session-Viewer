@@ -197,6 +197,7 @@ export function SearchPage() {
   const getRoleLabel = (role: string) => {
     if (role === "user") return t("用户");
     if (role === "tool") return "Tool";
+    if (role === "system") return t("系统提示");
     if (role === "session") return t("会话名");
     if (role === "tag") return t("标签");
     return getAssistantName(source);

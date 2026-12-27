@@ -623,7 +623,8 @@ fn slim_messages(messages: Vec<DisplayMessage>) -> (Vec<DisplayMessage>, usize) 
     let mut seen_errors: HashSet<String> = HashSet::new();
 
     for mut message in messages {
-        let is_dialogue = matches!(message.role.as_str(), "user" | "assistant");
+        // Codex notices are `system` messages: subagent reports are worth keeping.
+        let keeps_text = matches!(message.role.as_str(), "user" | "assistant" | "system");
         let mut kept = Vec::new();
         for block in message.content {
             match block {
@@ -656,7 +657,7 @@ fn slim_messages(messages: Vec<DisplayMessage>) -> (Vec<DisplayMessage>, usize) 
                             continue;
                         }
                     }
-                    if is_dialogue {
+                    if keeps_text {
                         kept.push(DisplayContentBlock::Text { text: cleaned });
                     } else {
                         omitted += 1;
@@ -1830,11 +1831,22 @@ mod tests {
                     },
                 ],
             },
+            DisplayMessage {
+                uuid: Some("4".into()),
+                parent_uuid: None,
+                role: "system".into(),
+                timestamp: None,
+                model: None,
+                content: vec![DisplayContentBlock::Text {
+                    text: "subagent report".into(),
+                }],
+            },
         ];
 
         let (slimmed, omitted) = slim_messages(messages);
         assert_eq!(omitted, 3); // thinking + ok output + duplicate error
-        assert_eq!(slimmed.len(), 3);
+        assert_eq!(slimmed.len(), 4);
+        assert_eq!(slimmed[3].content.len(), 1);
         assert!(matches!(
             &slimmed[0].content[0],
             DisplayContentBlock::Text { text } if text == "实现 handoff 提取"

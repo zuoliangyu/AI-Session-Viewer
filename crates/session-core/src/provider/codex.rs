@@ -65,7 +65,9 @@ use crate::state::{
 // Bumped to 11: the context Codex injects (`AGENTS.md`, environment) is no
 // longer taken for the first prompt or counted as a message.
 // Bumped to 12: the first prompt leaves out attachment and editor context.
-const DISK_CACHE_VERSION: u32 = 12;
+// Bumped to 13: subagent notifications and interruption notes are neither the
+// first prompt nor counted as messages.
+const DISK_CACHE_VERSION: u32 = 13;
 
 /// Sentinel prefix for project IDs synthesized from sessions with no cwd.
 /// Format: `<codex-unrooted>/YYYY-MM-DD`. The angle brackets are invalid in
@@ -881,7 +883,7 @@ fn scan_session_file(path: &Path, depth: ScanDepth) -> Result<SessionFileScan, S
                     scan.has_visible_activity = true;
                     let payload = row.get("payload");
                     let kind = payload.and_then(|payload| payload.get("type"));
-                    if kind.and_then(Value::as_str) == Some("message") {
+                    if kind.and_then(Value::as_str) == Some("message") && message.role != "system" {
                         scan.message_count += 1;
                         if scan.first_prompt.is_none() && message.role == "user" {
                             scan.first_prompt = payload
@@ -2075,6 +2077,7 @@ pub(crate) fn display_message_from_row(row: &Value, line_index: usize) -> Option
                 return None;
             }
             let content = extract_message_content(payload, line_index);
+            let role = if role == "user" && is_system_notice(payload) { "system" } else { role };
             (!content.is_empty()).then(|| message(role, content))
         }
         "reasoning" => {
@@ -2091,24 +2094,44 @@ pub(crate) fn display_message_from_row(row: &Value, line_index: usize) -> Option
 /// Every part has to be such a block from start to end, so a prompt that only
 /// quotes one, or carries an image, stays visible.
 pub(crate) fn is_injected_context(payload: &Value) -> bool {
-    fn is_context_block(text: &str) -> bool {
-        const BLOCKS: [(&str, &str); 3] = [
+    consists_of_blocks(
+        payload,
+        &[
             ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
             ("<environment_context>", "</environment_context>"),
             // Older Codex versions.
             ("<user_instructions>", "</user_instructions>"),
-        ];
-        let text = text.trim();
-        BLOCKS.iter().any(|(start, end)| text.starts_with(start) && text.ends_with(end))
-    }
+        ],
+    )
+}
 
+/// Whether a `role: "user"` message is a note Codex writes during a session:
+/// a subagent reported its state, or the user stopped a turn. They stay in
+/// the conversation, but nobody asked them.
+pub(crate) fn is_system_notice(payload: &Value) -> bool {
+    consists_of_blocks(
+        payload,
+        &[
+            ("<subagent_notification>", "</subagent_notification>"),
+            ("<turn_aborted>", "</turn_aborted>"),
+        ],
+    )
+}
+
+/// Whether every part of a message is, from start to end, one of `blocks`
+/// (given by how they start and end).
+fn consists_of_blocks(payload: &Value, blocks: &[(&str, &str)]) -> bool {
+    let is_block = |text: &str| {
+        let text = text.trim();
+        blocks.iter().any(|(start, end)| text.starts_with(start) && text.ends_with(end))
+    };
     match payload.get("content") {
-        Some(Value::String(text)) => is_context_block(text),
+        Some(Value::String(text)) => is_block(text),
         Some(Value::Array(parts)) => {
             !parts.is_empty()
-                && parts.iter().all(|part| {
-                    part.get("text").and_then(Value::as_str).is_some_and(is_context_block)
-                })
+                && parts
+                    .iter()
+                    .all(|part| part.get("text").and_then(Value::as_str).is_some_and(is_block))
         }
         _ => false,
     }
@@ -3918,6 +3941,39 @@ mod tests {
         let messages = parse_all_messages_uncached(&path).unwrap();
         assert!(matches!(&messages[2].content[0],
             DisplayContentBlock::Text { text } if text.starts_with("# Files mentioned")));
+    }
+
+    #[test]
+    fn notices_stay_in_place_but_are_no_questions() {
+        let home = Home::new();
+        let path = home.active("notices");
+        let aborted = "<turn_aborted>\nThe user interrupted the previous turn on purpose.\n</turn_aborted>";
+        let subagent = "<subagent_notification>\n{\"agent_path\":\"/root/a\",\"status\":{\"completed\":\"done\"}}\n</subagent_notification>";
+        let mut rows = conversation("notices", 2);
+        rows.insert(1, text_row("user", aborted));
+        rows.insert(6, text_row("user", subagent));
+        rows.push(text_row("user", &format!("{aborted}\nWhat does this mean?")));
+        fs::write(&path, jsonl(&rows)).unwrap();
+
+        for depth in [ScanDepth::Head, ScanDepth::Full] {
+            let scan = scan_session_file(&path, depth).unwrap();
+            assert_eq!(scan.first_prompt.as_deref(), Some("question 0"));
+        }
+        assert_eq!(file_meta_for(&path).unwrap().message_count, 5);
+
+        // Both notices keep their position and their text.
+        let full = parse_all_messages_uncached(&path).unwrap();
+        assert_eq!(full.len(), 11);
+        for (index, text) in [(0, aborted), (5, subagent)] {
+            assert_eq!(full[index].role, "system");
+            assert!(matches!(&full[index].content[0],
+                DisplayContentBlock::Text { text: shown } if shown == text));
+        }
+        // A prompt that quotes one is still a question.
+        let questions = crate::navigation::question_index("codex", &path).unwrap();
+        let indices: Vec<_> = questions.iter().map(|question| question.message_index).collect();
+        assert_eq!(indices, [1, 6, 10]);
+        clear_message_cache_for_path(&path);
     }
 
     #[test]

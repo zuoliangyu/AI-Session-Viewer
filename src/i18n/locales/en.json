@@ -1478,5 +1478,8 @@
   "CLI 默认模型": "CLI default model",
   "该 CLI 不提供模型列表，可用 /model <名称> 指定": "This CLI has no model list. Set one with /model <name>",
   "/model <名称> 指定模型，/model 恢复默认": "/model <name> sets the model, /model restores the default",
-  "此会话没有可用的项目目录，无法在应用内继续对话": "This session has no available project directory, so it cannot be continued in the app"
+  "此会话没有可用的项目目录，无法在应用内继续对话": "This session has no available project directory, so it cannot be continued in the app",
+  "已中断上一轮": "Previous turn interrupted",
+  "系统提示": "System notice",
+  "已关闭": "Closed"
 }
