@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "ai-session-viewer"
-version = "3.9.0"
+version = "3.10.0"
 dependencies = [
  "chrono",
  "notify",
@@ -4175,7 +4175,7 @@ dependencies = [
 
 [[package]]
 name = "session-core"
-version = "3.9.0"
+version = "3.10.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "session-web"
-version = "3.9.0"
+version = "3.10.0"
 dependencies = [
  "axum",
  "clap",

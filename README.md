@@ -28,13 +28,15 @@
 
 ---
 
-**AI Session Viewer** 是一个轻量级应用，让你可以在一个统一界面中浏览、搜索来自 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[OpenAI Codex CLI](https://github.com/openai/codex)、Grok CLI、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[Gemini CLI](https://github.com/google-gemini/gemini-cli) 和 Antigravity（IDE / CLI）的本地会话。前四种来源均支持浏览、搜索、导出、标签/别名、删除、分叉与一键恢复（Resume）；Claude 与 Codex 还支持在应用内继续对话（调用本机安装的 CLI）。Gemini CLI 与 Antigravity 为只读来源，支持浏览、搜索、导出、使用统计和续聊命令（Antigravity 仅限 CLI 会话），Gemini CLI 另支持删除和完整的会话迁移；Antigravity CLI 会话可经 `agy` 永久删除，迁移仅可导出备份。
+**AI Session Viewer** 是一个轻量级应用，让你可以在一个统一界面中浏览、搜索来自 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)、[OpenAI Codex CLI](https://github.com/openai/codex)、Grok CLI、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[Gemini CLI](https://github.com/google-gemini/gemini-cli) 和 Antigravity（IDE / CLI）的本地会话。前四种来源均支持浏览、搜索、导出、标签/别名、删除、分叉与一键恢复（Resume）；Claude、Codex 与 Antigravity CLI 会话还可以在应用内继续对话（调用本机安装的 CLI）。Gemini CLI 与 Antigravity 的会话文件只读，支持浏览、搜索、导出、使用统计和续聊命令（Antigravity 仅限 CLI 会话），Gemini CLI 另支持删除和完整的会话迁移；Antigravity CLI 会话可经 `agy` 永久删除，迁移仅可导出备份。
 
 本应用**仅处理本地会话文件**，不上传任何数据；删除、标签、别名等写操作只在用户主动触发时执行。
 
-> **v3.9.0**：Codex 已压缩和已归档的会话现在可以浏览、搜索和迁移；删除 Claude 项目时，memory 与子代理记录一并进回收站；会话被清理后，用量统计仍会保留。新增多词搜索、快速跳转（`Ctrl/⌘+P`）、用量导出和活跃热力图。[体验官网演示](https://zuoliangyu.github.io/AI-Session-Viewer/) · [查看更新日志](./CHANGELOG.md#390---2026-12-23)
+> **v3.10.0**：应用内对话支持逐项审批和回答提问，并新增 Antigravity CLI 对话；任意会话可提取交接上下文，方便换一个工具接着做。Codex 会话的标题和提问目录只显示你真正的提问，全局搜索也更快。[体验官网演示](https://zuoliangyu.github.io/AI-Session-Viewer/) · [查看更新日志](./CHANGELOG.md#3100---2026-12-27)
 >
-> **升级提示**：Web 版用 `--allow-no-auth` 并通过局域网 IP 或域名访问时，需把该地址加入 `--allowed-origins`。Docker 用户重建容器前，请先复制出 `/root/.config/ai-session-viewer`。3.8.1 及更早的 `.msi` 安装版需手动安装一次本版本。源码构建需要 **Rust ≥ 1.91**。
+> **升级提示**：桌面端的 Codex 对话现在默认先询问再修改文件，可在权限模式中改为「自动接受编辑」。Web 版需加 `--allow-approvals` 才能在浏览器中审批。源码构建需要 **Rust ≥ 1.91**。
+>
+> **从 3.8.x 或更早版本升级**：Web 版用 `--allow-no-auth` 并通过局域网 IP 或域名访问时，需把该地址加入 `--allowed-origins`。Docker 用户重建容器前，请先复制出 `/root/.config/ai-session-viewer`。`.msi` 安装版需手动安装一次本版本。
 >
 > ⚠️ **从 2.x 升级**：3.0.0 包含不兼容变更（Web 默认监听地址、令牌、续聊范围），详见 [CHANGELOG.md](./CHANGELOG.md#300---2026-09-30)。
 

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ## [Unreleased]
 
+---
+
+## [3.10.0] - 2026-12-27
+
+### 升级须知
+
+- **Codex 默认先询问**：桌面端应用内对话修改文件前会先请求批准。想恢复直接写入，请把 Codex 的权限模式改为「自动接受编辑」。
+- **Web 版审批默认关闭**：要在浏览器中批准操作或回答提问，启动时加 `--allow-approvals`。能打开对话的人即可在服务器上执行命令，请只在可信环境开启。
+- **首次启动会重新整理一次**：Codex 会话列表重新扫描，已保存的阅读位置重置，已启用的搜索索引重建。
+
 ### Added
 
 - **应用内审批与提问**：Claude、Codex 与 Antigravity 请求执行命令、修改文件或向你提问时，对话中出现卡片，可直接批准、拒绝或回答，窗口不在前台时发送通知。Web 服务需加 `--allow-approvals`（`ASV_ALLOW_APPROVALS`）才允许客户端批准操作，默认关闭。
