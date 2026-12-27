@@ -62,7 +62,9 @@ use crate::state::{
 // Bumped to 10: the index also covers `.jsonl.zst` and `archived_sessions/`,
 // is validated by the full file signature, and marks compressed rollouts whose
 // messages are still to be counted.
-const DISK_CACHE_VERSION: u32 = 10;
+// Bumped to 11: the context Codex injects (`AGENTS.md`, environment) is no
+// longer taken for the first prompt or counted as a message.
+const DISK_CACHE_VERSION: u32 = 11;
 
 /// Sentinel prefix for project IDs synthesized from sessions with no cwd.
 /// Format: `<codex-unrooted>/YYYY-MM-DD`. The angle brackets are invalid in
@@ -2011,6 +2013,9 @@ pub(crate) fn display_message_from_row(row: &Value, line_index: usize) -> Option
             if role != "user" && role != "assistant" {
                 return None;
             }
+            if role == "user" && is_injected_context(payload) {
+                return None;
+            }
             let content = extract_message_content(payload, line_index);
             (!content.is_empty()).then(|| message(role, content))
         }
@@ -2019,6 +2024,35 @@ pub(crate) fn display_message_from_row(row: &Value, line_index: usize) -> Option
             Some(message("assistant", vec![DisplayContentBlock::Reasoning { text }]))
         }
         _ => None,
+    }
+}
+
+/// Whether a `role: "user"` message is context Codex adds by itself: the
+/// project's `AGENTS.md` and the environment description. It writes them as
+/// messages of their own, before the first prompt and again when they change.
+/// Every part has to be such a block from start to end, so a prompt that only
+/// quotes one, or carries an image, stays visible.
+pub(crate) fn is_injected_context(payload: &Value) -> bool {
+    fn is_context_block(text: &str) -> bool {
+        const BLOCKS: [(&str, &str); 3] = [
+            ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
+            ("<environment_context>", "</environment_context>"),
+            // Older Codex versions.
+            ("<user_instructions>", "</user_instructions>"),
+        ];
+        let text = text.trim();
+        BLOCKS.iter().any(|(start, end)| text.starts_with(start) && text.ends_with(end))
+    }
+
+    match payload.get("content") {
+        Some(Value::String(text)) => is_context_block(text),
+        Some(Value::Array(parts)) => {
+            !parts.is_empty()
+                && parts.iter().all(|part| {
+                    part.get("text").and_then(Value::as_str).is_some_and(is_context_block)
+                })
+        }
+        _ => false,
     }
 }
 
@@ -3717,6 +3751,70 @@ mod tests {
             rows.push(text_row("assistant", &format!("answer {turn}")));
         }
         rows
+    }
+
+    fn context_row(texts: &[&str]) -> Value {
+        let parts: Vec<Value> = texts
+            .iter()
+            .map(|text| serde_json::json!({"type": "input_text", "text": text}))
+            .collect();
+        serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": parts
+        }})
+    }
+
+    const AGENTS_MD: &str = "# AGENTS.md instructions\n\n<INSTRUCTIONS>\nUse tabs.\n</INSTRUCTIONS>";
+    const AGENTS_MD_FOR_DIR: &str =
+        "# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\nUse tabs.\n</INSTRUCTIONS>\n";
+    const ENVIRONMENT: &str = "<environment_context>\n  <cwd>/project</cwd>\n</environment_context>";
+
+    #[test]
+    fn injected_context_is_neither_the_title_nor_a_message() {
+        let home = Home::new();
+        let path = home.active("context");
+        let mut rows = conversation("context", 2);
+        rows.insert(1, context_row(&[AGENTS_MD, ENVIRONMENT]));
+        rows.insert(6, context_row(&[ENVIRONMENT]));
+        fs::write(&path, jsonl(&rows)).unwrap();
+
+        let listed = file_meta_for(&path).unwrap();
+        assert_eq!(listed.first_prompt.as_deref(), Some("question 0"));
+        assert_eq!(listed.message_count, 4);
+        // A head scan reads on to the real prompt.
+        let head = scan_session_file(&path, ScanDepth::Head).unwrap();
+        assert_eq!(head.first_prompt.as_deref(), Some("question 0"));
+
+        // Every reader agrees on the positions.
+        let full = parse_all_messages_uncached(&path).unwrap();
+        assert_eq!(full.len(), 8);
+        let tail = parse_session_messages(&path, 0, 50, true).unwrap();
+        assert_eq!((tail.total, uuids(&tail.messages)), (8, uuids(&full)));
+        let navigation = parse_navigation_messages(&path).unwrap();
+        let ids: Vec<_> = navigation.iter().map(|message| message.uuid.clone()).collect();
+        assert_eq!(ids, uuids(&full));
+        clear_message_cache_for_path(&path);
+    }
+
+    #[test]
+    fn only_whole_context_messages_are_hidden() {
+        let hidden = |row: Value| display_message_from_row(&row, 0).is_none();
+        assert!(hidden(context_row(&[AGENTS_MD])));
+        assert!(hidden(context_row(&[AGENTS_MD_FOR_DIR, ENVIRONMENT])));
+        assert!(hidden(context_row(&["<user_instructions>\nx\n</user_instructions>"])));
+        assert!(hidden(serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": ENVIRONMENT
+        }})));
+
+        assert!(!hidden(context_row(&["# AGENTS.md instructions are ignored, why?"])));
+        assert!(!hidden(context_row(&[&format!("{ENVIRONMENT}\nWhat is this?")])));
+        assert!(!hidden(context_row(&[AGENTS_MD, "Fix the build"])));
+        assert!(!hidden(text_row("assistant", ENVIRONMENT)));
+        assert!(!hidden(serde_json::json!({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": ENVIRONMENT},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+            ]
+        }})));
     }
 
     fn uuids(messages: &[DisplayMessage]) -> Vec<Option<String>> {

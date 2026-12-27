@@ -102,8 +102,9 @@ export interface ReadingPosition { index: number; offset: number; bottom: boolea
 
 // v2: image-only messages are listed now, which shifts the index of every
 // message after one. Indices saved before that may point at another message.
-const positionsKey = "asv.reading.positions.v2";
-const obsoletePositionsKey = "asv.reading.positions.v1";
+// v3: the context Codex injects is no longer listed, which shifts them again.
+const positionsKey = "asv.reading.positions.v3";
+const obsoletePositionsKeys = ["asv.reading.positions.v1", "asv.reading.positions.v2"];
 export function readPosition(key: string): ReadingPosition | null {
   try {
     const value = JSON.parse(localStorage.getItem(positionsKey) ?? "{}")[key];
@@ -119,6 +120,6 @@ export function savePosition(key: string, value: ReadingPosition) {
     delete positions[key];
     const recent = Object.fromEntries(Object.entries(positions).slice(-99));
     localStorage.setItem(positionsKey, JSON.stringify({ ...recent, [key]: value }));
-    localStorage.removeItem(obsoletePositionsKey);
+    for (const obsolete of obsoletePositionsKeys) localStorage.removeItem(obsolete);
   } catch { /* Reading still works with storage disabled. */ }
 }

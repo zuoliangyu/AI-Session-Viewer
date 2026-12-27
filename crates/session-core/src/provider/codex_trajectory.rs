@@ -1489,7 +1489,11 @@ fn project_segments(
                     continue;
                 }
                 let text = text_content(payload.get("content"));
-                if role == "user" && session.title.trim().is_empty() && !text.trim().is_empty() {
+                if role == "user"
+                    && session.title.trim().is_empty()
+                    && !text.trim().is_empty()
+                    && !super::codex::is_injected_context(payload)
+                {
                     session.title = truncate_bytes(&text, 120);
                 }
                 if role == "assistant" && after_tool {
@@ -1905,6 +1909,7 @@ mod tests {
         let rows = [
             serde_json::json!({"type":"session_meta","payload":{"id":"test","cwd":"C:/repo","source":"cli","model":"gpt-5"}}),
             serde_json::json!({"type":"event_msg","timestamp":"2026-08-19T00:00:00Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
+            serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n</environment_context>"}]}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"inspect"}]}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:02Z","payload":{"type":"function_call","name":"shell","call_id":"call-1","arguments":"{\"command\":\"pwd\"}"}}),
             serde_json::json!({"type":"response_item","timestamp":"2026-08-19T00:00:03Z","payload":{"type":"function_call_output","call_id":"call-1","output":"C:/repo"}}),
@@ -1920,6 +1925,7 @@ mod tests {
 
         let trajectory = parse(&path).expect("parse trajectory");
         assert_eq!(trajectory.schema_version, 1);
+        assert_eq!(trajectory.session.title, "inspect");
         assert_eq!(trajectory.turns.len(), 1);
         assert_eq!(trajectory.stats.tool_calls, 1);
         assert_eq!(trajectory.stats.failed_tools, 0);
